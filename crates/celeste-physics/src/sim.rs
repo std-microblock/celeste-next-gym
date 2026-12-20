@@ -1556,6 +1556,27 @@ fn finish_fling_bird(p: &mut PlayerSnapshot) {
     p.launched = true;
 }
 
+/// `Actor.MoveToX`/`MoveToY` in the FNA build: the displacement fed to `MoveH`/`MoveV` is
+/// `(float)((double)to - (double)Position - (double)movementCounter)`, i.e. the subtraction is
+/// carried out in double precision. The f32 `to - (Position + movementCounter)` form loses the
+/// last bits whenever the position is large relative to the fractional counter, leaving a
+/// residual in `movementCounter` where the game lands exactly on the target.
+fn move_to_axis(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    horizontal: bool,
+    to: f32,
+    collide_callback: bool,
+) {
+    let (position, remainder) = if horizontal {
+        (p.pos.x, p.movement_remainder.x)
+    } else {
+        (p.pos.y, p.movement_remainder.y)
+    };
+    let amount = (to as f64 - position as f64 - remainder as f64) as f32;
+    move_axis_amount_inner(p, map, horizontal, amount, collide_callback);
+}
+
 /// `Actor.MoveTowardsX`/`MoveTowardsY` (`Actor.cs:292-302`): approach `ExactPosition` toward the
 /// target by at most `maxAmount` and commit the difference through `MoveH`/`MoveV`, i.e. the
 /// whole-pixel `movementCounter` path, with the **default null collide callback**.
@@ -1572,7 +1593,7 @@ fn move_towards_axis_silent(
         p.pos.y + p.movement_remainder.y
     };
     let next = approach(exact, target, max_move);
-    move_axis_amount_silent(p, map, horizontal, next - exact);
+    move_to_axis(p, map, horizontal, next, false);
 }
 
 /// `Player.FlingBirdUpdate` (`Player.cs:5578-5583`): while `StFlingBird`, the carrier moves the
@@ -7540,11 +7561,6 @@ fn step(
     // thresholds before its PlayerCollider can fire later in the frame.
     advance_killboxes(p, map);
     advance_badeline_boost_relocation(p);
-    // WindController is updated before Player in the level entity order. It
-    // advances and invokes WindMover using the state from the start of the
-    // frame; WindTrigger interaction below selects the target for next frame.
-    advance_wind_controller(p);
-    apply_wind_movement(p, map);
     advance_cassette_blocks(p, map, attachments);
     // Player.Update checks the force-move timer before subtracting DeltaTime,
     // and keeps the forced direction for that whole frame even when the
@@ -7848,6 +7864,16 @@ fn step(
     advance_crumble_blocks(p, map, crumble_blocks);
     advance_switch_gates(p, map, room);
     advance_post_player_entities(p, map, input, attachments);
+    // `WindController` is a depth-0 entity behind `Player` in this build's
+    // entity order, so its `Update` (ramp + `WindMover` callbacks) runs after
+    // `Player.Update` has finished. `WindMove` therefore sees the post-Player
+    // position, `Speed`, `StateMachine.State`, `onGround` probe and `Ducking`,
+    // and its own moves share `movementCounter` with the player's. Running it
+    // before the state callback (and with the previous frame's state) pushed
+    // wind on dash-begin frames the game excludes and moved the player into
+    // tiles the game had already left.
+    advance_wind_controller(p);
+    apply_wind_movement(p, map);
     p.on_ground = grounded(p, map);
     // Player.Update's last statement (`Player.cs:1945`): windMovedUp only
     // describes the current frame's WindMover push.
@@ -9795,8 +9821,7 @@ fn intro_resume(p: &mut PlayerSnapshot, map: &mut Map) {
 
 /// `Actor.MoveToX` (Actor.cs:304-307) is `MoveH(toX - ExactPosition.X)`.
 fn intro_move_to_x(p: &mut PlayerSnapshot, map: &mut Map, to_x: f32) {
-    let exact_x = p.pos.x + p.movement_remainder.x;
-    move_axis_amount(p, map, true, to_x - exact_x);
+    move_to_axis(p, map, true, to_x, true);
 }
 
 /// `IntroWalkCoroutine` (Player.cs:5969-5993).
@@ -12153,10 +12178,8 @@ fn begin_badeline_summit_launch(p: &mut PlayerSnapshot) {
 }
 
 fn move_to_position(p: &mut PlayerSnapshot, map: &mut Map, target: Vec2) {
-    let exact_x = p.pos.x + p.movement_remainder.x;
-    move_axis_amount(p, map, true, target.x - exact_x);
-    let exact_y = p.pos.y + p.movement_remainder.y;
-    move_axis_amount(p, map, false, target.y - exact_y);
+    move_to_axis(p, map, true, target.x, true);
+    move_to_axis(p, map, false, target.y, true);
 }
 
 fn point_bounce(p: &mut PlayerSnapshot, from: Vec2) {
@@ -12602,7 +12625,7 @@ fn transition_position_in_bounds(position: Vec2, dir_pad: Vec2, bounds: Rect) ->
 fn move_towards_x(p: &mut PlayerSnapshot, map: &mut Map, target_x: f32, max_move: f32) {
     let exact_x = p.pos.x + p.movement_remainder.x;
     let next_x = approach(exact_x, target_x, max_move);
-    move_axis_amount(p, map, true, next_x - exact_x);
+    move_to_axis(p, map, true, next_x, true);
 }
 
 fn approach_exact_position(p: &mut PlayerSnapshot, map: &mut Map, target: Vec2, max_move: f32) {
@@ -12610,19 +12633,9 @@ fn approach_exact_position(p: &mut PlayerSnapshot, map: &mut Map, target: Vec2, 
         p.pos.x + p.movement_remainder.x,
         p.pos.y + p.movement_remainder.y,
     );
-    let dx = target.x - exact.x;
-    let dy = target.y - exact.y;
-    let distance = (dx * dx + dy * dy).sqrt();
-    let next = if distance <= max_move || distance == 0.0 {
-        target
-    } else {
-        Vec2::new(
-            exact.x + dx / distance * max_move,
-            exact.y + dy / distance * max_move,
-        )
-    };
-    move_axis_amount(p, map, true, next.x - exact.x);
-    move_axis_amount(p, map, false, next.y - exact.y);
+    let next = approach_vector(exact, target, max_move);
+    move_to_axis(p, map, true, next.x, true);
+    move_to_axis(p, map, false, next.y, true);
 }
 
 fn snap_to_boost_target(p: &mut PlayerSnapshot, map: &mut Map) {
@@ -12631,10 +12644,8 @@ fn snap_to_boost_target(p: &mut PlayerSnapshot, map: &mut Map) {
         p.boost_target.x.floor(),
         (p.boost_target.y + center_offset_y).floor(),
     );
-    let exact_x = p.pos.x + p.movement_remainder.x;
-    move_axis_amount(p, map, true, target.x - exact_x);
-    let exact_y = p.pos.y + p.movement_remainder.y;
-    move_axis_amount(p, map, false, target.y - exact_y);
+    move_to_axis(p, map, true, target.x, true);
+    move_to_axis(p, map, false, target.y, true);
 }
 
 fn move_exact(p: &mut PlayerSnapshot, map: &Map, horizontal: bool, sign: i32) -> bool {
@@ -12657,8 +12668,10 @@ fn move_exact(p: &mut PlayerSnapshot, map: &Map, horizontal: bool, sign: i32) ->
 }
 
 fn advance_wind_controller(p: &mut PlayerSnapshot) {
-    p.wind.x = approach(p.wind.x, p.wind_target.x, WIND_ACCEL * p.frame_delta_time);
-    p.wind.y = approach(p.wind.y, p.wind_target.y, WIND_ACCEL * p.frame_delta_time);
+    // `WindController.Update`: `level.Wind = Calc.Approach(level.Wind, targetSpeed,
+    // 1000f * Engine.DeltaTime)` - the Vector2 overload of `Calc.Approach`, whose
+    // normalized step and add are double-precision.
+    p.wind = approach_vector(p.wind, p.wind_target, WIND_ACCEL * p.frame_delta_time);
 }
 
 fn apply_wind_movement(p: &mut PlayerSnapshot, map: &mut Map) {
@@ -12676,24 +12689,31 @@ fn apply_wind_movement(p: &mut PlayerSnapshot, map: &mut Map) {
     if move_x != 0.0 && p.state != PlayerState::Climb {
         let shield_x = p.pos.x - move_x.signum() * WIND_WALL_DISTANCE;
         if !map.solid_at(current_player_rect(p, shield_x, p.pos.y)) {
-            // Player.WindMove gates the horizontal push on `Ducking && onGround`
-            // (Player.cs:3095), and that `onGround` is the source-private field
-            // Player.Update writes behind its `Speed.Y >= 0f` probe (Player.cs:1499-1526),
-            // not `Actor.OnGround()`. WindController.Update runs before Player.Update in
-            // the frame, so the value it reads is the previous frame's probe: exactly
-            // PlayerSnapshot::player_on_ground at this point in step() (it is refreshed
-            // later, in the Player.Update mirror). The geometric `p.on_ground` is a
-            // different quantity and made the simulator drop a wind push the game applied
-            // while the player was rising off a ledge with the duck collider active.
             if p.ducking && p.player_on_ground {
                 move_x = 0.0;
+            }
+            // `Player.WindMove` clamps the horizontal push to the level bounds with
+            // the *exact* position and the live collider edges:
+            // `if (move.X < 0f) move.X = Math.Max(move.X, Bounds.Left - (ExactPosition.X + Collider.Left))`
+            // `else move.X = Math.Min(move.X, Bounds.Right - (ExactPosition.X + Collider.Right))`.
+            // Against a bound this leaves a tiny (possibly sign-flipped) remainder
+            // that the following whole-pixel `MoveH` rounds.
+            let rect = current_player_rect(p, p.pos.x, p.pos.y);
+            let exact_x = p.pos.x + p.movement_remainder.x;
+            if move_x < 0.0 {
+                move_x = move_x.max(map.bounds.x - (exact_x + (rect.x - p.pos.x)));
+            } else {
+                move_x = move_x.min(map.bounds.right() - (exact_x + (rect.right() - p.pos.x)));
             }
             move_axis_amount_silent(p, map, true, move_x);
         }
     }
 
     let mut move_y = p.wind.y * WIND_MOVE_MULT * p.frame_delta_time;
-    if move_y != 0.0 && (p.speed.y < 0.0 || !grounded(p, map)) {
+    if move_y != 0.0
+        && current_player_rect(p, p.pos.x, p.pos.y).bottom() > map.bounds.y
+        && (p.speed.y < 0.0 || !grounded(p, map))
+    {
         if p.state == PlayerState::Climb {
             if move_y > 0.0 && p.climb_no_move_timer <= 0.0 {
                 move_y *= 0.4;
@@ -12774,7 +12794,8 @@ fn math_sign(value: f32) -> f32 {
 }
 
 fn dot(a: Vec2, b: Vec2) -> f32 {
-    a.x * b.x + a.y * b.y
+    // FNA's `Vector2.Dot` multiplies and adds in double before narrowing.
+    ((a.x as f64) * (b.x as f64) + (a.y as f64) * (b.y as f64)) as f32
 }
 
 fn circle_rect_intersects(center: Vec2, radius: f32, rect: Rect) -> bool {
@@ -12786,15 +12807,22 @@ fn circle_rect_intersects(center: Vec2, radius: f32, rect: Rect) -> bool {
 }
 
 fn length(value: Vec2) -> f32 {
-    (value.x * value.x + value.y * value.y).sqrt()
+    // FNA `Vector2.Length`: `(float)Math.Sqrt((double)X * (double)X + (double)Y * (double)Y)`.
+    (((value.x as f64) * (value.x as f64) + (value.y as f64) * (value.y as f64)).sqrt()) as f32
 }
 
 fn normalize(value: Vec2) -> Vec2 {
+    // FNA `Vector2.Normalize`: the reciprocal of the f32 `Length()` is taken in
+    // double, then each component is scaled in double and narrowed back to f32.
     let len = length(value);
     if len == 0.0 {
         Vec2::default()
     } else {
-        Vec2::new(value.x / len, value.y / len)
+        let factor = 1.0 / (len as f64);
+        Vec2::new(
+            ((value.x as f64) * factor) as f32,
+            ((value.y as f64) * factor) as f32,
+        )
     }
 }
 
@@ -12803,16 +12831,22 @@ fn scale(value: Vec2, amount: f32) -> Vec2 {
 }
 
 fn approach_vector(value: Vec2, target: Vec2, max_move: f32) -> Vec2 {
-    let delta = Vec2::new(target.x - value.x, target.y - value.y);
-    let distance = length(delta);
-    if distance <= max_move || distance == 0.0 {
-        target
-    } else {
-        Vec2::new(
-            value.x + delta.x / distance * max_move,
-            value.y + delta.y / distance * max_move,
-        )
+    // `Monocle.Calc.Approach(Vector2, Vector2, float)` in the FNA build compares
+    // `Length()` against `maxMove`, normalizes, and adds the scaled unit vector
+    // in double before narrowing. The per-component f32 form was a 1-ulp drift
+    // source for `StBoost`'s `BoostUpdate` approach.
+    if max_move == 0.0 || value == target {
+        return value;
     }
+    let delta = Vec2::new(target.x - value.x, target.y - value.y);
+    if length(delta) < max_move {
+        return target;
+    }
+    let direction = normalize(delta);
+    Vec2::new(
+        ((value.x as f64) + (direction.x as f64) * (max_move as f64)) as f32,
+        ((value.y as f64) + (direction.y as f64) * (max_move as f64)) as f32,
+    )
 }
 
 fn angle(value: Vec2) -> f32 {
@@ -21595,9 +21629,15 @@ mod tests {
             ..PlayerSnapshot::default()
         };
         let trace = simulate_trace(p, &[InputState::default(); 8], &wind_map(), 8).unwrap();
-        assert_eq!(trace.states[1].wind, Vec2::default());
+        // `WindController.Update` runs after `Player.Update`, so the target the
+        // WindTrigger selects during the frame is ramped in that same frame
+        // (the trace shows `windTarget` and the first wind step landing on one
+        // row), then persists on the following frames.
+        assert_eq!(trace.states[0].wind, Vec2::default());
+        assert!((trace.states[1].wind.x - WIND_ACCEL * DT).abs() < 0.001);
         assert_eq!(trace.states[1].wind_target, Vec2::new(400.0, 0.0));
-        assert!((trace.states[2].wind.x - WIND_ACCEL * DT).abs() < 0.001);
+        assert!((trace.states[2].wind.x - 2.0 * WIND_ACCEL * DT).abs() < 0.001);
+        assert_eq!(trace.states[2].wind_target, Vec2::new(400.0, 0.0));
         assert_eq!(trace.states[8].speed.x, 0.0);
         assert!(trace.states[8].pos.x > 32.0);
     }
