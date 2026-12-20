@@ -10800,6 +10800,18 @@ fn dash_correct_check(p: &PlayerSnapshot, map: &Map, offset_y: f32) -> bool {
         .any(|entity| ledge_blocker_collides(entity, hurt))
 }
 
+/// `Player.DashCorrectCheck(add)` with a full 2D offset (`Player.cs:4191-4209`):
+/// `Position += add; Collider = hurtbox;` then any `LedgeBlocker` hit aborts.
+/// The horizontal dash corner correction (`Player.cs:3193`) passes
+/// `(sign(Speed.X), i * num)`, so both axes shift.
+fn dash_correct_check_add(p: &PlayerSnapshot, map: &Map, add: Vec2) -> bool {
+    let hurt = current_player_hurt_rect(p);
+    let hurt = Rect::new(hurt.x + add.x, hurt.y + add.y, hurt.width, hurt.height);
+    map.entities
+        .iter()
+        .any(|entity| ledge_blocker_collides(entity, hurt))
+}
+
 fn player_hurt_rect(x: f32, y: f32) -> Rect {
     Rect::new(x - 4.0, y - 11.0, 8.0, 9.0)
 }
@@ -11291,7 +11303,14 @@ fn move_axis_amount_inner(
                                 p.pos.x + sign as f32,
                                 p.pos.y + (correction - 1) as f32 * direction,
                             );
-                            if !map.solid_at(corrected) && map.solid_at(wedged) {
+                            if !map.solid_at(corrected)
+                                && map.solid_at(wedged)
+                                && !dash_correct_check_add(
+                                    p,
+                                    map,
+                                    Vec2::new(sign as f32, offset),
+                                )
+                            {
                                 p.pos.y += offset;
                                 p.pos.x += sign as f32;
                                 return;
