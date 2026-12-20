@@ -4855,3 +4855,151 @@ frequency table for prioritising (StFlingBird 635, StCassetteFly 562, StTempleFa
    test, and one big win was reverted by that gate before being re-landed with two test call sites fixed.
 6. **Keep `sim.rs` at LF** (`.gitattributes` rule from `ecbc03a`); the earlier CRLF blob would have made every
    workstream merge a whole-file conflict.
+
+# SESSION 2026-12-21 — environment rebuilt, 17 workstreams, 202 ok 570 → 843
+
+## Environment rebuilt from scratch
+
+`D:\celeste-research\.tmp\` (traces, baselines, TAS checkout, CelesteTAS source copy, runner scripts) was
+missing at session start. Rebuilt:
+
+- `git clone https://github.com/VampireFlower/CelesteTAS.git` at the pinned `074e71a93a073ec8940d45161c76484a33684841`
+  -> `.tmp\tas\CelesteTAS\repo` (remember the sparse/partial clone misses the `202/` and `LevelFiles/` trees;
+  `git sparse-checkout disable` + `git checkout HEAD -- 202 LevelFiles`).
+- copied `MicroblocksQolUtils\.work\celestetas-src` (fd1e267) -> `.tmp\tasrun\celestetas-trace`, ran
+  `node tools\celestetas-trace\apply.mjs <copy>` (dotnet SDK 10 builds the net8 project fine), installed
+  `<copy>\bin\*` as `.tmp\tasrun\game-trace\Mods\CelesteTAS-EverestInterop\bin\` in a copy of
+  `vendor\celeste-game` whose `Mods\` was wiped first.
+- wrote `.tmp\tasrun\run-trace-env.ps1` (params TasFile/Tag/TraceOut/SavesDir/ResultOut/GameDir/TimeoutSec):
+  writes `_trace-<Tag>.tas` next to the entry as `TasFrameTrace,<trace>` + `Read,<entry base>` (forward
+  slashes), wipes/recreates SavesDir, sets `EVEREST_SAVEPATH`/`EVEREST_TMPDIR`, starts `Celeste.exe
+  --sync-check-file <wrapper> --sync-check-result <ResultOut> --loglevel info`, polls ResultOut for
+  `finished`, waits 8 s, verifies PID/Path/StartTime still match the spawned process before stopping it.
+  Run it from `local1`/`local2` (`win_dsh-test1`/`win_dsh-test2`, same machine).
+- regenerated traces (v7 schema, 2026-12-21): `trace-202-v7.jsonl` 1,857,501,219 B (461,122 rows),
+  `trace-100pct-v7.jsonl` 1,142,406,973 B (281,113 rows), `trace-1a-v7.jsonl` 12,644,633 B (3,215 rows).
+- fresh baselines from master `2e133ef`, binary copied to `.tmp\tasrun\tas_fidelity-master.exe`:
+  - `base-202.json`: `ok=570 mismatch=897 unsupported=0 no_live_window=1 frames=177689 exact=176771`
+  - `base-100pct.json`: `ok=367 mismatch=551 frames=105969 exact=105406`
+  - `base-1a.json`: `ok=18 mismatch=2 frames=2343 exact=2341`
+  (the doc's older table had 177,678/176,760 on 202 — the regenerated trace differs by ~11 frames of game
+  run variance; always diff against these fresh files).
+- added `tools/tas-fidelity/segdiff.mjs <base.json> <cand.json> [--json out]`: streams both reports, keys
+  by `sid|mode|room|startRow`, classifies improved/identical/regressed/missing by
+  `(status==ok, frames, exactPrefixFrames)`, prints regressed keys and ok/frame/exact deltas. `--json`
+  output has `before`/`after` segment objects (not scalar fields).
+
+## Build speed (important)
+
+The suite's custom cargo shares one build cache per project (`~/.cargo/targets/celeste-next-gym-*`), so
+default-profile builds (`lto = "fat"`, `codegen-units = 1`) serialise across worktrees and take ~5 min
+each. For iteration set a fast release profile **before** `cargo build`:
+`CARGO_PROFILE_RELEASE_LTO=off`, `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`,
+`CARGO_PROFILE_RELEASE_DEBUG=false`, `CARGO_INCREMENTAL=1`, `CARGO_BUILD_JOBS=4` -> ~10-30 s per rebuild
+after the one-time deps build; 1a/100pct/202 gates give identical results to the default profile (lead
+verified on 1a). Worktrees do NOT contain the untracked `vendor/celeste-game` -> pass `--maps
+D:\celeste-research\celeste-next-gym\vendor\celeste-game\Content\Maps` absolutely.
+
+## Landed on master (all `sim:` commits, in order after `fc9317b` = segdiff tool)
+
+- `c3bfc89` dreamdash: `Player.DreamDashCheck` slip + OnCollideH/V call order (after dash-collide / corner /
+  landing / ceiling branches), landing correction keeps movementCounter.x.
+- `8e81e52` g01: DashCoroutine water check uses `current_player_rect` (live collider).
+- `ed30bdc` g01: TouchSwitch normal collider is its own 16x16 Hitbox (30x30 only in StarFly) — root cause
+  of the g-01 rising-ceiling slide; fragile `cloud` decoded with Cloud's 32x5 / B,C 26px collider;
+  `decode_map_room_mode`; touching_jump_thru includes Cloud; player_riding_jump_thru outside-probe.
+- `d94ba5c` dashend: anchor at dash-coroutine tail arms `dash_end_pending`.
+- `e4480e4` starfly: raw `Input.Feather` vector (`InputState.feather`, analog; no normalisation for the
+  launch/aim/dot), StarFlyCoroutine animation-hold + `while Speed!=0` + 0.1s wait timing, vendor
+  PointBounce (220/1.5/100 + y clamp).
+- `2b358e5` speedonly: vendor PointBounce (dup), falling-dash landing correction via
+  move_h_exact/move_v_exact, grounded dash duck-slide, GliderMoveY slow-fall targets (`InputState.glider_move_y`,
+  `wind_moved_up`), SummitGem decode + smash timing.
+- `7873357` flingbird: FlingBird MoveRoutine/MoveOnCurve Bezier curves, coroutine cadence, update order
+  (Player before FlingBird), Skip/WaitForLightningClear/LeaveRoutine.
+- `71919bb` goldenridge: wind after Player.Update; WindMove bounds clamp + Y guard; FNA double-precision
+  `length`/`normalize`/`dot`/`approach_vector`/`move_to_axis` (see regression note below).
+- `05346e2` dashcount: deferred DashBlock.Removed freeze (`pending_removed_freeze_timer`), ground refill
+  needs Solid/JumpThru support and no Spikes overlap, Session.Inventory restored per row
+  (set_session_inventory), Talk gate on CanDash (Lookout/towerviewer).
+- `15f3f56` intro: SummitLaunch up-transition enters StIntroJump (previous_state), intro anchor clocks
+  from restored StrawberryCollectResetTimer, Cloud in touching_jump_thru.
+- `a98a490` g01: SwitchGate tween lands on `round_ties_even(target-current)` (Platform.MoveTo).
+- `f29acdd` statetrans: restore dash phase from dashCooldownTimer (sub-frame), engine TimeRate per row
+  (`set_engine_time_rate`), RedDash jump exits, RedDash ignores OnDashCollide results, PickupCoroutine tween
+  clock, hidden `Holding` seed for TheoCrystal segments (replay retry heuristic).
+- `61c464b` posspeed: SwitchGate sequence coroutine waits 7 frames per 0.1s (resume frame), tween first
+  update starts at percent 0.
+- `57240ef` dummy: Lookout DummyWalk coroutine stages (DummyBegin/DummyUpdating/timers), DummyUpdate gravity
+  160, DummyWalk overstep snap; BadelineBoost uses the live hurtbox (PlayerCollider).
+- `18456b3` lead: horizontal dash corner correction consults `dash_correct_check_add` (DashCorrectCheck)
+  — fixed 7 regressions introduced by dreamdash's reordering (2X-OldSite 01/02 x4, 7-Summit c-03 x2,
+  LostLevels g-03 now ok).
+- `a221508` stamina: LockBlock 32x32 solid, `doNotLoad` serde rename (trace key was camelCase -> never
+  applied), SwapBlock decode/model (later replaced by dashpos's post-Player model), TouchSwitch unit test.
+- `60afa34` stamina: TempleCrackedBlock raw solid rect (parked when player overlaps at section load).
+- `3ac7f1b` + `0a1feaf` dashpos: HeartGem collection timing/freeze gating on TimeRate>0.25, dash publish
+  timing reset when TimeRate changes, sinkingPlatform = JumpThru, SwapBlock post-Player model (with
+  calledDashEvents edge tracking + booster guard; stamina's pre-Player Snapshot was removed).
+- `029c8ec` posnormal: MonoMod `PatchPlayerApproachMaxMove` double narrowing for NormalUpdate's four
+  approach maxMoves (`approach_max_move`), OnCollideH zeroes dashAttackTimer for Dash too, OnCollideV
+  rising branch zeroes it.
+- `56f4089` launch: Bumper SineWave phases replayed from map load seed (`bumper_constructor_phases`),
+  corrected `entity_construction_draws` counts (spinner 2, refill/feather 1, bounceBlock interior,
+  risingLava 1597, puffer 1, touchSwitch/switchGate 0...), Bumper anchor Tween, Player-vs-Bumper update
+  order per room entry (`set_player_before_bumpers`, `prime_bumpers`), Puffer proximity explode/OnPlayer,
+  `bounce_truncated` for Player.Bounce. (Cherry-picked after the 029c8ec full gates below; re-gate needed.)
+
+## Full-gate results at `029c8ec` (fast profile; launch `56f4089` not included yet)
+
+| trace | ok | mismatch | frames | exact | improved/identical/regressed vs base |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 202 | 570 -> **843** | 624 (was 897) | 177,689 -> **230,879** (+53,190) | 176,771 -> **230,234** | 493 / 954 / **21** |
+| 100pct | 367 -> **543** | 375 (was 551) | 105,969 -> **138,712** (+32,743) | 105,406 -> **138,325** | 305 / 602 / **11** |
+| 1a | 18 -> **19** | 1 | 2,343 -> 2,379 | 2,341 -> 2,378 | 1 / 19 / 0 |
+
+`cargo test -p celeste-physics --release --lib` at `029c8ec`: 367 passed, 0 failed (the stale
+`restored_dash_clock_at_the_tail_ends_on_the_next_frame` fixture was updated to set `dash_cooldown_timer`;
+`cargo test` without `--lib` cannot relink the example while a gate process holds `tas_fidelity.exe`).
+Reports: `.tmp\tasrun\final-202.json`, `final-100pct.json`, `segdiff-final-202.json`, `segdiff-final-100pct.json`.
+
+## The 21/11 regressions and their causes (bisect on `.tmp\tasrun\regressed-slice.jsonl`, 20 segs)
+
+Most 202 regressions come from **goldenridge `71919bb`**: its global FNA double-precision vector math
+(`length`/`normalize`/`dot`/`approach_vector`/`move_to_axis`) regresses ~14 segments outside GoldenRidge
+(7-Summit g-00b x3, g-01 x4, 1 g-00 x2, 1 e-00 (was ok), 2X-Summit 01 x2, 2-OldSite|1|10 x2,
+5H-Reflection b-08 x2, ...; ±1px in StNormal with identical speed) while gaining the GoldenRidge ok
+29->64. **posspeed `61c464b`** (SwitchGate coroutine wait timing) regresses 3-CelestialResort|0|08-d x2
+(200->199), 4-GoldenRidge|0|a-07 (235->199; was ok at its parent), 7-Summit|0|b-05 x2 (206->205),
+2-OldSite|1|10 x2 (322->318). **dummy `57240ef`** (BadelineBoost hurtbox) regresses
+5-MirrorTemple|1|b-08 x2 by one frame (42->41). Both agents were asked at session end to fix or revert
+those sub-changes on top of `56f4089`; if their follow-ups conflict with master, the safe fallback is to
+revert the offending sub-hunk (goldenridge's double math / posspeed's timer=+dt or tween=0) and re-gate:
+`regressed` should be 0 before the next landing, per the standing rule.
+
+## Dead-cluster finding (33 non-void `dead` mismatches) — NOT invincibility
+
+The death workstream found the simulator correctly follows `Player.Die` (spinner/spike/seeker overlap)
+where the trace shows `Dead=false`. But an added exporter diagnostic (temporary fields `invincible`
+from `SaveData.Instance.Assists.Invincible`, `betterInvincible` from `TAS.Gameplay.BetterInvincible`,
+`camera`, `nearSpinners`) shows on the diag trace: invincible=false, betterInvincible=false on every row;
+at `LostLevels|0|e-07` row 247445 the spinner at (16928,-6264) is Visible=1, Collidable=1 and the ducking
+player at (16926,-6266) (duckHurtbox y -6272..-6268) overlaps its Circle(6) — yet the game stays alive
+(deaths counter 0) and flies through the whole spinner field at ~1080 px/s. No hazard death occurs anywhere
+in the 202 trace except the two void rows (`PlayerSeeker` evenIfInvincible death, unmodelled). Do not
+"fix" this by disabling player death; the mechanism of the immunity is still open. Also observed: rows
+247432-442 repeat the same state for 11 rows with freeze=0, transitioning=false, timeRate=1.
+Temporary exporter diagnostics live only in `.tmp\tasrun\celestetas-trace` + `game-trace` DLL (not in the repo);
+`trace-202-diag2.jsonl` (2.7 GB) is diagnostic only.
+
+## Remaining leads (ranked, from the workstream reports)
+
+1. Land launch `56f4089` and re-gate; launch's own slice: 202 affected rooms 19->44 ok, 100pct 11->24 ok.
+2. goldenridge/posspeed/dummy regression follow-ups (above).
+3. Dead cluster mechanism (33 segs) + PlayerSeeker/void (2 segs).
+4. Bumper phase restore is in launch; Puffer depth (Gone curve, Hit), moving DreamBlock tween/ride
+   (2-OldSite|0|d2 x2), movingPlatform/sinkingPlatform JumpThru subclasses, CrushBlock AttackSequence.
+5. Seeker/Oshiro slow-mo timescale, CassetteBlockManager beat phase, ZipMover mid-travel state,
+   conditionBlock/ExitBlock, Core FireBall (non-notCoreMode), `DuckCorrect` (inert in GoldenRidge slice),
+   Moving Cloud depression timing, holdable/glider carry across room transitions.
+6. StAttract (40 segments on 202) is an intentional product exclusion (AGENTS.md).
