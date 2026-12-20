@@ -284,6 +284,7 @@ impl Simulator {
         let static_mover_attachments = initialize_static_mover_attachments(&runtime_map);
         initialize_zip_movers(&mut snapshot, &mut runtime_map);
         initialize_swap_blocks(&mut snapshot, &mut runtime_map);
+        initialize_temple_cracked_blocks(&mut snapshot, &mut runtime_map);
         initialize_bounce_blocks(&mut snapshot, &mut runtime_map);
         initialize_move_blocks(&mut snapshot, &mut runtime_map);
         initialize_theo_crystals(&mut snapshot, &mut runtime_map);
@@ -3969,6 +3970,7 @@ fn solid_at_with_gate(map: &Map, rect: Rect, pusher_index: usize, pusher_collida
                     | EntityKind::MovingSolid
                     | EntityKind::ZipMover
                     | EntityKind::SwapBlock
+                    | EntityKind::TempleCrackedBlock
                     | EntityKind::TempleGate
                     | EntityKind::ExitBlock
                     | EntityKind::InvisibleBarrier
@@ -4644,6 +4646,18 @@ struct SolidCollisionEnv {
     jump_thrus: Vec<Rect>,
 }
 
+/// `TempleCrackedBlock.Added` (`TempleCrackedBlock.cs:53-68`): the block starts
+/// non-collidable and is removed when the player already overlaps it at room
+/// load; otherwise it becomes a permanent Solid.
+fn initialize_temple_cracked_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
+    let player = current_player_rect(p, p.pos.x, p.pos.y);
+    for entity in &mut map.entities {
+        if entity.kind == EntityKind::TempleCrackedBlock && entity.bounds.intersects(player) {
+            park_entity(entity);
+        }
+    }
+}
+
 fn initialize_swap_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
     let block_indices: Vec<usize> = map
         .entities
@@ -4810,6 +4824,7 @@ fn solid_collision_env(map: &Map, pusher_index: usize) -> SolidCollisionEnv {
                 | EntityKind::MovingSolid
                 | EntityKind::ZipMover
                 | EntityKind::SwapBlock
+                | EntityKind::TempleCrackedBlock
                 | EntityKind::ExitBlock
                 | EntityKind::InvisibleBarrier
         ) {
@@ -5170,6 +5185,7 @@ fn advance_bounce_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
                                     | EntityKind::MovingSolid
                                     | EntityKind::ZipMover
                                     | EntityKind::SwapBlock
+                                    | EntityKind::TempleCrackedBlock
                                     | EntityKind::ExitBlock
                                     | EntityKind::InvisibleBarrier
                             )
@@ -5356,6 +5372,7 @@ fn runtime_solid_collision(map: &Map, skip_index: usize, rect: Rect) -> bool {
                         | EntityKind::MovingSolid
                         | EntityKind::ZipMover
                         | EntityKind::SwapBlock
+                        | EntityKind::TempleCrackedBlock
                         | EntityKind::ExitBlock
                         | EntityKind::InvisibleBarrier
                 )
@@ -7539,6 +7556,7 @@ fn falling_block_platform_below(map: &Map, entity_index: usize, below: Rect) -> 
                         | EntityKind::MovingSolid
                         | EntityKind::ZipMover
                         | EntityKind::SwapBlock
+                        | EntityKind::TempleCrackedBlock
                         | EntityKind::TempleGate
                         | EntityKind::ExitBlock
                         | EntityKind::InvisibleBarrier
@@ -11714,6 +11732,7 @@ fn is_solid_entity(kind: EntityKind) -> bool {
             | EntityKind::FloatySpaceBlock
             | EntityKind::ZipMover
             | EntityKind::SwapBlock
+            | EntityKind::TempleCrackedBlock
             | EntityKind::TempleGate
             | EntityKind::DashSwitch
     )
@@ -12912,6 +12931,7 @@ fn load_transition_room(
 
     initialize_zip_movers(p, map);
     initialize_swap_blocks(p, map);
+    initialize_temple_cracked_blocks(p, map);
     initialize_bounce_blocks(p, map);
     initialize_move_blocks(p, map);
     initialize_theo_crystals(p, map);

@@ -105,6 +105,11 @@ pub enum EntityKind {
     /// `DashListener.OnDash`, then returns 0.8 s later. The raw map rectangle is
     /// the collider (`Solid(position, width, height, safe: false)`, `:90`).
     SwapBlock,
+    /// Vanilla `Celeste.TempleCrackedBlock : Solid` (`TempleCrackedBlock.cs:8,22-23`), the
+    /// breakable Mirror Temple wall. The raw map rectangle is its collider; it starts
+    /// `Collidable = false` and `Added` makes it collidable unless the player already
+    /// overlaps it (`:53-68`).
+    TempleCrackedBlock,
     /// Vanilla steerable MoveBlock ("moon block") Solid.
     MoveBlock,
     /// Vanilla 8px-wide TempleGate using CloseBehindPlayerAlways.
@@ -1338,7 +1343,10 @@ pub(crate) fn encode_celeste_rooms(
                     attrs.push(("y", BinaryValue::Int(y)));
                     Some(element_vec(&entity.name, attrs, vec![]))
                 }
-                EntityKind::Decoration | EntityKind::SummitGem | EntityKind::Unknown => None,
+                EntityKind::Decoration
+                | EntityKind::SummitGem
+                | EntityKind::Unknown
+                | EntityKind::TempleCrackedBlock => None,
             };
             if let Some(encoded) = encoded {
                 entities.push(encoded);
@@ -1771,6 +1779,7 @@ fn map_from_binary_inner(
                 "glider" => EntityKind::Glider,
                 "zipMover" => EntityKind::ZipMover,
                 "swapBlock" => EntityKind::SwapBlock,
+                "templeCrackedBlock" => EntityKind::TempleCrackedBlock,
                 "moveBlock" => EntityKind::MoveBlock,
                 "templeGate" => EntityKind::TempleGate,
                 "cassetteBlock" => EntityKind::CassetteBlock,
@@ -2451,6 +2460,7 @@ impl Map {
                         | EntityKind::MovingSolid
                         | EntityKind::ZipMover
                         | EntityKind::SwapBlock
+                        | EntityKind::TempleCrackedBlock
                         | EntityKind::TempleGate
                         // Kept in step with `sim::is_solid_entity`: this list is what the
                         // ground probe consults, so a kind added only there is inert.
