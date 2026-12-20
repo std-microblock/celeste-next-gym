@@ -1183,13 +1183,26 @@ fn initialize_fling_birds(p: &PlayerSnapshot, map: &mut Map, room: &mut RoomCoro
         fling_target_speed: Vec2::default(),
         fling_accel: 0.0,
         node_segments: vec![fling_bird_nodes(&map.entities[first])],
+        segments_waiting: vec![map.entities[first].single_use],
+        lightning_removed: false,
         segment_index: 0,
         routine_phase: 0,
         routine_timer: 0.0,
         carrying: false,
+        movement: BIRD_MOVE_NONE,
+        move_kind: BIRD_CURVE_NODE,
+        move_node_index: 0,
+        move_curve_from: Vec2::default(),
+        move_curve_control: Vec2::default(),
+        move_curve_to: Vec2::default(),
+        move_curve_duration: 0.0,
+        move_curve_t: 0.0,
+        leave_phase: 0,
+        removed: false,
     };
     for &index in &indices[1..] {
         state.node_segments.push(fling_bird_nodes(&map.entities[index]));
+        state.segments_waiting.push(map.entities[index].single_use);
         park_entity(&mut map.entities[index]);
     }
     if p.pos.x > state.position.x {
@@ -1199,76 +1212,304 @@ fn initialize_fling_birds(p: &PlayerSnapshot, map: &mut Map, room: &mut RoomCoro
     room.fling_birds.push(state);
 }
 
+/// `SimpleCurve.GetPoint` (`Monocle/SimpleCurve.cs:28-32`): the quadratic Bezier evaluated with the
+/// source's float operation order (`num * num * Begin + 2f * num * percent * Control +
+/// percent * percent * End`).
+fn fling_bird_curve_point(from: Vec2, control: Vec2, to: Vec2, percent: f32) -> Vec2 {
+    let num = 1.0f32 - percent;
+    let begin_weight = num * num;
+    let control_weight = (2.0f32 * num) * percent;
+    let end_weight = percent * percent;
+    Vec2::new(
+        begin_weight * from.x + control_weight * control.x + end_weight * to.x,
+        begin_weight * from.y + control_weight * control.y + end_weight * to.y,
+    )
+}
+
+/// `SimpleCurve.GetLengthParametric(32)` (`SimpleCurve.cs:34-45`): the polyline length used to
+/// derive `MoveOnCurve`'s duration (`FlingBird.cs:278`).
+fn fling_bird_curve_length(from: Vec2, control: Vec2, to: Vec2) -> f32 {
+    let mut previous = from;
+    let mut total = 0.0f32;
+    for index in 1..=32 {
+        let percent = index as f32 / 32.0f32;
+        let point = fling_bird_curve_point(from, control, to, percent);
+        total += vector_length(Vec2::new(point.x - previous.x, point.y - previous.y));
+        previous = point;
+    }
+    total
+}
+
+fn fling_bird_floor(value: Vec2) -> Vec2 {
+    Vec2::new(value.x.floor(), value.y.floor())
+}
+
+/// Begin a `MoveOnCurve(from, anchor, to)` nested enumerator (`FlingBird.cs:275-295`): the curve
+/// and its `duration = GetLengthParametric(32) / 500f` are computed when the nested coroutine
+/// first runs, and the first loop step uses `t = 0.016f` on the frame after the parent yields it.
+fn start_fling_bird_curve(
+    bird: &mut FlingBirdState,
+    kind: u8,
+    from: Vec2,
+    control: Vec2,
+    to: Vec2,
+) {
+    bird.move_kind = kind;
+    bird.move_curve_from = from;
+    bird.move_curve_control = control;
+    bird.move_curve_to = to;
+    bird.move_curve_duration = fling_bird_curve_length(from, control, to) / 500.0;
+    bird.move_curve_t = 0.0;
+    bird.movement = BIRD_MOVE_CURVE_START;
+}
+
+/// The `MoveRoutine` body (`FlingBird.cs:223-264`) from its `for` loop through the segment/bridge
+/// transition. Each `yield return MoveOnCurve(...)` is a nested coroutine: the parent does not run
+/// again until the frame after the nested enumerator finishes.
+fn continue_fling_bird_move_routine(bird: &mut FlingBirdState) {
+    let segment_len = bird.node_segments[bird.segment_index].len();
+    if bird.move_node_index + 1 < segment_len {
+        let from = bird.position;
+        let control = bird.node_segments[bird.segment_index][bird.move_node_index];
+        let to = bird.node_segments[bird.segment_index][bird.move_node_index + 1];
+        start_fling_bird_curve(bird, BIRD_CURVE_NODE, from, control, to);
+        return;
+    }
+    bird.segment_index += 1;
+    if bird.segment_index >= bird.node_segments.len() {
+        bird.state = FLING_BIRD_WAIT_FOR_LIGHTNING_CLEAR;
+        bird.movement = BIRD_MOVE_NONE;
+        return;
+    }
+    let from = bird.position;
+    let control = bird.node_segments[bird.segment_index - 1]
+        .last()
+        .copied()
+        .unwrap_or(from);
+    let to = bird.node_segments[bird.segment_index][0];
+    start_fling_bird_curve(bird, BIRD_CURVE_BRIDGE, from, control, to);
+}
+
+/// Advance the `MoveRoutine` coroutine on `FlingBird`: `BIRD_MOVE_FRESH` is the first `MoveNext`
+/// (sets `state = Move` and yields the first curve), `CURVE_START`/`CURVE_RUN` are the nested
+/// `MoveOnCurve` steps, and `RESUME` is the parent resuming the frame after the nested enumerator
+/// finished (`Position = to`).
+fn advance_fling_bird_move_routine(bird: &mut FlingBirdState, delta: f32) {
+    match bird.movement {
+        BIRD_MOVE_FRESH => {
+            bird.state = FLING_BIRD_MOVE;
+            bird.move_node_index = 1;
+            continue_fling_bird_move_routine(bird);
+        }
+        BIRD_MOVE_CURVE_START => {
+            bird.move_curve_t = 0.016f32;
+            if bird.move_curve_t <= 1.0 {
+                let point = fling_bird_curve_point(
+                    bird.move_curve_from,
+                    bird.move_curve_control,
+                    bird.move_curve_to,
+                    bird.move_curve_t,
+                );
+                bird.position = fling_bird_floor(point);
+                bird.movement = BIRD_MOVE_CURVE_RUN;
+            } else {
+                bird.position = bird.move_curve_to;
+                bird.movement = BIRD_MOVE_RESUME;
+            }
+        }
+        BIRD_MOVE_CURVE_RUN => {
+            bird.move_curve_t += delta / bird.move_curve_duration;
+            if bird.move_curve_t <= 1.0 {
+                let point = fling_bird_curve_point(
+                    bird.move_curve_from,
+                    bird.move_curve_control,
+                    bird.move_curve_to,
+                    bird.move_curve_t,
+                );
+                bird.position = fling_bird_floor(point);
+            } else {
+                bird.position = bird.move_curve_to;
+                bird.movement = BIRD_MOVE_RESUME;
+            }
+        }
+        BIRD_MOVE_RESUME => match bird.move_kind {
+            BIRD_CURVE_NODE => {
+                bird.move_node_index += 2;
+                continue_fling_bird_move_routine(bird);
+            }
+            _ => {
+                bird.state = FLING_BIRD_WAIT;
+                bird.movement = BIRD_MOVE_NONE;
+            }
+        },
+        _ => {}
+    }
+}
+
+/// `LeaveRoutine` (`FlingBird.cs:266-273`): once the lightning is gone the bird flies off the
+/// right edge of the room (`(Bounds.Right + 32, base.Y)`) and removes itself. It is the same
+/// nested `MoveOnCurve` shape as `MoveRoutine`.
+fn advance_fling_bird_leave_routine(
+    bird: &mut FlingBirdState,
+    bounds: Rect,
+    delta: f32,
+) {
+    match bird.leave_phase {
+        1 => {
+            let target = Vec2::new(bounds.x + bounds.width + 32.0, bird.position.y);
+            let control = Vec2::new(
+                (bird.position.x + target.x) * 0.5,
+                (bird.position.y + target.y) * 0.5 - 12.0,
+            );
+            bird.move_curve_from = bird.position;
+            bird.move_curve_control = control;
+            bird.move_curve_to = target;
+            bird.move_curve_duration = fling_bird_curve_length(bird.position, control, target) / 500.0;
+            bird.move_curve_t = 0.0;
+            bird.leave_phase = 2;
+        }
+        2 => {
+            bird.move_curve_t = 0.016f32;
+            if bird.move_curve_t <= 1.0 {
+                let point = fling_bird_curve_point(
+                    bird.move_curve_from,
+                    bird.move_curve_control,
+                    bird.move_curve_to,
+                    bird.move_curve_t,
+                );
+                bird.position = fling_bird_floor(point);
+                bird.leave_phase = 3;
+            } else {
+                bird.position = bird.move_curve_to;
+                bird.leave_phase = 4;
+            }
+        }
+        3 => {
+            bird.move_curve_t += delta / bird.move_curve_duration;
+            if bird.move_curve_t <= 1.0 {
+                let point = fling_bird_curve_point(
+                    bird.move_curve_from,
+                    bird.move_curve_control,
+                    bird.move_curve_to,
+                    bird.move_curve_t,
+                );
+                bird.position = fling_bird_floor(point);
+            } else {
+                bird.position = bird.move_curve_to;
+                bird.leave_phase = 4;
+            }
+        }
+        4 => {
+            bird.removed = true;
+            bird.leave_phase = 0;
+        }
+        _ => {}
+    }
+}
+
 /// The bird's own `Update` (`FlingBird.cs:140-186`) together with the `DoFlingRoutine` coroutine that
-/// lives on it (`:188-221`). `FlingBird.Depth = -1` (`:55`) sorts above the player's 0, so this runs
-/// before `Player.Update` - which is what makes the routine's `Celeste.Freeze(0.05f)` and
-/// `Engine.TimeRate = 0.8f` land on the frames the trace shows them.
+/// lives on it (`:188-221`), its `MoveRoutine`/`MoveOnCurve` flight (`:223-295`) and the
+/// `LeaveRoutine` (`:266-273`). `EntityList.Update` runs in descending depth
+/// (`EntityList.CompareDepth = Math.Sign(b.actualDepth - a.actualDepth)`), so `FlingBird.Depth = -1`
+/// (`FlingBird.cs:55`) updates **after** `Player.Update`: the player's collider poll adds
+/// `DoFlingRoutine` during the trigger frame's `Player.Update`, and the bird's own update later that
+/// same frame is what runs the routine's first `MoveNext` (`Engine.TimeRate = 0.8f`) and moves the
+/// bird.
 fn advance_fling_birds(p: &mut PlayerSnapshot, map: &mut Map, room: &mut RoomCoroutineState) {
     let delta = p.frame_delta_time;
+    let lightning_exists = map.entities.iter().any(|entity| entity.name == "lightning");
     for bird in room.fling_birds.iter_mut() {
+        if bird.removed {
+            continue;
+        }
         // `base.Update()` - every component, `DoFlingRoutine` included - runs before the state switch
-        // (`FlingBird.cs:142-147`).
+        // (`FlingBird.cs:142-147`). A coroutine added earlier in this same frame (Skip, or the end
+        // of DoFlingRoutine's 0.3 s tail) is *not* iterated by `ComponentList.Update`'s locked
+        // `foreach` until the next frame.
+        let move_at_base_update_start = bird.movement;
         match bird.routine_phase {
-            0 => {}
             1 => {
-                // `while (flingSpeed != Vector2.Zero) yield return null;` (`:198-201`)
+                // First `MoveNext` of `DoFlingRoutine`: camera zoom (visual), then
+                // `Engine.TimeRate = 0.8f` (`:196`), then the `while (flingSpeed != Vector2.Zero)`
+                // loop's first `yield return null` (`:198-201`).
+                p.time_rate = 0.8;
+                bird.routine_phase = 2;
+            }
+            2 => {
+                // Resuming from `yield return null`: the `while` condition is re-checked at the top
+                // of the next `MoveNext`, so an already-zero `flingSpeed` falls through the same
+                // frame that observes it.
                 if bird.fling_speed == Vec2::default() {
                     bird.fling_speed = Vec2::new(-140.0, 140.0);
                     bird.fling_target_speed = Vec2::default();
                     bird.fling_accel = 1400.0;
-                    bird.routine_phase = 2;
-                    bird.routine_timer = 0.1;
-                }
-            }
-            2 => {
-                if bird.routine_timer > 0.0 {
-                    bird.routine_timer -= delta;
-                } else {
-                    // `Celeste.Freeze(0.05f)` (`:208`), then the throw ramp onto `FlingSpeed`.
-                    p.freeze_timer = p.freeze_timer.max(0.05);
-                    bird.fling_target_speed = FLING_BIRD_SPEED;
-                    bird.fling_accel = 6000.0;
                     bird.routine_phase = 3;
                     bird.routine_timer = 0.1;
                 }
             }
-            3 => {
+            3 | 4 | 5 => {
                 if bird.routine_timer > 0.0 {
                     bird.routine_timer -= delta;
                 } else {
-                    // `Engine.TimeRate = 1f; ... player.FinishFlingBird();` (`:213-216`)
-                    p.time_rate = 1.0;
-                    finish_fling_bird(p);
-                    bird.carrying = false;
-                    bird.fling_target_speed = Vec2::default();
-                    bird.fling_accel = 4000.0;
-                    bird.routine_phase = 4;
-                    bird.routine_timer = 0.3;
-                }
-            }
-            4 => {
-                if bird.routine_timer > 0.0 {
-                    bird.routine_timer -= delta;
-                } else {
-                    // `yield return 0.3f; Add(new Coroutine(MoveRoutine()))` (`:219-220`). The curve
-                    // flight itself is not modelled yet, so the bird simply stops here.
-                    bird.routine_phase = 5;
+                    match bird.routine_phase {
+                        3 => {
+                            // `Celeste.Freeze(0.05f)` (`:208`), then the throw ramp onto `FlingSpeed`.
+                            p.freeze_timer = p.freeze_timer.max(0.05);
+                            bird.fling_target_speed = FLING_BIRD_SPEED;
+                            bird.fling_accel = 6000.0;
+                            bird.routine_phase = 4;
+                            bird.routine_timer = 0.1;
+                        }
+                        4 => {
+                            // `Engine.TimeRate = 1f; ... player.FinishFlingBird();` (`:213-216`)
+                            p.time_rate = 1.0;
+                            finish_fling_bird(p);
+                            bird.carrying = false;
+                            bird.fling_target_speed = Vec2::default();
+                            bird.fling_accel = 4000.0;
+                            bird.routine_phase = 5;
+                            bird.routine_timer = 0.3;
+                        }
+                        5 => {
+                            // `yield return 0.3f; Add(new Coroutine(MoveRoutine()))` (`:219-220`).
+                            // The newly added coroutine starts on the next frame's `base.Update`.
+                            if bird.movement == BIRD_MOVE_NONE {
+                                bird.movement = BIRD_MOVE_FRESH;
+                            }
+                            bird.routine_phase = 6;
+                        }
+                        _ => {}
+                    }
                 }
             }
             _ => {}
         }
+        if move_at_base_update_start != BIRD_MOVE_NONE {
+            advance_fling_bird_move_routine(bird, delta);
+        }
+        if bird.leave_phase != 0 {
+            advance_fling_bird_leave_routine(bird, map.bounds, delta);
+        }
         match bird.state {
             FLING_BIRD_WAIT => {
-                // `entity.X - base.X >= 100f` (`:152`): the player has run past the bird, so it skips
-                // straight to `MoveRoutine` and can never fling.
-                if p.pos.x - bird.position.x >= FLING_BIRD_SKIP_DIST {
+                // `entity.X - base.X >= 100f` (`:152`): the player has run past the bird, so it
+                // skips straight to `MoveRoutine` and can never fling. `Skip()` adds the coroutine
+                // during the bird's own Update, so it first runs next frame.
+                let waiting_for_lightning = bird
+                    .segments_waiting
+                    .get(bird.segment_index)
+                    .copied()
+                    .unwrap_or(false)
+                    && bird.lightning_removed;
+                if p.pos.x - bird.position.x >= FLING_BIRD_SKIP_DIST || waiting_for_lightning {
                     bird.state = FLING_BIRD_MOVE;
+                    bird.movement = BIRD_MOVE_FRESH;
                 }
             }
             FLING_BIRD_FLING => {
                 // `States.Fling` (`:168-174`).
                 if bird.fling_accel > 0.0 {
-                    bird.fling_speed = approach_vec(
+                    bird.fling_speed = approach_vec_fna(
                         bird.fling_speed,
                         bird.fling_target_speed,
                         bird.fling_accel * delta,
@@ -1279,10 +1520,22 @@ fn advance_fling_birds(p: &mut PlayerSnapshot, map: &mut Map, room: &mut RoomCor
                     bird.position.y + bird.fling_speed.y * delta,
                 );
             }
+            FLING_BIRD_WAIT_FOR_LIGHTNING_CLEAR => {
+                // `Scene.Entities.FindFirst<Lightning>() == null || base.X > level.Bounds.Right`
+                // (`:176`): only an actual `lightning` entity blocks the departure (not
+                // `lightningBlock`).
+                if !lightning_exists || bird.position.x > map.bounds.x + map.bounds.width {
+                    bird.state = FLING_BIRD_LEAVING;
+                    bird.leave_phase = 1;
+                }
+            }
             _ => {}
         }
     }
     for bird in &room.fling_birds {
+        if bird.removed {
+            continue;
+        }
         if let Some(entity) = map.entities.get_mut(bird.entity_index) {
             entity.bounds.x = bird.position.x;
             entity.bounds.y = bird.position.y;
@@ -1385,6 +1638,23 @@ struct CrumbleBlockState {
 const FLING_BIRD_WAIT: u8 = 0;
 const FLING_BIRD_FLING: u8 = 1;
 const FLING_BIRD_MOVE: u8 = 2;
+const FLING_BIRD_WAIT_FOR_LIGHTNING_CLEAR: u8 = 3;
+const FLING_BIRD_LEAVING: u8 = 4;
+
+/// The `MoveRoutine` coroutine's position (`FlingBird.cs:223-264`, `MoveOnCurve` `:275-295`).
+const BIRD_MOVE_NONE: u8 = 0;
+/// `MoveRoutine` was added but its first `MoveNext` has not run yet.
+const BIRD_MOVE_FRESH: u8 = 1;
+/// The parent yielded a nested `MoveOnCurve`; the nested enumerator's first `MoveNext` is pending.
+const BIRD_MOVE_CURVE_START: u8 = 2;
+/// The nested `MoveOnCurve` is inside its `for (float t = 0.016f; t <= 1f; t += DeltaTime / duration)`.
+const BIRD_MOVE_CURVE_RUN: u8 = 3;
+/// The nested enumerator returned false; the parent `MoveRoutine` resumes on the next frame.
+const BIRD_MOVE_RESUME: u8 = 4;
+/// Which `yield return MoveOnCurve(...)` the parent is at: a node pair or the bridge to the next
+/// bird's segment.
+const BIRD_CURVE_NODE: u8 = 0;
+const BIRD_CURVE_BRIDGE: u8 = 1;
 
 /// `FlingBird.SkipDist = 100f` (`FlingBird.cs:22`): a waiting bird the player has run this far past
 /// skips straight to `MoveRoutine`.
@@ -1421,6 +1691,12 @@ struct FlingBirdState {
     /// `FlingBird.NodeSegments` (`:46`) after `Awake` merged every same-room bird into this one, so
     /// `node_segments[segment_index][0]` is the bird's wait position for the next fling.
     node_segments: Vec<Vec<Vec2>>,
+    /// `FlingBird.SegmentsWaiting` (`:48`): each merged bird's `data.Bool("waiting")`, decoded into
+    /// `Entity.single_use` (`FlingBird.cs:80-84`). Checked together with `LightningRemoved` in
+    /// `States.Wait` (`:156`); no `LightningBreakerBox` is modelled, so it stays false.
+    segments_waiting: Vec<bool>,
+    /// `FlingBird.LightningRemoved` (`:50`), written by `Lightning.RemoveRoutine` (`Lightning.cs:205-209`).
+    lightning_removed: bool,
     /// `FlingBird.segmentIndex` (`:44`).
     segment_index: usize,
     /// `DoFlingRoutine` (`:188-221`) phase: 0 is idle (no routine), 1 waits for `flingSpeed` to reach
@@ -1433,6 +1709,25 @@ struct FlingBirdState {
     routine_timer: f32,
     /// `Player.flingBird == this`, i.e. this bird is the one `StFlingBird` tethers the player to.
     carrying: bool,
+    /// `MoveRoutine` coroutine phase, one of the `BIRD_MOVE_*` constants.
+    movement: u8,
+    /// Which nested `MoveOnCurve` kind the current curve is (`BIRD_CURVE_*`).
+    move_kind: u8,
+    /// `MoveRoutine`'s local `nodeIndex` (`:229`).
+    move_node_index: usize,
+    /// The active `MoveOnCurve(from, anchor, to)` arguments (`:275-278`).
+    move_curve_from: Vec2,
+    move_curve_control: Vec2,
+    move_curve_to: Vec2,
+    /// `duration = curve.GetLengthParametric(32) / 500f` (`:278`).
+    move_curve_duration: f32,
+    /// The loop variable `t` (`:281`).
+    move_curve_t: f32,
+    /// `LeaveRoutine` coroutine phase (`:266-273`): 0 idle, 1 fresh, 2 curve start, 3 curve run,
+    /// 4 curve done / `RemoveSelf`.
+    leave_phase: u8,
+    /// `RemoveSelf()` was called: the bird no longer updates or collides.
+    removed: bool,
 }
 
 /// Per-room entity coroutine state, held on the `Simulator` (which clones for `fork`) rather than
@@ -4513,6 +4808,28 @@ fn approach_vec(value: Vec2, target: Vec2, max_move: f32) -> Vec2 {
     }
 }
 
+/// `Calc.Approach(Vector2, Vector2, float)` (`Monocle/Calc.cs:1041-1054`) with FNA's
+/// `Vector2.Normalize` arithmetic: `1f / Length()` is multiplied into each component, then the
+/// normalized vector is scaled by `maxMove` and added to `val`. The reciprocal-multiply rounding
+/// differs from `delta / magnitude * maxMove` by an ulp, which the FlingBird trace exposes in the
+/// player's tether `movementCounter`.
+fn approach_vec_fna(value: Vec2, target: Vec2, max_move: f32) -> Vec2 {
+    if max_move == 0.0 || value == target {
+        return value;
+    }
+    let delta = Vec2::new(target.x - value.x, target.y - value.y);
+    let magnitude = vector_length(delta);
+    if magnitude < max_move {
+        return target;
+    }
+    let inverse = 1.0f32 / magnitude;
+    let normalized = Vec2::new(delta.x * inverse, delta.y * inverse);
+    Vec2::new(
+        value.x + normalized.x * max_move,
+        value.y + normalized.y * max_move,
+    )
+}
+
 fn bounce_block_player_check(p: &PlayerSnapshot, bounds: Rect) -> bool {
     let player = current_player_rect(p, p.pos.x, p.pos.y);
     let above = Rect::new(bounds.x, bounds.y - 1.0, bounds.width, bounds.height);
@@ -7218,9 +7535,6 @@ fn step(
         p.on_ground = grounded(p, map);
         return Ok(());
     }
-    // `FlingBird.Depth = -1` (`FlingBird.cs:55`) sorts above `Player`'s, so the bird's own update and
-    // its `DoFlingRoutine` run before `Player.Update`.
-    advance_fling_birds(p, map, room);
     // Killbox has no TransitionUpdate tag. On ordinary frames its room-entity
     // Update runs before Player.Update and applies the source 32 px hysteresis
     // thresholds before its PlayerCollider can fire later in the frame.
@@ -7513,6 +7827,14 @@ fn step(
     advance_bumpers(p, map);
     advance_refills(p, map);
     interact(p, map, input, lookout_booster_box, &mut room.fling_birds);
+    // `EntityList.Update` runs in descending depth
+    // (`EntityList.CompareDepth = Math.Sign(b.actualDepth - a.actualDepth)`), so `Player` (depth 0)
+    // updates before `FlingBird` (`Depth = -1`, `FlingBird.cs:55`). The trigger frame's
+    // `Player.Update` adds `DoFlingRoutine` through the collider poll, and the bird's update later
+    // in the same frame runs that coroutine's first `MoveNext` and the `States.Fling` movement;
+    // `FinishFlingBird` likewise lands after the tethering `Player.Update`, so `StNormal` runs from
+    // the next frame.
+    advance_fling_birds(p, map, room);
     try_begin_lookout(p, map, input);
     advance_lookouts(p, map, input, menu_cancel_pressed);
     update_strawberry_train(p);
@@ -24616,8 +24938,11 @@ mod tests {
     /// The Farewell carrier end to end on two frames: `FlingBird.OnPlayer` (`FlingBird.cs:125-138`)
     /// fires from the `Circle(16)` contact while the bird is in `States.Wait`, `Player.DoFlingBird`
     /// (`Player.cs:5541-5554`) puts the player in `StFlingBird` and `FlingBirdBegin` (`:5568-5572`)
-    /// refills dash and stamina, the routine's `Engine.TimeRate = 0.8f` (`FlingBird.cs:196`) applies
-    /// from the *next* frame, and `Player.FlingBirdUpdate` (`:5578-5583`) then tethers the player.
+    /// refills dash and stamina. `EntityList.Update` is descending-depth, so the bird's own update
+    /// runs after `Player.Update` in the same trigger frame: its freshly added `DoFlingRoutine` gets
+    /// its first `MoveNext` (`Engine.TimeRate = 0.8f`, `FlingBird.cs:196`) and `States.Fling`
+    /// approaches `flingSpeed` toward zero and integrates one step (`:168-174`). On the next frame
+    /// `Player.FlingBirdUpdate` (`:5578-5583`) tethers the player to that new bird position.
     #[test]
     fn fling_bird_contact_enters_st_fling_bird_and_tethers_the_player() {
         let map = Map {
@@ -24653,10 +24978,14 @@ mod tests {
         assert_eq!(bird.state, FLING_BIRD_FLING);
         assert!(bird.carrying);
         // `flingSpeed = player.Speed * 0.4f; flingSpeed.Y = 120f;` (`FlingBird.cs:129-130`): the Y
-        // component is forced, the X one is the player's pre-trigger speed scaled by 0.4.
+        // component started at 120 and the X one is the player's pre-trigger speed scaled by 0.4.
+        // The same frame's `States.Fling` then runs `Calc.Approach(flingSpeed, Zero, 1000 * dt)`
+        // and moves by the resulting speed, so the exported velocity has already shrunk.
         assert!(bird.fling_speed.x > 0.0 && bird.fling_speed.x <= 300.0 * 0.4);
-        assert_eq!(bird.fling_speed.y, 120.0);
+        assert!(bird.fling_speed.y > 0.0 && bird.fling_speed.y < 120.0);
         let bird_position = bird.position;
+        assert!(bird_position.x > 64.0, "the trigger frame already integrates the fling");
+        assert!(bird_position.y > 100.0, "the fling starts downward");
 
         // The second frame is the first with the 0.8-scaled delta: the bird integrates its fling
         // speed and the state-24 arm tethers the player toward `bird.Y + 8 + Collider.Height`.
@@ -24667,5 +24996,89 @@ mod tests {
         assert!(second.pos.x >= first.pos.x, "the tether never drags the player left");
         assert!(second.pos.y > first.pos.y, "the player settles onto the tether point");
         assert!(simulator.room.fling_birds[0].position.y > bird_position.y);
+    }
+
+    /// `FlingBird.MoveRoutine`/`MoveOnCurve` (`FlingBird.cs:223-295`): after `Awake` merges two
+    /// same-room birds, the first bird's `MoveRoutine` flies the Bezier curves of its own segment
+    /// (`nodeIndex = 1, 3, ...`, `t = 0.016f, += DeltaTime / duration`, `Position = GetPoint(t).Floor()`)
+    /// and then bridges from its last position to the next bird's wait position through the
+    /// previous segment's final node, ending in `States.Wait` there. One nested `MoveOnCurve` frame
+    /// performs no movement before the first `t = 0.016f` point, and the parent resumes the frame
+    /// after the nested enumerator returns.
+    #[test]
+    fn fling_bird_move_routine_follows_curves_to_the_next_segment() {
+        let map = Map {
+            bounds: Rect::new(0.0, 0.0, 400.0, 300.0),
+            entities: vec![
+                crate::Entity {
+                    kind: EntityKind::FlingBird,
+                    bounds: Rect::new(100.0, 100.0, 8.0, 8.0),
+                    direction: Vec2::default(),
+                    shielded: false,
+                    single_use: false,
+                    nodes: vec![
+                        Vec2::new(140.0, 60.0),
+                        Vec2::new(180.0, 100.0),
+                        Vec2::new(220.0, 120.0),
+                    ],
+                    name: "flingBird".to_owned(),
+                },
+                crate::Entity {
+                    kind: EntityKind::FlingBird,
+                    bounds: Rect::new(260.0, 100.0, 8.0, 8.0),
+                    direction: Vec2::default(),
+                    shielded: false,
+                    single_use: false,
+                    nodes: vec![Vec2::new(300.0, 60.0)],
+                    name: "flingBird".to_owned(),
+                },
+            ],
+            ..Map::default()
+        };
+        let player = PlayerSnapshot {
+            pos: Vec2::new(10.0, 100.0),
+            ..PlayerSnapshot::default()
+        };
+        let mut simulator = Simulator::new(player, &map).unwrap();
+        simulator.step(InputState::default()).unwrap();
+        {
+            let bird = &mut simulator.room.fling_birds[0];
+            assert_eq!(bird.node_segments.len(), 2);
+            assert_eq!(bird.node_segments[1][0], Vec2::new(260.0, 100.0));
+            bird.state = FLING_BIRD_MOVE;
+            bird.movement = BIRD_MOVE_FRESH;
+            bird.routine_phase = 6;
+            bird.fling_speed = Vec2::default();
+            bird.fling_accel = 0.0;
+        }
+        let mut saw_curve_point = false;
+        let mut arrived = false;
+        for _ in 0..400 {
+            let before = simulator.room.fling_birds[0].position;
+            simulator.step(InputState::default()).unwrap();
+            let bird = &simulator.room.fling_birds[0];
+            if bird.movement == BIRD_MOVE_CURVE_START && bird.move_kind == BIRD_CURVE_NODE {
+                assert_eq!(
+                    before, bird.position,
+                    "the frame that yields MoveOnCurve does not move the bird yet"
+                );
+            }
+            if bird.movement == BIRD_MOVE_CURVE_RUN && bird.move_kind == BIRD_CURVE_NODE {
+                saw_curve_point = true;
+            }
+            if bird.state == FLING_BIRD_WAIT
+                && bird.movement == BIRD_MOVE_NONE
+                && bird.segment_index == 1
+            {
+                arrived = true;
+                break;
+            }
+        }
+        assert!(saw_curve_point, "the node-pair curve must run");
+        assert!(arrived, "MoveRoutine must bridge into the next segment's Wait state");
+        let bird = &simulator.room.fling_birds[0];
+        assert_eq!(bird.position, Vec2::new(260.0, 100.0));
+        assert_eq!(bird.segment_index, 1);
+        assert_eq!(bird.state, FLING_BIRD_WAIT);
     }
 }
