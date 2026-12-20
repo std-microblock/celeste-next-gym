@@ -2012,14 +2012,19 @@ fn advance_switch_gates(
                 let t = (state.switch_gates[index].timer / SWITCH_GATE_SLIDE).min(1.0);
                 let eased = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
                 if let Some(entity) = map.entities.get_mut(gate.entity_index) {
-                    // `Solid.MoveTo(position)` is `MoveHExact((int)(position.X - X))` with the same
-                    // on Y, so the tween's fractional target is quantized by *truncation toward
-                    // zero* against the collider's current position - not by rounding the
-                    // interpolated position. Rounding here cost one frame on two segments.
+                    // `Platform.MoveTo(position)` (`Platform.cs:241-245`) calls `MoveToX`/`MoveToY`
+                    // -> `MoveH(x - ExactPosition.X)` (`Platform.cs:150-170`): the fractional delta
+                    // goes through `Platform.movementCounter` and is committed with
+                    // `(int)Math.Round(counter)` (banker's rounding), the counter keeping the
+                    // remainder. Since `ExactPosition = Position + movementCounter`, each axis
+                    // lands on `Round(desired - Position)` - i.e. the interpolated target rounded
+                    // ties-to-even, NOT truncated toward zero.
                     let x_target = gate.start.x + (gate.target.x - gate.start.x) * eased;
                     let y_target = gate.start.y + (gate.target.y - gate.start.y) * eased;
-                    entity.bounds.x += (x_target - entity.bounds.x) as i32 as f32;
-                    entity.bounds.y += (y_target - entity.bounds.y) as i32 as f32;
+                    let move_x = (x_target - entity.bounds.x).round_ties_even();
+                    let move_y = (y_target - entity.bounds.y).round_ties_even();
+                    entity.bounds.x += move_x;
+                    entity.bounds.y += move_y;
                 }
                 if t >= 1.0 {
                     state.switch_gates[index].phase = 5;
