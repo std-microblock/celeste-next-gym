@@ -2078,12 +2078,6 @@ fn advance_switch_gates(
 
 ) {
     let dt = p.frame_delta_time;
-    // The gate's `while (!Switch.Check(Scene))` coroutine observes the activations as they stand
-    // when its own update runs, so `all_on` is sampled *before* this frame's `TouchSwitch`
-    // activations are applied.
-    let all_on = state.switches_on
-        || (!state.touch_switches.is_empty()
-            && state.touch_switches.iter().all(|switch| switch.activated));
     // `TouchSwitch.OnPlayer` (`TouchSwitch.cs:104-110`) runs from the `PlayerCollider` pass, so it
     // sees the live hurtbox; the 30x30 activation box is the switch's own decoded rectangle.
     let hurtbox = current_player_hurt_rect(p);
@@ -2107,6 +2101,15 @@ fn advance_switch_gates(
             state.touch_switches[index].activated = true;
         }
     }
+    // `SwitchGate` is a `Platform`, whose depth is -9000 (`Platform.cs:45`, `SwitchGate.cs:7`),
+    // while the Player is depth 0 (`Player.cs:1121`); `EntityList.CompareDepth` sorts larger
+    // actualDepth first, so the gate's coroutine runs *after* Player.Update in the same frame.
+    // The `PlayerCollider` loop inside Player.Update has already fired this frame's
+    // `TouchSwitch.OnPlayer` activations, so the gate's `Switch.Check` sees them immediately and
+    // its sequence starts on the activation frame itself.
+    let all_on = state.switches_on
+        || (!state.touch_switches.is_empty()
+            && state.touch_switches.iter().all(|switch| switch.activated));
     for index in 0..state.switch_gates.len() {
         let gate = state.switch_gates[index];
         match gate.phase {
@@ -2158,8 +2161,8 @@ fn advance_switch_gates(
                 // `Tween.Create(..., start: true)` is added from inside the coroutine while
                 // `ComponentList.Update` is locked; Monocle flushes the add only after the
                 // component loop, so the tween's first `Update` is the frame after creation and
-                // its first step is `Percent = dt / Duration` (elapsed dt, i.e. half of the old
-                // primed step). Start the timer at zero and let the following frame add dt.
+                // its first step is `Percent = dt / Duration`. Start the timer at zero and let
+                // the following frame add dt.
                 state.switch_gates[index].phase = 4;
                 state.switch_gates[index].timer = 0.0;
             }
