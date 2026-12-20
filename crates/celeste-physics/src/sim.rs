@@ -2208,22 +2208,26 @@ fn advance_switch_gates(
                 let x_target = gate.start.x + (gate.target.x - gate.start.x) * eased;
                 let y_target = gate.start.y + (gate.target.y - gate.start.y) * eased;
                 let env = solid_collision_env(map, gate.entity_index);
-                let entity = &mut map.entities[gate.entity_index];
-                let mut lift = Vec2::default();
-                let exact_x = entity.bounds.x + gate.remainder.x;
-                let move_h = x_target - exact_x;
-                lift.x = move_h / dt;
-                gate.remainder.x += move_h;
-                let whole_x = gate.remainder.x.round_ties_even();
-                gate.remainder.x -= whole_x;
-                move_runtime_solid_exact(p, &mut entity.bounds, &env, true, whole_x, lift);
-                let exact_y = entity.bounds.y + gate.remainder.y;
-                let move_v = y_target - exact_y;
-                lift.y = move_v / dt;
-                gate.remainder.y += move_v;
-                let whole_y = gate.remainder.y.round_ties_even();
-                gate.remainder.y -= whole_y;
-                move_runtime_solid_exact(p, &mut entity.bounds, &env, false, whole_y, lift);
+                // A snapshot restored from a mid-transition anchor can carry a gate index from
+                // the room being left; `get_mut` (as the previous code used) skips it. The
+                // transition path itself rebuilds the gate state in `load_transition_room`.
+                if let Some(entity) = map.entities.get_mut(gate.entity_index) {
+                    let mut lift = Vec2::default();
+                    let exact_x = entity.bounds.x + gate.remainder.x;
+                    let move_h = x_target - exact_x;
+                    lift.x = move_h / dt;
+                    gate.remainder.x += move_h;
+                    let whole_x = gate.remainder.x.round_ties_even();
+                    gate.remainder.x -= whole_x;
+                    move_runtime_solid_exact(p, &mut entity.bounds, &env, true, whole_x, lift);
+                    let exact_y = entity.bounds.y + gate.remainder.y;
+                    let move_v = y_target - exact_y;
+                    lift.y = move_v / dt;
+                    gate.remainder.y += move_v;
+                    let whole_y = gate.remainder.y.round_ties_even();
+                    gate.remainder.y -= whole_y;
+                    move_runtime_solid_exact(p, &mut entity.bounds, &env, false, whole_y, lift);
+                }
                 if t >= 1.0 {
                     gate.phase = 5;
                     gate.timer = SWITCH_GATE_SETTLE;
