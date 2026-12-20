@@ -9032,15 +9032,21 @@ fn step(
         .any(|lookout| lookout.interacting && !lookout.removed && lookout.phase == 1)
         .then(|| current_player_rect(p, p.pos.x, p.pos.y));
 
-    if p.badeline_boost_active {
-        update_badeline_boost(p, map);
-        advance_floaty_blocks(p, map, &mut room.floaty_blocks);
-        advance_crumble_blocks(p, map, crumble_blocks);
-        advance_switch_gates(p, map, room, attachments);
-    advance_post_player_entities(p, map, input, attachments, room);
-        p.on_ground = grounded(p, map);
-        return Ok(());
-    }
+    // `BadelineBoost.BoostRoutine` (`BadelineBoost.cs:95-289`) is an entity coroutine, not a
+    // replacement for `Player.Update`. The boost holds the player in `StDummy` with
+    // `DummyGravity = false` and `Speed = Vector2.Zero` (`:142-154`), but `Player.Update` still
+    // runs every frame: `DummyUpdate`'s `varJumpTimer` block re-applies `varJumpSpeed` while
+    // Jump is held (`Player.cs:5702-5712`) and `Player.Update`'s ordinary `MoveH`/`MoveV`
+    // tail (`Player.cs:1799-1806`) integrates it. During the 0.2 s pull the coroutine's
+    // `MoveToX`/`MoveToY` (`BadelineBoost.cs:168-181`) lands the player exactly on the lerp
+    // target and hides that motion, but on the frame the loop exits the `DummyUpdate`
+    // displacement is the whole movement - e.g. `7-Summit|1|g-02|212705` row 214547 moves
+    // (0, -160/60) with `varJumpTimer > 0`, Jump held, `Speed.Y == 0` at capture.
+    // `BadelineBoost.Update` (`:342-368`) runs after `Player.Update` (Depth -1000000): it
+    // zeroes `holding.Speed` and then advances the coroutine. Both halves are modelled: the
+    // ordinary `Player.Update` dispatch runs for the held `StDummy`, and the end-of-`step`
+    // `BadelineBoost.Update` pass performs `holding.Speed = Vector2.Zero` followed by
+    // `update_badeline_boost` (and `try_begin_badeline_boost` for a fresh trigger).
 
     // The `Player.Intro*` states carry no update callback: their whole
     // behaviour is the `StateMachine` coroutine, and a trace row does not
@@ -9238,7 +9244,6 @@ fn step(
     try_begin_lookout(p, map, input);
     advance_lookouts(p, map, input, menu_cancel_pressed);
     update_strawberry_train(p);
-    try_begin_badeline_boost(p, map);
     enforce_level_bounds(p, map, attachments, room);
     // The map loader adds Player before vanilla room entities, so ZipMover's
     // coroutine and Solid carry/push run after Player.Update. A lift speed
@@ -9261,6 +9266,29 @@ fn step(
         // the next frame because `Player.Update` has already cleared it.
         advance_wind_controller(p);
         apply_wind_movement(p, map);
+    }
+    // `BadelineBoost` has `Depth = -1000000` (`BadelineBoost.cs:51`), the lowest depth in the
+    // room, so its update is the last one of the frame. `Player.Update` polls the room's
+    // `PlayerCollider`s (`Player.cs:1898-1914`) and `OnPlayer` attaches `BoostRoutine` to the
+    // boost entity (`BadelineBoost.cs:90-93`), but that coroutine does not run until
+    // `BadelineBoost.Update` -> `base.Update()` executes here - after the equal-depth
+    // `WindController.Update` and every other entity. So the trigger frame's wind push still
+    // lands on the Normal-state player before `BoostRoutine` sets `StateMachine.State = 11`
+    // and zeroes `Speed` (measured on `7-Summit|1|e-03|423564` row 423695, wind (-400,0):
+    // wind moves the player -0.66667 px, then the p = 0 `MoveToX/Y(playerFrom)` flush lands
+    // on Position 10543 with counter 0). For an already-held player `WindMove` runs while
+    // the state is `StDummy`, which is not in control, so no push lands on those frames
+    // (row 423648, the launch frame, moves no x).
+    // A boost triggered on this frame has already run the coroutine's first `MoveNext`
+    // (the p = 0 iteration) inside `try_begin_badeline_boost`; only a boost that was already
+    // active at frame start advances the coroutine here.
+    let boost_active_at_frame_start = p.badeline_boost_active;
+    try_begin_badeline_boost(p, map);
+    if boost_active_at_frame_start && p.badeline_boost_active {
+        // `BadelineBoost.Update` (`BadelineBoost.cs:342-368`): `if (holding != null)
+        // holding.Speed = Vector2.Zero;` then `base.Update()` runs the BoostRoutine coroutine.
+        p.speed = Vec2::default();
+        update_badeline_boost(p, map);
     }
     Ok(())
 }
@@ -13855,6 +13883,13 @@ fn try_begin_badeline_boost(p: &mut PlayerSnapshot, map: &mut Map) -> bool {
         offset_x.signum()
     };
     p.state = PlayerState::Dummy;
+    // `StateMachine.State = 11` runs `DummyBegin` (`DummyMoving = false; DummyGravity = true;
+    // DummyAutoAnimate = true`, Player.cs:5680-5685); `BoostRoutine` then sets
+    // `DummyAutoAnimate = false; DummyGravity = false` (`BadelineBoost.cs:143-144`).
+    // `DummyMoving` stays false. Leaving these restored from an earlier state (a dash-jump's
+    // `DummyGravity = true`) let `dummy_update` fall under the held `StDummy`.
+    p.dummy_moving = false;
+    p.dummy_gravity = false;
     p.speed = Vec2::default();
     // BadelineBoost.RefillRoutine: a two-dash session is cut back to one dash,
     // otherwise `RefillDash()` runs (BadelineBoost.cs:145-152).
