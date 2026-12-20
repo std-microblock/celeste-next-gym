@@ -8213,6 +8213,19 @@ impl PlayerSnapshot {
             .round()
             .max(0.0);
         self.state_timer = (DASH_TIME + frame_delta_time - frames * frame_delta_time).max(0.0);
+        // `DashCoroutine`'s `yield return 0.15f` only blocks while
+        // `waitTimer > 0f` (`Monocle/Coroutine.cs:33-37`): on the frame the
+        // countdown reaches zero nothing is resumed, and the *next* frame runs
+        // the tail (`AutoJump = true; ...; StateMachine.State = 0`). A live
+        // replay mirrors that with `dash_end_pending`, which is armed on the
+        // frame `state_timer` hits zero. When a segment anchors on the row
+        // where the clock is already exhausted (e.g. after a room transition
+        // froze `Player.Update` for 40 frames while the coroutine waited at
+        // `0.0166...`), that pending flag is not a trace field and starts
+        // false; without arming it here the first replayed frame merely
+        // re-arms it and the dash returns to Normal one frame late
+        // (`1-ForsakenCity|2|01|224892`, `|440711`).
+        self.dash_end_pending = self.state_timer <= 0.0;
         if frames == 0.0 && self.time_rate > 0.25 {
             self.freeze_timer = DASH_FREEZE_TIME;
         }
@@ -16922,6 +16935,44 @@ mod tests {
         assert_eq!(ended.state, PlayerState::Normal);
         assert_eq!(ended.max_fall, MAX_FALL);
         assert_eq!(ended.speed.y, 169.705_63);
+    }
+    #[test]
+    fn restored_dash_clock_at_the_tail_ends_on_the_next_frame() {
+        // A segment anchored on the row where `DashCoroutine`'s
+        // `yield return 0.15f` countdown has just reached zero (the row after
+        // ten unfrozen frames since `DashBegin`, `dashAttackTimer` 0.13333...)
+        // must run the coroutine tail on its very next frame: the game's
+        // waitTimer is already <= 0 and `Monocle/Coroutine.cs` resumes the
+        // iterator on the following Update. The restored simulator clock has
+        // to arm `dash_end_pending` for that; otherwise the first replayed
+        // frame only arms it and returns to Normal one frame late.
+        let mut restored = PlayerSnapshot {
+            pos: Vec2::new(32.0, 32.0),
+            state: PlayerState::Dash,
+            dash_dir: Vec2::new(1.0, 0.0),
+            dash_attack_timer: DASH_ATTACK_TIME - 10.0 * DT,
+            ..PlayerSnapshot::default()
+        };
+        restored.restore_dash_phase(DT);
+        assert_eq!(restored.state_timer, 0.0);
+        assert!(restored.dash_end_pending);
+        let after = simulate(restored, &[InputState::default()], &Map::default(), 1).unwrap();
+        assert_eq!(after.state, PlayerState::Normal);
+        assert!(after.auto_jump);
+        assert_eq!(after.speed.x, END_DASH_SPEED);
+
+        // A dash whose clock is still counting down is not ended early.
+        let mut mid = PlayerSnapshot {
+            pos: Vec2::new(32.0, 32.0),
+            state: PlayerState::Dash,
+            dash_dir: Vec2::new(1.0, 0.0),
+            dash_attack_timer: DASH_ATTACK_TIME - 5.0 * DT,
+            ..PlayerSnapshot::default()
+        };
+        mid.restore_dash_phase(DT);
+        assert!(!mid.dash_end_pending);
+        let after = simulate(mid, &[InputState::default()], &Map::default(), 1).unwrap();
+        assert_eq!(after.state, PlayerState::Dash);
     }
     #[test]
     fn upward_corner_correction_moves_around_a_one_pixel_ceiling_overlap() {
