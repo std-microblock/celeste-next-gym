@@ -9812,15 +9812,60 @@ fn intro_default_spawn(map: &Map) -> Vec2 {
     best
 }
 
+/// Number of `Player.Update` calls the freshly constructed player has already
+/// run by the time the anchor is captured.
+///
+/// `Player.Update` subtracts `Engine.DeltaTime` from `StrawberryCollectResetTimer`
+/// unconditionally (`Player.cs:1477`), and a new `Player` starts with the field at
+/// zero. Every intro state is entered from `Player.Added` (`Player.cs:1291-1325`),
+/// so while the player is still fresh the trace's restored timer counts exactly the
+/// updates the intro coroutine has seen. Frozen/transition rows skip both the
+/// subtraction and the coroutine, so they do not disturb the count.
+///
+/// In the 202 trace an anchor in these states is after zero updates (the frame the
+/// respawning `Player` was constructed), one update (the frame its coroutine ran
+/// `MoveNext` and parked on its first `yield`), or two updates (one full frame of
+/// the wait already consumed). Larger values mean the player outlived the state
+/// (a mid-level intro), which only the Summit hand-off does here.
+fn intro_updates_elapsed(p: &PlayerSnapshot) -> Option<u32> {
+    if p.frame_delta_time <= 0.0 {
+        return None;
+    }
+    if p.strawberry_collect_reset_timer == 0.0 {
+        return Some(0);
+    }
+    if p.strawberry_collect_reset_timer < 0.0 {
+        return Some((-p.strawberry_collect_reset_timer / p.frame_delta_time).round() as u32);
+    }
+    None
+}
+
+/// `Monocle.Coroutine.Update` time spent in a `yield return <seconds>` wait after
+/// `elapsed` updates: the first update runs `MoveNext` and stores the yielded
+/// duration as `waitTimer` without subtracting anything (`Coroutine.cs:45-64`);
+/// each later update subtracts DeltaTime while the timer is positive. A fresh
+/// state (elapsed 0, or a synthetic snapshot with no clock) is treated as the
+/// second-update anchor the earlier simulation assumed.
+fn intro_wait_timer(base: f32, elapsed: Option<u32>, dt: f32) -> f32 {
+    let mut timer = base;
+    // No observed clock (a synthetic snapshot) behaves like the second update.
+    for _ in 0..elapsed.unwrap_or(2).saturating_sub(1) {
+        timer -= dt;
+    }
+    timer
+}
+
 /// Rebuild the active intro coroutine's phase from a snapshot.
 ///
 /// Every phase that a post-`Player.Update` anchor can be in is identified from
-/// exported state (`PlayerSnapshot::pos`, `speed`, `player_on_ground`); the
-/// phase timers are primed with one frame already elapsed.
+/// exported state (`PlayerSnapshot::pos`, `speed`, `player_on_ground`); the phase
+/// timers are primed from the elapsed-update count the player's own trace clock
+/// witnesses (see [`intro_updates_elapsed`]).
 fn intro_resume(p: &mut PlayerSnapshot, map: &mut Map) {
     p.intro_phase_ready = true;
     p.intro_start = intro_default_spawn(map);
     let dt = p.frame_delta_time;
+    let elapsed = intro_updates_elapsed(p);
     match p.state {
         PlayerState::IntroWalk => {
             // The coroutine's first statement snaps X outside the room edge
@@ -9831,12 +9876,12 @@ fn intro_resume(p: &mut PlayerSnapshot, map: &mut Map) {
             let outside = p.pos.x <= map.bounds.x || p.pos.x >= map.bounds.right();
             if outside {
                 p.intro_phase = INTRO_PHASE_WALK_WAIT;
-                p.intro_timer = INTRO_WALK_WAIT - dt;
+                p.intro_timer = intro_wait_timer(INTRO_WALK_WAIT, elapsed, dt);
             } else if (p.pos.x - p.intro_start.x).abs() > INTRO_WALK_ARRIVE {
                 p.intro_phase = INTRO_PHASE_WALK_MOVE;
             } else {
                 p.intro_phase = INTRO_PHASE_WALK_REST;
-                p.intro_timer = INTRO_WALK_REST - dt;
+                p.intro_timer = intro_wait_timer(INTRO_WALK_REST, elapsed, dt);
             }
         }
         PlayerState::IntroJump => {
@@ -9861,7 +9906,7 @@ fn intro_resume(p: &mut PlayerSnapshot, map: &mut Map) {
                 && (p.pos.y > map.bounds.bottom() || (p.pos.y - settle_y).abs() <= 2.0)
             {
                 p.intro_phase = INTRO_PHASE_JUMP_SETTLE | summit_flag;
-                p.intro_timer = INTRO_JUMP_SETTLE - dt;
+                p.intro_timer = intro_wait_timer(INTRO_JUMP_SETTLE, elapsed, dt);
             } else if p.speed.y < INTRO_JUMP_LAUNCH_SPEED {
                 // Residual speed below the coroutine's own -100 launch speed:
                 // the Summit `nextLevelIntro = Jump` hand-off
@@ -9881,7 +9926,7 @@ fn intro_resume(p: &mut PlayerSnapshot, map: &mut Map) {
         PlayerState::IntroWakeUp => {
             // Player.cs:6112-6115: `Sprite.Play("asleep"); yield return 0.5f;`
             p.intro_phase = INTRO_PHASE_WAKE_ASLEEP;
-            p.intro_timer = INTRO_WAKE_ASLEEP - dt;
+            p.intro_timer = intro_wait_timer(INTRO_WAKE_ASLEEP, elapsed, dt);
         }
         PlayerState::IntroThinkForABit => {
             // Player.cs:6158-6159: `(base.Scene as Level).Camera.X += 8f;`
@@ -9890,14 +9935,20 @@ fn intro_resume(p: &mut PlayerSnapshot, map: &mut Map) {
             // state's first update.
             p.camera.x += 8.0;
             p.intro_phase = INTRO_PHASE_THINK_CAMERA;
-            p.intro_timer = INTRO_THINK_CAMERA_WAIT - dt;
+            p.intro_timer = intro_wait_timer(INTRO_THINK_CAMERA_WAIT, elapsed, dt);
         }
         PlayerState::IntroRespawn => {
             // `Tween.Update` advances `Timer` by DeltaTime on the frame
-            // `IntroRespawnBegin` created the tween, so the second update of
-            // the state already carries two frames of tween clock.
+            // `IntroRespawnBegin` created the tween. Unlike a coroutine wait, the
+            // tween exists (and is updated) from the moment `Player.Added` runs,
+            // so the anchor's clock is the number of `Player.Update` calls the
+            // new player has already run: 0 on the frame it was constructed by
+            // the wipe/respawn routine, 2 on an ordinary second-row anchor.
             p.intro_phase = INTRO_PHASE_RESPAWN;
-            p.intro_timer = 2.0 * dt;
+            p.intro_timer = match elapsed {
+                Some(updates) if updates <= 4 => updates as f32 * dt,
+                _ => 2.0 * dt,
+            };
         }
         _ => {}
     }
@@ -12493,7 +12544,21 @@ fn begin_transition(
             p.state,
             PlayerState::RedDash | PlayerState::ReflectionFall | PlayerState::StarFly
         ) {
-            p.state = PlayerState::Normal;
+            // `Player.BeforeUpTransition` (Player.cs:2332-2351):
+            // `varJumpSpeed = (Speed.Y = -105f); if (StateMachine.State == 10)
+            // StateMachine.State = 13; else StateMachine.State = 0;`
+            // The Summit finale's upward hand-off therefore enters StIntroJump
+            // instead of StNormal. `StateMachine.State = 13` records
+            // `PreviousState = 10` and arms `IntroJumpCoroutine` for its first
+            // update on the next `Player.Update` (the transition coroutine
+            // runs in between and does not update the player).
+            if p.state == PlayerState::SummitLaunch {
+                p.state = PlayerState::IntroJump;
+                p.previous_state = PlayerState::SummitLaunch;
+                p.intro_phase_ready = false;
+            } else {
+                p.state = PlayerState::Normal;
+            }
             p.speed.y = JUMP_SPEED;
             p.var_jump_speed = p.speed.y;
             p.auto_jump = true;
@@ -22390,6 +22455,9 @@ mod tests {
             pos: Vec2::new(24.0, 200.0),
             state: PlayerState::IntroJump,
             on_ground: true,
+            // A second-update anchor: the real room-load rows carry the new
+            // player's timer after two `Player.Update` calls.
+            strawberry_collect_reset_timer: -2.0 * DT,
             ..PlayerSnapshot::default()
         };
         let trace = simulate_trace(anchor, &[InputState::default(); 120], &map, 120).unwrap();
@@ -22432,6 +22500,7 @@ mod tests {
             state: PlayerState::IntroWalk,
             facing: true,
             on_ground: true,
+            strawberry_collect_reset_timer: -2.0 * DT,
             ..PlayerSnapshot::default()
         };
         let trace = simulate_trace(anchor, &[InputState::default(); 90], &map, 90).unwrap();
@@ -22464,11 +22533,94 @@ mod tests {
             pos: Vec2::new(24.0, 152.0),
             state: PlayerState::IntroWakeUp,
             on_ground: true,
+            strawberry_collect_reset_timer: -2.0 * DT,
             ..PlayerSnapshot::default()
         };
         let trace = simulate_trace(anchor, &[InputState::default(); 200], &map, 200).unwrap();
         assert_eq!(trace.states[187].state, PlayerState::IntroWakeUp);
         assert_eq!(trace.states[188].state, PlayerState::Normal);
+    }
+
+    #[test]
+    fn intro_wake_up_anchor_after_one_update_keeps_the_full_asleep_wait() {
+        // `5-MirrorTemple|0|c-00|310642`: the first trace row is the frame the
+        // new player was added (no `Player.Update` yet), so the anchor at the
+        // next row has seen exactly one coroutine update — `MoveNext` ran and
+        // stored `yield return 0.5f` without subtracting DeltaTime
+        // (`Coroutine.cs:45-64`). The simulator used to subtract one frame here
+        // and left StIntroWakeUp one frame early.
+        let mut map = intro_walk_map();
+        let anchor = PlayerSnapshot {
+            pos: Vec2::new(24.0, 152.0),
+            state: PlayerState::IntroWakeUp,
+            on_ground: true,
+            strawberry_collect_reset_timer: -DT,
+            ..PlayerSnapshot::default()
+        };
+        let trace = simulate_trace(anchor, &[InputState::default(); 200], &map, 200).unwrap();
+        assert_eq!(trace.states[188].state, PlayerState::IntroWakeUp);
+        assert_eq!(trace.states[189].state, PlayerState::Normal);
+    }
+
+    #[test]
+    fn intro_respawn_tween_created_on_the_anchor_frame_waits_its_full_duration() {
+        // `LostLevels|0|j-17|270424`: the player is re-added by the wipe
+        // coroutine after that frame's entity updates, so the anchor row is the
+        // construction frame: `IntroRespawnBegin` created the tween with its
+        // clock still at zero and no `Tween.Update` has run yet. The full 0.6 s
+        // (36 updates) therefore elapses after the anchor.
+        let mut map = intro_walk_map();
+        let anchor = PlayerSnapshot {
+            pos: Vec2::new(24.0, 152.0),
+            state: PlayerState::IntroRespawn,
+            on_ground: true,
+            just_respawned: true,
+            strawberry_collect_reset_timer: 0.0,
+            ..PlayerSnapshot::default()
+        };
+        let trace = simulate_trace(anchor, &[InputState::default(); 40], &map, 40).unwrap();
+        assert_eq!(trace.states[35].state, PlayerState::IntroRespawn);
+        assert_eq!(trace.states[36].state, PlayerState::Normal);
+    }
+
+    #[test]
+    fn summit_launch_upward_transition_enters_intro_jump_like_before_up_transition() {
+        // `Player.BeforeUpTransition` (Player.cs:2332-2351): an upward room
+        // hand-off out of StSummitLaunch assigns StateMachine.State = 13, not 0.
+        let mut map = Map {
+            bounds: Rect::new(0.0, 0.0, 320.0, 184.0),
+            ..Map::default()
+        };
+        let mut p = PlayerSnapshot {
+            state: PlayerState::SummitLaunch,
+            speed: Vec2::new(0.0, -240.0),
+            ..PlayerSnapshot::default()
+        };
+        let mut attachments = Vec::new();
+        let mut room = RoomCoroutineState {
+            crumble_blocks: Vec::new(),
+            floaty_blocks: Vec::new(),
+            switch_gates: Vec::new(),
+            touch_switches: Vec::new(),
+            switches_on: false,
+            fling_birds: Vec::new(),
+        };
+        begin_transition(
+            &mut p,
+            &mut map,
+            Rect::new(0.0, -184.0, 320.0, 184.0),
+            Vec2::new(0.0, -1.0),
+            &mut attachments,
+            &mut room,
+        );
+        assert_eq!(p.state, PlayerState::IntroJump);
+        assert_eq!(p.previous_state, PlayerState::SummitLaunch);
+        assert_eq!(p.speed, Vec2::new(0.0, JUMP_SPEED));
+        assert_eq!(p.var_jump_speed, JUMP_SPEED);
+        assert!(p.auto_jump);
+        assert_eq!(p.var_jump_timer, VAR_JUMP_TIME);
+        assert_eq!(p.dash_cooldown_timer, 0.2);
+        assert!(!p.intro_phase_ready);
     }
 
     #[test]
@@ -22483,6 +22635,7 @@ mod tests {
             on_ground: true,
             camera: Vec2::new(0.0, 0.0),
             camera_initialized: true,
+            strawberry_collect_reset_timer: -2.0 * DT,
             ..PlayerSnapshot::default()
         };
         let trace = simulate_trace(anchor, &[InputState::default(); 120], &map, 120).unwrap();
