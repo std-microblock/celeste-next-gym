@@ -8099,7 +8099,12 @@ fn dash_update(p: &mut PlayerSnapshot, input: InputState, map: &Map) {
         {
             p.speed.x = p.before_dash_speed.x;
         }
-        if map.water_at(player_rect(p.pos.x, p.pos.y)) {
+        // `Player.DashCoroutine` (`Player.cs:4485-4488`) tests `CollideCheck<Water>()` with the
+        // player's *live* collider - at publish time that can still be the duck hitbox from
+        // `DashBegin` (8x6, whose bottom sits two pixels above the normal hitbox's). Probing with
+        // the normal 8x11 rectangle read "in water" while a ducking dash was already below the
+        // surface and wrongly applied the 0.75x water dash slowdown.
+        if map.water_at(current_player_rect(p, p.pos.x, p.pos.y)) {
             p.speed.x *= SWIM_DASH_SPEED_MULT;
             p.speed.y *= SWIM_DASH_SPEED_MULT;
         }
