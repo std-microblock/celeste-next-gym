@@ -377,6 +377,12 @@ impl Simulator {
         self.snapshot.player_before_bumpers = before;
     }
 
+    /// Whether `WindController.Update` runs after `Player.Update` in this
+    /// room's entity order. See [`PlayerSnapshot::wind_after_player`].
+    pub fn set_wind_after_player(&mut self, after: bool) {
+        self.snapshot.wind_after_player = after;
+    }
+
     /// Run the Bumpers' own `Update` for `updates` frames that elapsed
     /// between the room build and the anchor row, with `delta` as the frame's
     /// `Engine.DeltaTime`. The anchor row is the first live `Player.Update`
@@ -8491,6 +8497,19 @@ fn step(
     // thresholds before its PlayerCollider can fire later in the frame.
     advance_killboxes(p, map);
     advance_badeline_boost_relocation(p);
+    // `WindController` is a depth-0 entity like the Player and the Bumpers.
+    // Where it lands relative to `Player` in the entity list's equal-depth order
+    // differs per room visit: it is not a function of the entry kind alone. The
+    // trace makes the order observable through `windTimeout` (see
+    // `PlayerSnapshot::wind_after_player`), and the harness derives the flag
+    // from that evidence. When wind updates after `Player.Update`, its ramp and
+    // `WindMove` callbacks run at the end of the step against the post-Player
+    // state; otherwise they run here, before the state callback.
+    let wind_after_player = p.wind_after_player;
+    if !wind_after_player {
+        advance_wind_controller(p);
+        apply_wind_movement(p, map);
+    }
     advance_cassette_blocks(p, map, attachments);
     // Player.Update checks the force-move timer before subtracting DeltaTime,
     // and keeps the forced direction for that whole frame even when the
@@ -8835,20 +8854,20 @@ fn step(
     advance_crumble_blocks(p, map, crumble_blocks);
     advance_switch_gates(p, map, room);
     advance_post_player_entities(p, map, input, attachments, room);
-    // `WindController` is a depth-0 entity behind `Player` in this build's
-    // entity order, so its `Update` (ramp + `WindMover` callbacks) runs after
-    // `Player.Update` has finished. `WindMove` therefore sees the post-Player
-    // position, `Speed`, `StateMachine.State`, `onGround` probe and `Ducking`,
-    // and its own moves share `movementCounter` with the player's. Running it
-    // before the state callback (and with the previous frame's state) pushed
-    // wind on dash-begin frames the game excludes and moved the player into
-    // tiles the game had already left.
-    advance_wind_controller(p);
-    apply_wind_movement(p, map);
     p.on_ground = grounded(p, map);
     // Player.Update's last statement (`Player.cs:1945`): windMovedUp only
     // describes the current frame's WindMover push.
     p.wind_moved_up = false;
+    if wind_after_player {
+        // This room's entity order puts the WindController after
+        // `Player.Update` (see the ordering comment near the top of `step`). `WindMove`
+        // therefore sees the post-Player position, `Speed`, state and
+        // `onGround` probe, and its whole-pixel move shares `movementCounter`
+        // with the player's movement. Its `windMovedUp` write survives into
+        // the next frame because `Player.Update` has already cleared it.
+        advance_wind_controller(p);
+        apply_wind_movement(p, map);
+    }
     Ok(())
 }
 
@@ -22940,15 +22959,31 @@ mod tests {
             ..PlayerSnapshot::default()
         };
         let trace = simulate_trace(p, &[InputState::default(); 8], &wind_map(), 8).unwrap();
-        // `WindController.Update` runs after `Player.Update`, so the target the
-        // WindTrigger selects during the frame is ramped in that same frame
-        // (the trace shows `windTarget` and the first wind step landing on one
-        // row), then persists on the following frames.
+        // Default entity order: `WindController.Update` runs before
+        // `Player.Update`. The WindTrigger selects the target during frame 1
+        // and the ramp toward it lands on frame 2, then persists.
+        assert_eq!(trace.states[1].wind, Vec2::default());
+        assert_eq!(trace.states[1].wind_target, Vec2::new(400.0, 0.0));
+        assert!((trace.states[2].wind.x - WIND_ACCEL * DT).abs() < 0.001);
+        assert_eq!(trace.states[8].speed.x, 0.0);
+        assert!(trace.states[8].pos.x > 32.0);
+    }
+
+    #[test]
+    fn wind_after_player_ramps_in_the_trigger_frame() {
+        // Rooms whose equal-depth entity order puts `WindController.Update`
+        // after `Player.Update` (signalled by `wind_after_player`) ramp the
+        // target selected by the wind trigger in that same frame.
+        let p = PlayerSnapshot {
+            pos: Vec2::new(32.0, 64.0),
+            wind_after_player: true,
+            ..PlayerSnapshot::default()
+        };
+        let trace = simulate_trace(p, &[InputState::default(); 8], &wind_map(), 8).unwrap();
         assert_eq!(trace.states[0].wind, Vec2::default());
         assert!((trace.states[1].wind.x - WIND_ACCEL * DT).abs() < 0.001);
         assert_eq!(trace.states[1].wind_target, Vec2::new(400.0, 0.0));
         assert!((trace.states[2].wind.x - 2.0 * WIND_ACCEL * DT).abs() < 0.001);
-        assert_eq!(trace.states[2].wind_target, Vec2::new(400.0, 0.0));
         assert_eq!(trace.states[8].speed.x, 0.0);
         assert!(trace.states[8].pos.x > 32.0);
     }

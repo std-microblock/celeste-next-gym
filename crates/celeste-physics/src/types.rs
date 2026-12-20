@@ -877,6 +877,20 @@ pub struct PlayerSnapshot {
     /// `false` reproduces the fresh-player order (also the historical
     /// simulator order); `true` is the room-transition order.
     pub player_before_bumpers: bool,
+    /// Whether `WindController.Update` (the wind ramp plus the `WindMover`
+    /// `WindMove` callbacks) runs after `Player.Update` in this room's entity
+    /// order. Equal-depth entities are ordered by the scene's entity-list sort,
+    /// which is not the same for every room visit: on a transition the
+    /// persistent Player is already in the list when `LoadLevel` adds the new
+    /// `WindController`, while a freshly built room adds the `WindController`
+    /// before constructing the Player - but the resulting equal-depth order is
+    /// whatever the list sort produced, not a function of the entry kind alone.
+    /// The trace settles it: `WindMove` sets `windTimeout = 0.2f` and
+    /// `Player.Update` (which decrements it) runs either side of that write, so
+    /// a wind-applied row whose `windTimeout` is exactly `0.2f` (not `0.2f - dt`)
+    /// can only come from a wind update that ran after `Player.Update`.
+    /// `tas_fidelity` seeds this from that evidence.
+    pub wind_after_player: bool,
     /// Bitset of ordinary strawberries already attached to the player's
     /// follower train. The bit index is the map entity index.
     pub strawberry_picked_mask: u64,
@@ -1088,6 +1102,7 @@ impl Default for PlayerSnapshot {
             last_bumper_target: Vec2::default(),
             bumper_reuse_timer: 0.0,
             player_before_bumpers: false,
+            wind_after_player: false,
             strawberry_picked_mask: 0,
             carried_strawberries: 0,
             strawberry_follow_delay_timer: 0.0,

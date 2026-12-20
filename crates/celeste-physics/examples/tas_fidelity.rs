@@ -1787,6 +1787,24 @@ fn replay(
         .first()
         .and_then(|frame| frame.transitioning)
         == Some(true);
+    // Which side of `Player.Update` the room's `WindController.Update` runs on.
+    // `WindMove` writes `windTimeout = 0.2f` and `Player.Update` decrements it
+    // earlier in its frame, so an end-of-frame row on which the wind is non-zero
+    // and `windTimeout` is still exactly `0.2f` (not `0.2f - DeltaTime`) can only
+    // come from a WindController that updated after `Player.Update`. Rooms whose
+    // rows never show that (early wind) - or segments with no wind at all -
+    // keep the historical early placement. The order is a property of the
+    // equal-depth entity list and differs between rooms of the same entry kind.
+    let wind_after_player = segment.frames.iter().any(|frame| {
+        frame
+            .wind
+            .is_some_and(|wind| wind[0] != 0.0 || wind[1] != 0.0)
+            && frame
+                .fields
+                .as_ref()
+                .and_then(|fields| float_field(fields, "windTimeout"))
+                .is_some_and(|timer| (timer - 0.2).abs() < 1e-5)
+    });
     // A live (non-stalled) row ran the full `Level.Update` -> `base.Update`,
     // so every Bumper's components advanced on it. `window_start` is the first
     // live row, so rows 1..=window_start are the updates that already happened
@@ -1860,6 +1878,7 @@ fn replay(
     // behaviour.
     simulator.set_cassette_taken(anchor.cassette.unwrap_or(false));
     simulator.set_player_before_bumpers(transition_entry);
+    simulator.set_wind_after_player(wind_after_player);
     // The trace does not export Bumper runtime state: rebuild each Bumper's
     // constructor phase (and node tween) from the map's LoadSeed and advance
     // it for the live frames that elapsed before the anchor row.
