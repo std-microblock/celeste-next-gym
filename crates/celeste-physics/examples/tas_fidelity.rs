@@ -1805,6 +1805,84 @@ fn replay(
                 .and_then(|fields| float_field(fields, "windTimeout"))
                 .is_some_and(|timer| (timer - 0.2).abs() < 1e-5)
     });
+    // The equal-depth order between `Player` and `WindController` is not fixed for a
+    // whole room visit: `Monocle.EntityList.UpdateLists` re-sorts the entity list with
+    // an unstable `List<Entity>.Sort(CompareDepth)` whenever an entity is added or
+    // removed, and equal-depth entries can swap. `GoldenRidge|2|02` shows both regimes
+    // inside one segment (windTimeout == 0.2 before row 230295, == 0.2 - dt from 230371
+    // on, in both cases with nonzero wind). The exported `windTimeout` witnesses the
+    // order per row: `WindMove` writes 0.2 and `Player.Update` decrements it earlier in
+    // its frame, so 0.2 after the row means the controller ran after the player and
+    // 0.2 - dt means it ran before. Rows where `WindMove` was skipped (dash, climb,
+    // boost, decay) carry no witness; they inherit the next conclusive row's order
+    // (the sort that moved the controller happened while the wind was not pushing).
+    let wind_order_evidence: Vec<Option<bool>> = segment
+        .frames
+        .iter()
+        .map(|frame| {
+            let wind = frame.wind?;
+            if wind[0] == 0.0 && wind[1] == 0.0 {
+                return None;
+            }
+            let timer = float_field(frame.fields.as_ref()?, "windTimeout")?;
+            if (timer - 0.2).abs() < 1e-5 {
+                Some(true)
+            } else if (timer - (0.2 - frame.dt)).abs() < 1e-4
+                && frame.state_name.as_deref() == Some("StNormal")
+            {
+                // Only a state that always reaches `WindMove`'s timeout write is a
+                // witness for "before": in the after placement a dash/boost start
+                // row also shows `0.2 - dt` because `Player.Update` decremented and
+                // the state then changed to one `WindMove` ignores (Dash/Buffer/Boost).
+                Some(false)
+            } else {
+                None
+            }
+        })
+        .collect();
+    // Unknown rows: a row whose end state can still be pushed by the wind (Normal,
+    // Swim, Launch, ...) inherits the next conclusive row's order, because the
+    // re-sort that flipped the controller happens while the wind is inactive and
+    // the first frame that can observe the new order is the one that returns to an
+    // eligible state. Rows ending in a state `WindMove` ignores (Dash, Boost, ...)
+    // inherit the previous conclusive order; the transition away from the wind
+    // happens inside `Player.Update`, so the controller still sees the old state
+    // when it runs after the player in an "after" room.
+    let end_state_accepts_wind = |frame: &Frame| {
+        !matches!(
+            frame.state_name.as_deref(),
+            Some("StDash")
+                | Some("StBoost")
+                | Some("StSummitLaunch")
+                | Some("StClimb")
+                | Some("StDummy")
+                | Some("StIntroWalk")
+                | Some("StIntroJump")
+                | Some("StIntroRespawn")
+                | Some("StFrozen")
+                | Some("StAttract")
+        )
+    };
+    let mut next_known: Vec<Option<bool>> = vec![None; segment.frames.len()];
+    let mut next: Option<bool> = None;
+    for i in (0..segment.frames.len()).rev() {
+        if let Some(order) = wind_order_evidence[i] {
+            next = Some(order);
+        }
+        next_known[i] = next;
+    }
+    let mut frame_wind_order = vec![wind_after_player; segment.frames.len()];
+    let mut last: Option<bool> = None;
+    for i in 0..segment.frames.len() {
+        if let Some(order) = wind_order_evidence[i] {
+            last = Some(order);
+            frame_wind_order[i] = order;
+        } else if end_state_accepts_wind(&segment.frames[i]) {
+            frame_wind_order[i] = next_known[i].or(last).unwrap_or(wind_after_player);
+        } else {
+            frame_wind_order[i] = last.or(next_known[i]).unwrap_or(wind_after_player);
+        }
+    }
     // A live (non-stalled) row ran the full `Level.Update` -> `base.Update`,
     // so every Bumper's components advanced on it. `window_start` is the first
     // live row, so rows 1..=window_start are the updates that already happened
@@ -2013,6 +2091,7 @@ fn replay(
             simulator.set_session_inventory(dashes, inventory.no_refills);
         }
         let input = frame.input.to_input_state(bits_of(delta));
+        simulator.set_wind_after_player(frame_wind_order[index]);
         let before = simulator.snapshot().clone();
         match simulator.step(input) {
             Ok(actual) => {
