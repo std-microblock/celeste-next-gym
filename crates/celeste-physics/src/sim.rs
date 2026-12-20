@@ -1838,6 +1838,8 @@ struct RoomCoroutineState {
     /// Per-room `Celeste.FlingBird` carrier state, in `Awake` order (see
     /// [`initialize_fling_birds`]).
     fling_birds: Vec<FlingBirdState>,
+    /// Per-`SwapBlock` (`swapBlock`) runtime state, in map entity order.
+    swap_blocks: Vec<SwapBlockState>,
 }
 
 /// `FloatySpaceBlock.sinkTimer = 0.3f` (`FloatySpaceBlock.cs:247`): a rider re-arms the sink each
@@ -1891,6 +1893,35 @@ struct FloatyBlockGroup {
     dash_direction: Vec2,
 }
 
+/// One `Celeste.SwapBlock` (`SwapBlock.cs`): a Mirror Temple `Solid` that
+/// slides from `start` to `end` (its only map node) on any dash and returns
+/// 0.8 s after the last one. State lives on the `Simulator` like the other
+/// room-coroutine snapshots so the portable field-map audit is untouched.
+#[derive(Clone, Copy)]
+struct SwapBlockState {
+    entity_index: usize,
+    start: Vec2,
+    end: Vec2,
+    /// `SwapBlock.lerp` (`:63`): 0 at `start`, 1 at `end`.
+    lerp: f32,
+    /// `SwapBlock.target` (`:65`): 1 while dashing forward, 0 to return.
+    target: i32,
+    /// `SwapBlock.speed` (`:69`), in lerp units per second.
+    speed: f32,
+    /// `360f / Vector2.Distance(start, end)` (`:118`).
+    max_forward_speed: f32,
+    /// `maxForwardSpeed * 0.4f` (`:119`).
+    max_backward_speed: f32,
+    /// `SwapBlock.returnTimer` (`:71`), re-armed to 0.8 s by `OnDash`.
+    return_timer: f32,
+    /// `SwapBlock.Swapping` (`:54`).
+    swapping: bool,
+    /// `Platform.movementCounter` (`Platform.cs:11`) of this block.
+    remainder: Vec2,
+    /// `Platform.LiftSpeed` (`Platform.cs:20`) after `MoveTo` this frame.
+    lift_speed: Vec2,
+}
+
 const SWITCH_GATE_OPEN_BEAT: f32 = 0.1;
 const SWITCH_GATE_ICON_RAMP: f32 = 0.5;
 const SWITCH_GATE_SLIDE: f32 = 2.0;
@@ -1917,9 +1948,39 @@ struct TouchSwitchState {
     activated: bool,
 }
 
+fn initialize_swap_blocks(map: &Map) -> Vec<SwapBlockState> {
+    map
+        .entities
+        .iter()
+        .enumerate()
+        .filter(|(_, entity)| entity.kind == EntityKind::SwapBlock)
+        .filter_map(|(entity_index, entity)| {
+            let end = *entity.nodes.first()?;
+            let start = Vec2::new(entity.bounds.x, entity.bounds.y);
+            let distance = vector_length(Vec2::new(end.x - start.x, end.y - start.y));
+            let max_forward_speed = 360.0 / distance;
+            Some(SwapBlockState {
+                entity_index,
+                start,
+                end,
+                lerp: 0.0,
+                target: 0,
+                speed: 0.0,
+                max_forward_speed,
+                max_backward_speed: max_forward_speed * 0.4,
+                return_timer: 0.0,
+                swapping: false,
+                remainder: Vec2::default(),
+                lift_speed: Vec2::default(),
+            })
+        })
+        .collect()
+}
+
 fn initialize_room_coroutines(map: &mut Map) -> RoomCoroutineState {
     let crumble_blocks = initialize_crumble_blocks(map);
     let floaty_blocks = initialize_floaty_blocks(map);
+    let swap_blocks = initialize_swap_blocks(map);
     let switch_gates = map
         .entities
         .iter()
@@ -1962,6 +2023,7 @@ fn initialize_room_coroutines(map: &mut Map) -> RoomCoroutineState {
     RoomCoroutineState {
         crumble_blocks,
         floaty_blocks,
+        swap_blocks,
         switch_gates,
         touch_switches,
         switches_on: false,
@@ -3415,6 +3477,7 @@ fn supports_static_mover_platform(kind: EntityKind) -> bool {
         EntityKind::CassetteBlock
             | EntityKind::FallingBlock
             | EntityKind::MoveBlock
+            | EntityKind::SwapBlock
             | EntityKind::MovingSolid
             | EntityKind::ZipMover
     )
@@ -3967,6 +4030,7 @@ fn solid_at_with_gate(map: &Map, rect: Rect, pusher_index: usize, pusher_collida
                     | EntityKind::BounceBlock
                     | EntityKind::FallingBlock
                     | EntityKind::MoveBlock
+            | EntityKind::SwapBlock
                     | EntityKind::MovingSolid
                     | EntityKind::ZipMover
                     | EntityKind::SwapBlock
@@ -4821,6 +4885,7 @@ fn solid_collision_env(map: &Map, pusher_index: usize) -> SolidCollisionEnv {
                 | EntityKind::DreamBlock
                 | EntityKind::FallingBlock
                 | EntityKind::MoveBlock
+            | EntityKind::SwapBlock
                 | EntityKind::MovingSolid
                 | EntityKind::ZipMover
                 | EntityKind::SwapBlock
@@ -5182,6 +5247,7 @@ fn advance_bounce_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
                                 EntityKind::BounceBlock
                                     | EntityKind::DreamBlock
                                     | EntityKind::MoveBlock
+            | EntityKind::SwapBlock
                                     | EntityKind::MovingSolid
                                     | EntityKind::ZipMover
                                     | EntityKind::SwapBlock
@@ -5369,6 +5435,7 @@ fn runtime_solid_collision(map: &Map, skip_index: usize, rect: Rect) -> bool {
                         | EntityKind::DreamBlock
                         | EntityKind::FallingBlock
                         | EntityKind::MoveBlock
+            | EntityKind::SwapBlock
                         | EntityKind::MovingSolid
                         | EntityKind::ZipMover
                         | EntityKind::SwapBlock
@@ -6315,11 +6382,18 @@ fn advance_heart_gems(p: &mut PlayerSnapshot) {
     for heart in &mut p.heart_gems {
         match heart.phase {
             1 => {
-                if heart.wait_frames > 0 {
+                // `HeartGem.Update` runs after `Player.Update` (the level adds
+                // the Player before the room entities). `Collect` runs from the
+                // PlayerCollider pass inside `Player.Update`, so the newly
+                // added `CollectRoutine` gets its first `MoveNext` later in the
+                // same engine frame (the plain `yield return null`), and its
+                // second one - `Celeste.Freeze(0.2f)` - on the following frame.
+                // `wait_frames` counts those post-Player updates, so the freeze
+                // fires when the counter is down to its last step.
+                if heart.wait_frames > 1 {
                     heart.wait_frames -= 1;
                 } else {
-                    // HeartGem.CollectRoutine yields one scene frame, then
-                    // calls Celeste.Freeze(.2f) and yields again.
+                    heart.wait_frames = 0;
                     p.freeze_timer = 0.2;
                     heart.phase = 2;
                 }
@@ -7553,6 +7627,7 @@ fn falling_block_platform_below(map: &Map, entity_index: usize, below: Rect) -> 
                         | EntityKind::DreamBlock
                         | EntityKind::FallingBlock
                         | EntityKind::MoveBlock
+            | EntityKind::SwapBlock
                         | EntityKind::MovingSolid
                         | EntityKind::ZipMover
                         | EntityKind::SwapBlock
@@ -7751,11 +7826,138 @@ fn advance_falling_blocks(
         sync_platform_static_movers(map, attachments, entity_index, enabled);
     }
 }
+/// `SwapBlock.OnDash` (`SwapBlock.cs:204-225`): every dash re-targets the block
+/// at its node, re-arms the 0.8 s return timer and seeds the forward speed.
+fn swap_block_on_dash(state: &mut SwapBlockState) {
+    state.swapping = state.lerp < 1.0;
+    state.target = 1;
+    state.return_timer = 0.8;
+    if state.lerp >= 0.2 {
+        state.speed = state.max_forward_speed;
+    } else {
+        let slow = state.max_forward_speed * 0.333;
+        state.speed =
+            slow + (state.max_forward_speed - slow) * (state.lerp / 0.2);
+    }
+}
+
+fn notify_swap_blocks_dash(room: &mut RoomCoroutineState) {
+    for state in &mut room.swap_blocks {
+        swap_block_on_dash(state);
+    }
+}
+
+/// `SwapBlock.Update` (`SwapBlock.cs:227-280`), run after `Player.Update` like
+/// the room entity it is. Each frame re-aims `lerp` with `Calc.Approach`, then
+/// `MoveTo(Lerp(start, end, lerp), liftSpeed)` (`Platform.cs:246-250`) moves
+/// the `Solid` through its own `movementCounter` with whole-pixel
+/// `MoveHExact`/`MoveVExact` (carrying riders and pushing overlapping actors,
+/// setting their `LiftSpeed`).
+fn advance_swap_blocks(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    attachments: &[Option<StaticMoverAttachment>],
+    room: &mut RoomCoroutineState,
+) {
+    let dt = p.frame_delta_time;
+    for block_index in 0..room.swap_blocks.len() {
+        let mut state = room.swap_blocks[block_index];
+        let entity_index = state.entity_index;
+        if map.entities[entity_index].bounds.x == PARKED_ENTITY_POSITION
+            && map.entities[entity_index].bounds.y == PARKED_ENTITY_POSITION
+        {
+            continue;
+        }
+        state.lift_speed = Vec2::default();
+        if state.return_timer > 0.0 {
+            state.return_timer -= dt;
+            if state.return_timer <= 0.0 {
+                state.target = 0;
+                state.speed = 0.0;
+            }
+        }
+        if state.target == 1 {
+            state.speed = approach(
+                state.speed,
+                state.max_forward_speed,
+                state.max_forward_speed / 0.2 * dt,
+            );
+        } else {
+            state.speed = approach(
+                state.speed,
+                state.max_backward_speed,
+                state.max_backward_speed / 1.5 * dt,
+            );
+        }
+        let num = state.lerp;
+        state.lerp = approach(state.lerp, state.target as f32, state.speed * dt);
+        if state.lerp != num {
+            let delta = Vec2::new(state.end.x - state.start.x, state.end.y - state.start.y);
+            let mut lift = Vec2::new(delta.x * state.speed, delta.y * state.speed);
+            if state.target == 1 {
+                lift = Vec2::new(
+                    delta.x * state.max_forward_speed,
+                    delta.y * state.max_forward_speed,
+                );
+            }
+            if state.lerp < num {
+                lift.x = -lift.x;
+                lift.y = -lift.y;
+            }
+            let target_pos = Vec2::new(
+                state.start.x + (state.end.x - state.start.x) * state.lerp,
+                state.start.y + (state.end.y - state.start.y) * state.lerp,
+            );
+            let env = solid_collision_env(map, entity_index);
+            // Platform.MoveToX(target.X, liftSpeed.X)
+            let bounds = map.entities[entity_index].bounds;
+            let exact_x = bounds.x + state.remainder.x;
+            state.lift_speed.x = lift.x;
+            state.remainder.x += target_pos.x - exact_x;
+            let move_x = state.remainder.x.round_ties_even();
+            state.remainder.x -= move_x;
+            if move_x != 0.0 {
+                move_runtime_solid_exact(
+                    p,
+                    &mut map.entities[entity_index].bounds,
+                    &env,
+                    true,
+                    move_x,
+                    state.lift_speed,
+                );
+            }
+            // Platform.MoveToY(target.Y, liftSpeed.Y)
+            let bounds_y = map.entities[entity_index].bounds.y;
+            let exact_y = bounds_y + state.remainder.y;
+            state.lift_speed.y = lift.y;
+            state.remainder.y += target_pos.y - exact_y;
+            let move_y = state.remainder.y.round_ties_even();
+            state.remainder.y -= move_y;
+            if move_y != 0.0 {
+                move_runtime_solid_exact(
+                    p,
+                    &mut map.entities[entity_index].bounds,
+                    &env,
+                    false,
+                    move_y,
+                    state.lift_speed,
+                );
+            }
+        }
+        if state.swapping && state.lerp >= 1.0 {
+            state.swapping = false;
+        }
+        room.swap_blocks[block_index] = state;
+        sync_platform_static_movers(map, attachments, entity_index, true);
+    }
+}
+
 fn advance_post_player_entities(
     p: &mut PlayerSnapshot,
     map: &mut Map,
     input: InputState,
     attachments: &[Option<StaticMoverAttachment>],
+    room: &mut RoomCoroutineState,
 ) {
     // Booster.BoostRoutine runs after Player.Update. It retains
     // BoostingPlayer throughout Dash/RedDash, then releases the player and
@@ -7765,6 +7967,7 @@ fn advance_post_player_entities(
         p.booster_reuse_timer = p.booster_reuse_timer.max(1.0);
     }
     advance_zip_movers(p, map, attachments);
+    advance_swap_blocks(p, map, attachments, room);
     // `CoreModeToggle` has depth 2000 (`CoreModeToggle.cs:50`), so its own `Update` - the only
     // place its cooldown moves - runs after `Player.Update` in the same frame.
     advance_core_mode_toggles(p);
@@ -8112,7 +8315,7 @@ fn step(
         advance_floaty_blocks(p, map, &mut room.floaty_blocks);
         advance_crumble_blocks(p, map, crumble_blocks);
         advance_switch_gates(p, map, room);
-    advance_post_player_entities(p, map, input, attachments);
+    advance_post_player_entities(p, map, input, attachments, room);
         p.on_ground = grounded(p, map);
         return Ok(());
     }
@@ -8132,11 +8335,11 @@ fn step(
     let was_red_dash = p.state == PlayerState::RedDash;
     match p.state {
         PlayerState::Normal => normal_update(p, input, map, was_on_ground),
-        PlayerState::Dash => dash_update(p, input, map),
+        PlayerState::Dash => dash_update(p, input, map, room),
         PlayerState::Climb => climb_update(p, input, map, climb_hop_solid),
         PlayerState::Swim => swim_update(p, input, map),
         PlayerState::Boost => boost_update(p, input, map),
-        PlayerState::RedDash => red_dash_update(p, input, map),
+        PlayerState::RedDash => red_dash_update(p, input, map, room),
         PlayerState::HitSquash => hit_squash_update(p),
         PlayerState::Pickup => pickup_update(p, input),
         PlayerState::Launch => launch_update(p, input, map),
@@ -8163,7 +8366,7 @@ fn step(
             advance_floaty_blocks(p, map, &mut room.floaty_blocks);
             advance_crumble_blocks(p, map, crumble_blocks);
         advance_switch_gates(p, map, room);
-    advance_post_player_entities(p, map, input, attachments);
+    advance_post_player_entities(p, map, input, attachments, room);
             p.on_ground = grounded(p, map);
             return Ok(());
         }
@@ -8288,7 +8491,7 @@ fn step(
     advance_floaty_blocks(p, map, &mut room.floaty_blocks);
     advance_crumble_blocks(p, map, crumble_blocks);
     advance_switch_gates(p, map, room);
-    advance_post_player_entities(p, map, input, attachments);
+    advance_post_player_entities(p, map, input, attachments, room);
     // `WindController` is a depth-0 entity behind `Player` in this build's
     // entity order, so its `Update` (ramp + `WindMover` callbacks) runs after
     // `Player.Update` has finished. `WindMove` therefore sees the post-Player
@@ -8819,7 +9022,13 @@ fn begin_dash(
     p.dash_attack_timer = DASH_ATTACK_TIME;
     p.dash_cooldown_timer = DASH_COOLDOWN;
     p.dash_refill_cooldown_timer = 0.1;
-    p.freeze_timer = DASH_FREEZE_TIME;
+    // `Player.DashBegin` (`Player.cs:4282-4285`): `if (Engine.TimeRate > 0.25f)
+    // Celeste.Freeze(0.05f)`. During the crystal-heart slow-down the dash
+    // starts with no freeze at all, so the coroutine's first `yield return
+    // null` is consumed on the very next engine frame.
+    if p.time_rate > 0.25 {
+        p.freeze_timer = DASH_FREEZE_TIME;
+    }
     if consume_dash {
         p.dashes = p.dashes.saturating_sub(1);
     }
@@ -8897,14 +9106,24 @@ fn dash_jump(p: &mut PlayerSnapshot, input: InputState, map: &Map) -> bool {
     true
 }
 
-fn dash_update(p: &mut PlayerSnapshot, input: InputState, map: &Map) {
+fn dash_update(
+    p: &mut PlayerSnapshot,
+    input: InputState,
+    map: &mut Map,
+    room: &mut RoomCoroutineState,
+) {
     // StateMachine starts DashCoroutine beside DashUpdate. Its initial yield
     // occupies the first unfrozen DashUpdate; when that yield resumes, the
     // coroutine publishes DashDir/Speed after this callback. Holdable.Check
     // must therefore wait until the following DashUpdate, where it sees the
     // live dash velocity (rather than cancelling an up-dash at zero speed).
+    // `DashDir` is only published by the coroutine after this callback, so it
+    // is still zero throughout the DashUpdate of the frame that publishes it.
+    // `state_timer` stays above DASH_TIME until that publish happens (anchors
+    // restored mid-dash have a non-zero DashDir already).
     let dash_coroutine_initial_yield =
-        p.dash_dir == Vec2::default() && p.state_timer > DASH_TIME + p.frame_delta_time * 0.5;
+        p.dash_dir == Vec2::default() && p.state_timer > DASH_TIME;
+    let publishing = dash_coroutine_initial_yield;
     if !dash_coroutine_initial_yield
         && !holding_holdable(p)
         && input.grab_held
@@ -8943,8 +9162,16 @@ fn dash_update(p: &mut PlayerSnapshot, input: InputState, map: &Map) {
         return;
     }
     p.state_timer = (p.state_timer - p.frame_delta_time).max(0.0);
-    if (p.state_timer - DASH_TIME).abs() <= p.frame_delta_time * 0.5 {
+    if publishing || (p.state_timer - DASH_TIME).abs() <= p.frame_delta_time * 0.5 {
+        // The coroutine's `yield return 0.15f` starts on the publish frame, so
+        // its wait clock is exactly DASH_TIME from here regardless of the
+        // delta the unpublished marker was armed with.
+        p.state_timer = DASH_TIME;
         p.dash_dir = p.last_aim;
+        // `CallDashEvents` (`Player.cs:4495`) fires every `DashListener.OnDash`
+        // once the coroutine has published `DashDir`; `SwapBlock.OnDash` is
+        // the room's dash-driven platform switch.
+        notify_swap_blocks_dash(room);
         // `Player.DashCoroutine` (`Player.cs:4491-4493`): once `DashDir` is published from the aim,
         // `if (DashDir.X != 0f) Facing = (Facings)Math.Sign(DashDir.X);`. The red-dash path already
         // does this; the ordinary dash path did not, so the facing landed a frame late.
@@ -9647,7 +9874,12 @@ fn begin_red_dash(p: &mut PlayerSnapshot, input: Option<InputState>, delayed_cor
     p.ducking = false;
 }
 
-fn red_dash_update(p: &mut PlayerSnapshot, input: InputState, map: &mut Map) {
+fn red_dash_update(
+    p: &mut PlayerSnapshot,
+    input: InputState,
+    map: &mut Map,
+    room: &mut RoomCoroutineState,
+) {
     if (input.dash_pressed || input.crouch_dash_pressed)
         && p.dashes > 0
         && p.dash_cooldown_timer <= 0.0
@@ -9662,6 +9894,7 @@ fn red_dash_update(p: &mut PlayerSnapshot, input: InputState, map: &mut Map) {
         p.state_timer = (p.state_timer - p.frame_delta_time).max(0.0);
         if p.state_timer <= 0.0 {
             p.dash_dir = p.last_aim;
+            notify_swap_blocks_dash(room);
         // `Player.DashCoroutine` (`Player.cs:4491-4493`): once `DashDir` is published from the aim,
         // `if (DashDir.X != 0f) Facing = (Facings)Math.Sign(DashDir.X);`. The red-dash path already
         // does this; the ordinary dash path did not, so the facing landed a frame late.
@@ -11725,6 +11958,7 @@ fn is_solid_entity(kind: EntityKind) -> bool {
             | EntityKind::FallingBlock
             | EntityKind::InvisibleBarrier
             | EntityKind::MoveBlock
+            | EntityKind::SwapBlock
             | EntityKind::MovingSolid
             | EntityKind::StaticSolid
             | EntityKind::LockBlock
@@ -12958,6 +13192,7 @@ fn load_transition_room(
     // (`FloatySpaceBlock.cs:65-105`, `:50-57`). Keeping the source room's groups would index the
     // destination room's entities at the wrong offsets.
     room_state.floaty_blocks = initialize_floaty_blocks(map);
+    room_state.swap_blocks = initialize_swap_blocks(map);
     // `FlingBird.Awake` runs with the destination room's own entity list, and its merge/cull depends
     // on the player's position at load, so the carrier state is rebuilt here too.
     initialize_fling_birds(p, map, room_state);
@@ -16720,7 +16955,7 @@ mod tests {
             .position(|state| (state.time_rate - (0.5 - DT * 0.25)).abs() < 0.001)
             .unwrap();
 
-        assert_eq!(frozen, collected + 2);
+        assert_eq!(frozen, collected + 1);
         assert!((trace.states[half_time].time_rate - (0.5 - DT * 0.25)).abs() < 0.001);
         assert!(half_time > frozen + 10);
         assert!(
@@ -18478,6 +18713,7 @@ mod tests {
                 touch_switches: Vec::new(),
                 switches_on: false,
                 fling_birds: Vec::new(),
+                swap_blocks: Vec::new(),
             },
         );
         assert!(!player.invisible_barriers[0].initialized);
@@ -18496,6 +18732,7 @@ mod tests {
                 touch_switches: Vec::new(),
                 switches_on: false,
                 fling_birds: Vec::new(),
+                swap_blocks: Vec::new(),
             },
         )
         .unwrap();
@@ -19310,6 +19547,7 @@ mod tests {
                 touch_switches: Vec::new(),
                 switches_on: false,
                 fling_birds: Vec::new(),
+                swap_blocks: Vec::new(),
             },
         )
         .unwrap();
@@ -19341,6 +19579,7 @@ mod tests {
                 touch_switches: Vec::new(),
                 switches_on: false,
                 fling_birds: Vec::new(),
+                swap_blocks: Vec::new(),
             },
         )
         .unwrap();
@@ -22731,6 +22970,7 @@ mod tests {
                 touch_switches: Vec::new(),
                 switches_on: false,
                 fling_birds: Vec::new(),
+                swap_blocks: Vec::new(),
             },
         );
 
@@ -22757,6 +22997,7 @@ mod tests {
                 touch_switches: Vec::new(),
                 switches_on: false,
                 fling_birds: Vec::new(),
+                swap_blocks: Vec::new(),
             },
         )
         .unwrap();

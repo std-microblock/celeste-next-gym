@@ -112,6 +112,12 @@ pub enum EntityKind {
     TempleCrackedBlock,
     /// Vanilla steerable MoveBlock ("moon block") Solid.
     MoveBlock,
+    /// Vanilla `Celeste.SwapBlock : Solid` (`SwapBlock.cs:12`, map name
+    /// `swapBlock`): a Mirror Temple platform that slides from `Position` to
+    /// `nodes[0]` on every dash (`OnDash`, `:204-225`) and returns after 0.8 s
+    /// without one. The raw map rectangle is its collider (`Solid(Position,
+    /// width, height, safe: false)`, `:109-110`).
+    SwapBlock,
     /// Vanilla 8px-wide TempleGate using CloseBehindPlayerAlways.
     TempleGate,
     /// Vanilla beat-indexed CassetteBlock Solid. `direction.x` stores its
@@ -880,6 +886,40 @@ pub(crate) fn encode_celeste_rooms(
                     ],
                     vec![],
                 )),
+                EntityKind::SwapBlock => {
+                    let target = entity
+                        .nodes
+                        .first()
+                        .copied()
+                        .unwrap_or(Vec2::new(entity.bounds.x, entity.bounds.y));
+                    Some(element(
+                        "swapBlock",
+                        [
+                            ("height", BinaryValue::Int(height)),
+                            ("id", BinaryValue::Int(id)),
+                            ("originX", BinaryValue::Int(0)),
+                            ("originY", BinaryValue::Int(0)),
+                            ("theme", BinaryValue::String("Normal".to_owned())),
+                            ("width", BinaryValue::Int(width)),
+                            ("x", BinaryValue::Int(x)),
+                            ("y", BinaryValue::Int(y)),
+                        ],
+                        vec![element(
+                            "node",
+                            [
+                                (
+                                    "x",
+                                    BinaryValue::Int((target.x - map.bounds.x).round() as i32),
+                                ),
+                                (
+                                    "y",
+                                    BinaryValue::Int((target.y - map.bounds.y).round() as i32),
+                                ),
+                            ],
+                            vec![],
+                        )],
+                    ))
+                }
                 EntityKind::ZipMover => {
                     let target = entity
                         .nodes
@@ -1774,6 +1814,7 @@ fn map_from_binary_inner(
                 "theoCrystal" => EntityKind::TheoCrystal,
                 "blackGem" | "heartGem" => EntityKind::HeartGem,
                 "summitgem" => EntityKind::SummitGem,
+                "sinkingPlatform" => EntityKind::JumpThru,
                 "risingLava" => EntityKind::RisingLava,
                 "sandwichLava" => EntityKind::SandwichLava,
                 "glider" => EntityKind::Glider,
@@ -1781,6 +1822,7 @@ fn map_from_binary_inner(
                 "swapBlock" => EntityKind::SwapBlock,
                 "templeCrackedBlock" => EntityKind::TempleCrackedBlock,
                 "moveBlock" => EntityKind::MoveBlock,
+                "swapBlock" => EntityKind::SwapBlock,
                 "templeGate" => EntityKind::TempleGate,
                 "cassetteBlock" => EntityKind::CassetteBlock,
                 "spinner" | "VivHelper/CustomSpinner" | "FrostHelper/IceSpinner" => {
@@ -1940,7 +1982,7 @@ fn map_from_binary_inner(
                     // the collider 3 px too tall, which fired the `Player.Update` JumpThru Assist
                     // (`Player.cs:1787-1790`) on frames where the real game skips it and stole
                     // `40 * Engine.DeltaTime` of sub-pixel budget.
-                    "jumpThru" => (
+                    "jumpThru" | "sinkingPlatform" => (
                         Rect::new(
                             ex,
                             ey,
@@ -1949,7 +1991,7 @@ fn map_from_binary_inner(
                         ),
                         Vec2::default(),
                     ),
-                    "bounceBlock" | "zipMover" | "templeGate" | "exitBlock"
+                    "bounceBlock" | "zipMover" | "swapBlock" | "templeGate" | "exitBlock"
                     | "invisibleBarrier" => {
                         (Rect::new(ex, ey, raw_width, raw_height), Vec2::default())
                     }
@@ -2457,6 +2499,7 @@ impl Map {
                         | EntityKind::ExitBlock
                         | EntityKind::InvisibleBarrier
                         | EntityKind::MoveBlock
+                        | EntityKind::SwapBlock
                         | EntityKind::MovingSolid
                         | EntityKind::ZipMover
                         | EntityKind::SwapBlock
