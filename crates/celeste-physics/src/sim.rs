@@ -3503,11 +3503,39 @@ fn on_dash_collide(
                 // The gate fan-out that follows (`:208-221`) needs that pressed
                 // position for `GetGate`'s nearest-gate search, so it is read off
                 // the collider before the entity is parked.
-                let entity = &map.entities[entity_index];
+                let (old_bounds, press_direction) = {
+                    let entity = &map.entities[entity_index];
+                    (entity.bounds, entity.direction)
+                };
                 let pressed_position = Vec2::new(
-                    entity.bounds.x + entity.direction.x * 6.0,
-                    entity.bounds.y + entity.direction.y * 6.0,
+                    old_bounds.x + press_direction.x * 6.0,
+                    old_bounds.y + press_direction.y * 6.0,
                 );
+                // `OnDashed` calls `MoveTo(pressedTarget)` *before* setting
+                // `Collidable = false` (`DashSwitch.cs:203-204`). The switch is a
+                // Solid whose Platform.MoveTo runs MoveToX then MoveToY with a
+                // whole-pixel move of eight pixels along `pressDirection`, so a
+                // player riding/overlapping it is carried or pushed exactly as
+                // any other moving Solid would (`Solid.MoveHExact`/`MoveVExact`).
+                // This is observable for a down-dash onto a floor switch: the
+                // press drags the rider down onto the floor beneath the button
+                // and the resulting OnCollideV then performs the grounded
+                // diagonal-to-horizontal dash conversion.
+                let dx = press_direction.x * 8.0;
+                let dy = press_direction.y * 8.0;
+                if dx != 0.0 || dy != 0.0 {
+                    let env = solid_collision_env(map, entity_index);
+                    let mut moving_bounds = old_bounds;
+                    let dt = p.frame_delta_time;
+                    if dx != 0.0 {
+                        let lift = Vec2::new(dx / dt, 0.0);
+                        move_runtime_solid_exact(p, &mut moving_bounds, &env, true, dx, lift);
+                    }
+                    if dy != 0.0 {
+                        let lift = Vec2::new(0.0, dy / dt);
+                        move_runtime_solid_exact(p, &mut moving_bounds, &env, false, dy, lift);
+                    }
+                }
                 park_entity(&mut map.entities[entity_index]);
                 dash_switch_open_gates(p, map, entity_index, pressed_position, true);
             }
@@ -12528,12 +12556,14 @@ fn move_axis_amount_inner(
                     }
                 } else {
                     p.speed.y = 0.0;
-                    if sign < 0 {
-                        // `Player.OnCollideV`'s rising (ceiling) branch (`Player.cs:3406-3408`):
-                        // `dashAttackTimer = 0f; gliderBoostTimer = 0f; Speed.Y = 0f;`. The falling
-                        // (landing) branch above has no such timer reset.
-                        p.dash_attack_timer = 0.0;
-                    }
+                    // `Player.OnCollideV` (`Player.cs:3402-3408`) ends the shared
+                    // non-StarFly tail with `dashAttackTimer = 0f;
+                    // gliderBoostTimer = 0f; Speed.Y = 0f;` for BOTH the falling
+                    // (landing) and the rising (ceiling) branch - the falling
+                    // branch runs through the very same lines after its
+                    // grounded-diagonal conversion. (`gliderBoostTimer` is not
+                    // part of PlayerSnapshot.)
+                    p.dash_attack_timer = 0.0;
                 }
                 p.movement_remainder.y = 0.0;
                 if p.state == PlayerState::RedDash {

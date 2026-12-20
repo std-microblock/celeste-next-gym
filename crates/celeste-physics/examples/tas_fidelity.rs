@@ -2094,6 +2094,22 @@ fn replay(
                 .map(|value| value as u8);
             simulator.set_session_inventory(dashes, inventory.no_refills);
         }
+        // `Session.DoNotLoad` grows *inside* a room visit too: `RemoveAndFlagAsGone`
+        // classes (`DashBlock`, `LockBlock` once its key-follower unlocks it,
+        // collected `Key`s/`Strawberry`s, ...) add their `"<room>:<id>"` key when
+        // the game removes the entity. The anchor row only carries the keys that
+        // were already set when the room loaded, so hand the previous row's
+        // exported list in before each step, exactly like `inventory` above: the
+        // row's `doNotLoad` is the state *after* that row's update.
+        if let Some(keys) = segment.frames[index - 1].do_not_load.as_ref() {
+            let prefix = format!("{}:", segment.room);
+            let ids: Vec<i32> = keys
+                .iter()
+                .filter_map(|key| key.strip_prefix(&prefix))
+                .filter_map(|id| id.parse::<i32>().ok())
+                .collect();
+            simulator.set_do_not_load(ids);
+        }
         let input = frame.input.to_input_state(bits_of(delta));
         simulator.set_wind_after_player(frame_wind_order[index]);
         if frame_wind_order[index] {
