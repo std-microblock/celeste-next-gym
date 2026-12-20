@@ -118,6 +118,32 @@ pub struct ZipMoverSnapshot {
     pub start: Vec2,
 }
 
+/// One vanilla `Celeste.SwapBlock` (`SwapBlock.cs`) - the Mirror Temple block
+/// that swaps to its node when any dash in the room calls `DashListener.OnDash`
+/// and returns after its 0.8 s timer expires.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SwapBlockSnapshot {
+    /// Path cursor `SwapBlock.lerp` (`SwapBlock.cs:64`).
+    pub lerp: f32,
+    /// `SwapBlock.target` (`:66`): 0 = heading back to `start`, 1 = heading to `end`.
+    pub target: u8,
+    /// `SwapBlock.speed` (`:70`), in path-fraction per second.
+    pub speed: f32,
+    /// `SwapBlock.returnTimer` (`:72`); a fresh dash resets it to 0.8.
+    pub return_timer: f32,
+    /// Integer `Platform.Position` used for collision and carrying.
+    pub position: Vec2,
+    /// Platform `movementCounter` retained by `MoveTo` across frames.
+    pub remainder: Vec2,
+    /// `Platform.LiftSpeed` components last written by `MoveToX`/`MoveToY`.
+    pub lift_speed: Vec2,
+    /// Original entity position captured before the runtime map is moved.
+    pub start: Vec2,
+    /// `SwapBlock.end` = the entity's first node (`SwapBlock.cs:210`).
+    pub end: Vec2,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BounceBlockSnapshot {
@@ -646,6 +672,10 @@ pub struct PlayerSnapshot {
     pub demo_dashed: bool,
     pub dash_started_on_ground: bool,
     pub dash_end_pending: bool,
+    /// `Player.calledDashEvents` (`Player.cs:569`): set by `DashEnd`/`RedDashEnd`
+    /// and the coroutine's `CallDashEvents` (`:4221-4274`), cleared by
+    /// `DashBegin`/`RedDashBegin`. The trace exports it as `calledDashEvents`.
+    pub dash_events_called: bool,
     pub dash_attack_timer: f32,
     pub dash_cooldown_timer: f32,
     pub dash_refill_cooldown_timer: f32,
@@ -742,6 +772,9 @@ pub struct PlayerSnapshot {
     /// Per-entity vanilla ZipMover coroutine and Platform movement state, in
     /// map entity order. This keeps segmented simulation composable.
     pub zip_movers: Vec<ZipMoverSnapshot>,
+    /// Per-entity vanilla SwapBlock path and Platform movement state, in map
+    /// entity order.
+    pub swap_blocks: Vec<SwapBlockSnapshot>,
     /// Per-entity hot BounceBlock state, in map entity order.
     pub bounce_blocks: Vec<BounceBlockSnapshot>,
     /// Per-entity vanilla MoveBlock controller and reform state.
@@ -942,6 +975,7 @@ impl Default for PlayerSnapshot {
             demo_dashed: false,
             dash_started_on_ground: false,
             dash_end_pending: false,
+            dash_events_called: false,
             dash_attack_timer: 0.0,
             dash_cooldown_timer: 0.0,
             dash_refill_cooldown_timer: 0.0,
@@ -990,6 +1024,7 @@ impl Default for PlayerSnapshot {
             bumpers: vec![],
             lookouts: vec![],
             zip_movers: vec![],
+            swap_blocks: vec![],
             bounce_blocks: vec![],
             move_blocks: vec![],
             theo_crystals: vec![],

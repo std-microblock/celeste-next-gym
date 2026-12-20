@@ -195,6 +195,7 @@ fn core_mode_from_int(value: i64) -> Option<CoreMode> {
 struct Record {
     /// `Session.DoNotLoad` (`Session.cs:43`) as `"<Level>:<ID>"` keys; the game never constructs
     /// these entities (`Level.cs:472`, `:1188`). v7 traces carry it; older ones do not.
+    #[serde(rename = "doNotLoad", alias = "do_not_load")]
     do_not_load: Option<Vec<String>>,
     /// `Celeste.Session.Flags` (`Session.cs:37`), exported from v6 on as a sorted array.
     flags: Option<Vec<String>>,
@@ -495,6 +496,7 @@ restored_fields! {
     before_dash_speed: Vec2 = "beforeDashSpeed",
     demo_dashed: bool = "demoDashed",
     dash_started_on_ground: bool = "dashStartedOnGround",
+    dash_events_called: bool = "calledDashEvents",
     dash_attack_timer: f32 = "dashAttackTimer",
     dash_cooldown_timer: f32 = "dashCooldownTimer",
     dash_refill_cooldown_timer: f32 = "dashRefillCooldownTimer",
@@ -665,6 +667,7 @@ fn unrestored_fields() -> Vec<(&'static str, &'static str)> {
             "bumpers",
             "lookouts",
             "zip_movers",
+            "swap_blocks",
             "bounce_blocks",
             "move_blocks",
             "theo_crystals",

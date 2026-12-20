@@ -100,6 +100,11 @@ pub enum EntityKind {
     Glider,
     /// Vanilla Celeste ZipMover Solid. The first node is its target position.
     ZipMover,
+    /// Vanilla `Celeste.SwapBlock : Solid` (`SwapBlock.cs:9`), the Mirror Temple
+    /// block that travels to its first node when any dash in the room fires
+    /// `DashListener.OnDash`, then returns 0.8 s later. The raw map rectangle is
+    /// the collider (`Solid(position, width, height, safe: false)`, `:90`).
+    SwapBlock,
     /// Vanilla steerable MoveBlock ("moon block") Solid.
     MoveBlock,
     /// Vanilla 8px-wide TempleGate using CloseBehindPlayerAlways.
@@ -157,6 +162,13 @@ pub enum EntityKind {
     /// `Collider.Left += 8f`). Keeping them apart from `EntityKind::MovingSolid` matters: the
     /// simulator must never treat one as carried by the player.
     StaticSolid,
+    /// Vanilla `Celeste.LockBlock : Solid` (`LockBlock.cs:9,28`), the key door.
+    /// Its constructor ignores the map rectangle and installs a fixed
+    /// `32x32` collider at the entity position, so the decoded bounds are
+    /// expanded to that size. It stays collidable until a key follower opens it
+    /// (the game then registers the entity in `Session.DoNotLoad`, which the
+    /// replay already parks when it is listed on the anchor row).
+    LockBlock,
     /// Vanilla `Celeste.CrumblePlatform : Solid` (`CrumblePlatform.cs:8`, map name
     /// `crumbleBlock`): `base(position, width, 8f, safe: false)` - the same eight-pixel height as
     /// the raw rectangle, so no collider adjustment. Treated as a plain solid for now:
@@ -897,6 +909,39 @@ pub(crate) fn encode_celeste_rooms(
                         )],
                     ))
                 }
+                EntityKind::SwapBlock => {
+                    let target = entity
+                        .nodes
+                        .first()
+                        .copied()
+                        .unwrap_or(Vec2::new(entity.bounds.x, entity.bounds.y));
+                    Some(element(
+                        "swapBlock",
+                        [
+                            ("height", BinaryValue::Int(height)),
+                            ("id", BinaryValue::Int(id)),
+                            ("originX", BinaryValue::Int(0)),
+                            ("originY", BinaryValue::Int(0)),
+                            ("width", BinaryValue::Int(width)),
+                            ("x", BinaryValue::Int(x)),
+                            ("y", BinaryValue::Int(y)),
+                        ],
+                        vec![element(
+                            "node",
+                            [
+                                (
+                                    "x",
+                                    BinaryValue::Int((target.x - map.bounds.x).round() as i32),
+                                ),
+                                (
+                                    "y",
+                                    BinaryValue::Int((target.y - map.bounds.y).round() as i32),
+                                ),
+                            ],
+                            vec![],
+                        )],
+                    ))
+                }
                 EntityKind::FlingBird => Some(element(
                     "flingBird",
                     [
@@ -1212,8 +1257,12 @@ pub(crate) fn encode_celeste_rooms(
                     ],
                     vec![],
                 )),
-                EntityKind::StaticSolid => Some(element(
-                    &entity.name,
+                EntityKind::LockBlock | EntityKind::StaticSolid => Some(element(
+                    if entity.kind == EntityKind::LockBlock {
+                        "lockBlock"
+                    } else {
+                        &entity.name
+                    },
                     [
                         ("id", BinaryValue::Int(id)),
                         ("originX", BinaryValue::Int(0)),
@@ -1721,6 +1770,7 @@ fn map_from_binary_inner(
                 "sandwichLava" => EntityKind::SandwichLava,
                 "glider" => EntityKind::Glider,
                 "zipMover" => EntityKind::ZipMover,
+                "swapBlock" => EntityKind::SwapBlock,
                 "moveBlock" => EntityKind::MoveBlock,
                 "templeGate" => EntityKind::TempleGate,
                 "cassetteBlock" => EntityKind::CassetteBlock,
@@ -1734,6 +1784,7 @@ fn map_from_binary_inner(
                 "coreModeToggle" => EntityKind::CoreModeToggle,
                 "SummitBackgroundManager" => EntityKind::SummitBackgroundManager,
                 "plateau" | "bridgeFixed" | "starJumpBlock" | "crumbleWallOnRumble" => EntityKind::StaticSolid,
+                "lockBlock" => EntityKind::LockBlock,
                 "resortRoofEnding" => EntityKind::StaticSolid,
                 "crumbleBlock" => EntityKind::CrumbleBlock,
                 "floatySpaceBlock" => EntityKind::FloatySpaceBlock,
@@ -2003,6 +2054,10 @@ fn map_from_binary_inner(
                     // safe: true)` (`BridgeFixed.cs:9-11`) takes the raw rectangle with a fixed 8 px
                     // height. Neither has any state, so the rectangle is the whole model.
                     "plateau" => (Rect::new(ex + 8.0, ey, 104.0, 4.0), Vec2::default()),
+                    // `LockBlock(position, id, ...) : base(position, 32f, 32f, safe: false)`
+                    // (`LockBlock.cs:27-28`): the 8x8 map rectangle is only the editor
+                    // default; the real collider is 32x32 anchored at the entity position.
+                    "lockBlock" => (Rect::new(ex, ey, 32.0, 32.0), Vec2::default()),
                     "bridgeFixed" => (Rect::new(ex, ey, raw_width, 8.0), Vec2::default()),
                     // `CrumblePlatform(EntityData, offset) : base(position, width, 8f, safe: false)`
                     // (`CrumblePlatform.cs:8`): the raw rectangle is the collider, eight pixels high.
@@ -2395,12 +2450,14 @@ impl Map {
                         | EntityKind::MoveBlock
                         | EntityKind::MovingSolid
                         | EntityKind::ZipMover
+                        | EntityKind::SwapBlock
                         | EntityKind::TempleGate
                         // Kept in step with `sim::is_solid_entity`: this list is what the
                         // ground probe consults, so a kind added only there is inert.
                         | EntityKind::CrumbleBlock
                         | EntityKind::FloatySpaceBlock
                         | EntityKind::StaticSolid
+                        | EntityKind::LockBlock
                         | EntityKind::SwitchGate
                         | EntityKind::DashSwitch
                 ) && entity.bounds.intersects(rect)
@@ -3439,6 +3496,34 @@ mod tests {
         // `ceil(180 / 8) == ceil(184 / 8) == 23`, so the stored tile rows are
         // unaffected by the rewrite.
         assert_eq!(audit_celeste_map(&encoded).unwrap()[0].bounds.height, 180.0);
+    }
+
+    /// `LockBlock(position, ...) : base(position, 32f, 32f, safe: false)`
+    /// (`LockBlock.cs:27-28`) installs a fixed 32x32 collider at the entity
+    /// position; the 8x8 map rectangle is only the editor default.
+    #[test]
+    fn celeste_lock_block_decodes_with_its_32_pixel_collider() {
+        let lock_block = Entity {
+            kind: EntityKind::LockBlock,
+            bounds: Rect::new(16.0, 16.0, 32.0, 32.0),
+            direction: Vec2::new(0.0, 0.0),
+            shielded: false,
+            single_use: false,
+            nodes: vec![],
+            name: "lockBlock".to_owned(),
+        };
+        let map = Map {
+            bounds: Rect::new(0.0, 0.0, 320.0, 176.0),
+            entities: vec![lock_block],
+            ..Map::default()
+        };
+        let encoded = encode_celeste_map(&map, "CelesteGymTest", "solids").unwrap();
+        let decoded = decode_map_room(&encoded, Some("solids")).unwrap();
+        assert_eq!(decoded.entities[0].kind, EntityKind::LockBlock);
+        assert_eq!(decoded.entities[0].name, "lockBlock");
+        assert_eq!(decoded.entities[0].bounds, Rect::new(16.0, 16.0, 32.0, 32.0));
+        assert!(decoded.non_dream_solid_at(Rect::new(40.0, 40.0, 8.0, 11.0)));
+        assert!(!decoded.non_dream_solid_at(Rect::new(48.0, 40.0, 8.0, 11.0)));
     }
 
     /// `CrushBlock(EntityData, offset)` forwards the raw rectangle into
