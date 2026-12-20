@@ -6253,18 +6253,15 @@ fn prepare_lookout_player(p: &mut PlayerSnapshot) {
         return;
     };
     match lookout.phase {
-        // DummyWalkToExact sets StDummy once as its coroutine starts.  It does
-        // not reassign that state on every yielded frame: a native Booster can
-        // therefore interrupt the walk and leave its StBoost/StNormal recovery
-        // running alongside the still-interacting Lookout.
-        1 if lookout.timer < 1.0 => {
-            p.state = PlayerState::Dummy;
-            p.dummy_moving = true;
-            let direction = (lookout.position.x - p.pos.x).signum();
-            if direction != 0.0 {
-                p.facing = direction > 0.0;
-            }
-        }
+        // Lookout updates after Player. Its coroutine assigns StDummy and
+        // runs DummyWalkToExact only during the end-of-frame Lookout update
+        // (see `advance_lookouts`), never before Player.Update: on the frame
+        // the LookRoutine first runs, Player.Update still executes the
+        // previous state's callback, and the DummyWalkToExact movement write
+        // only lands one entity update later still. A native Booster can
+        // interrupt the walk; it never reassigns that state on every yielded
+        // frame, so the BoostUpdate/StNormal recovery keeps running alongside
+        // the still-interacting Lookout.
         2 | 3 if p.state == PlayerState::Dummy => {
             // Lookout only assigns StDummy once, when DummyWalkToExact starts.
             // If a Booster has replaced it with StBoost, the walk's final
@@ -6421,6 +6418,73 @@ fn advance_lookout_exit(p: &mut PlayerSnapshot, state: &mut crate::LookoutSnapsh
     }
 }
 
+/// `DummyWalkToExact`'s loop guard (`Player.cs:5793`), with Lookout's
+/// `cancelOnFall: true`:
+/// `!Dead && base.X != x && !CollideCheck<Solid>(Position + UnitX * Facing)
+///  && (!cancelOnFall || OnGround())`.
+fn dummy_walk_can_continue(p: &PlayerSnapshot, map: &Map, target_x: f32) -> bool {
+    if p.dead || p.pos.x == target_x {
+        return false;
+    }
+    let facing = if p.facing { 1.0 } else { -1.0 };
+    if map.solid_at(current_player_rect(p, p.pos.x + facing, p.pos.y)) {
+        return false;
+    }
+    grounded_at_offset(p, map, 1.0)
+}
+
+/// One `MoveNext` of the live `DummyWalkToExact` walking loop after its entry
+/// frame: `Speed.X = Calc.Approach(Speed.X, Sign(x - X) * 64, 1000 * dt)`,
+/// then the `num != last` overstep snap (`Player.cs:5793-5806`). Reaching the
+/// leaving condition runs the method's trailing `Speed.X = 0; DummyMoving =
+/// false;` and returns from the nested coroutine.
+fn dummy_walk_step(
+    p: &mut PlayerSnapshot,
+    map: &Map,
+    state: &mut crate::LookoutSnapshot,
+    target_x: f32,
+) {
+    if dummy_walk_can_continue(p, map, target_x) {
+        let direction = (target_x - p.pos.x).signum();
+        p.speed.x = approach(
+            p.speed.x,
+            direction * 64.0,
+            RUN_ACCEL * p.frame_delta_time,
+        );
+        let num = (p.pos.x - target_x).signum();
+        if num != state.walk_last {
+            p.pos.x = target_x;
+            p.speed.x = 0.0;
+            p.dummy_moving = false;
+            finish_lookout_walk(p, map, state);
+        } else {
+            state.walk_last = num;
+        }
+    } else {
+        p.speed.x = 0.0;
+        p.dummy_moving = false;
+        finish_lookout_walk(p, map, state);
+    }
+}
+
+/// The nested `DummyWalkToExact` has returned. `LookRoutine` checks
+/// `Math.Abs(base.X - player.X) > 4f || player.Dead || !player.OnGround()`
+/// (Lookout.cs). The observable player state during the following 0.2 s
+/// `yield return 0.2f` is unchanged (StDummy, no speed), so the wait can be
+/// armed now; the failure path must still write `State = 0` on the next
+/// Lookout update, one frame after the nested coroutine popped.
+fn finish_lookout_walk(p: &mut PlayerSnapshot, map: &Map, state: &mut crate::LookoutSnapshot) {
+    if p.dead
+        || (state.position.x - p.pos.x).abs() > 4.0
+        || !grounded_at_offset(p, map, 1.0)
+    {
+        state.timer = -4.0;
+    } else {
+        state.phase = 2;
+        state.timer = 0.2;
+    }
+}
+
 fn advance_lookouts(
     p: &mut PlayerSnapshot,
     map: &Map,
@@ -6442,43 +6506,57 @@ fn advance_lookouts(
 
     match state.phase {
         1 => {
-            // Lookout updates after Player. Its coroutine first assigns
-            // StDummy, then its nested DummyWalkToExact only writes the first
-            // 16.667 speed after its two initial coroutine resumes. Advancing it in
-            // prepare_lookout_player would move the Rust trace one frame
-            // ahead of Everest.
-            // The initial `LookRoutine` yield happens even when the player is
-            // already exactly at the lookout.  Keep phase 1 through that
-            // frame, so the next Player.Update receives DummyWalkToExact's
-            // unconditional StDummy assignment before the exact-arrival path
-            // advances to the HUD wait.
-            if state.timer < 0.0 {
-                state.timer += 1.0;
-            // DummyWalkToExact yields while `X != x`; being one pixel short
-            // must still let its next resume write Speed.X after BoostUpdate.
-            } else if p.pos.x == state.position.x {
-                p.pos.x = state.position.x;
-                // DummyWalkToExact only assigns `X = x` after an overstep.
-                // On an ordinary exact arrival it leaves Actor's subpixel
-                // counter intact, so the live BoostUpdate continues from the
-                // remainder accumulated on the preceding movement frame.
-                p.speed.x = 0.0;
-                p.dummy_moving = false;
-                if p.dead || !grounded_at_offset(p, map, 1.0) {
-                    if !p.dead {
-                        p.state = PlayerState::Normal;
-                    }
-                    state.interacting = false;
-                    state.phase = 0;
-                } else {
-                    state.phase = 2;
-                    state.timer = 0.2;
+            // Lookout updates after Player. `Interact` only schedules
+            // `LookRoutine`; Monocle's `Coroutine.Update` runs one
+            // `MoveNext` per entity update, and a yielded nested enumerator
+            // is pushed onto its stack but not entered until the following
+            // update (`Monocle/Coroutine.cs:45-65`). The frame timings are:
+            //
+            //  timer -1: `LookRoutine` reaches `StateMachine.State = 11`
+            //            and yields `DummyWalkToExact`; Player.Update on
+            //            this frame still ran the previous state.
+            //  timer -2: `DummyWalkToExact`'s first MoveNext.
+            //  timer -3: its walking loop is live (one approach per frame).
+            //  timer -4: it has returned; `LookRoutine` checks its result.
+            //  phase 2 : the post-alignment 0.2 s wait.
+            if state.just_started {
+                // The `Interact` frame itself does not run the coroutine.
+                state.just_started = false;
+            } else if state.timer == -1.0 {
+                // `StateMachine.State = 11` runs `DummyBegin` (Player.cs:
+                // DummyMoving = false; DummyGravity = true;
+                // DummyAutoAnimate = true) on the way into the state.
+                if p.state != PlayerState::Dummy {
+                    p.state = PlayerState::Dummy;
+                    p.dummy_moving = false;
+                    p.dummy_gravity = true;
                 }
-            } else if state.timer < 1.0 {
-                state.timer += 1.0;
-            } else {
-                let direction = (state.position.x - p.pos.x).signum();
-                p.speed.x = approach(p.speed.x, direction * 64.0, RUN_ACCEL * p.frame_delta_time);
+                state.timer = -2.0;
+            } else if state.timer == -2.0 {
+                let target_x = state.position.x.trunc();
+                if p.pos.x == target_x {
+                    // `if (base.X == (float)x) yield break;` - finishes
+                    // without touching Speed, Facing or DummyMoving.
+                    finish_lookout_walk(p, map, &mut state);
+                } else {
+                    p.dummy_moving = true;
+                    let direction = (target_x - p.pos.x).signum();
+                    p.facing = direction > 0.0;
+                    state.walk_last = (p.pos.x - target_x).signum();
+                    state.timer = -3.0;
+                    dummy_walk_step(p, map, &mut state, target_x);
+                }
+            } else if state.timer == -3.0 {
+                let target_x = state.position.x.trunc();
+                dummy_walk_step(p, map, &mut state, target_x);
+            } else if state.timer == -4.0 {
+                // `LookRoutine` resumes after the nested enumerator popped
+                // (one update after it returned) and rejects the alignment.
+                if !p.dead {
+                    p.state = PlayerState::Normal;
+                }
+                state.interacting = false;
+                state.phase = 0;
             }
         }
         2 => {
@@ -6600,6 +6678,8 @@ fn try_begin_lookout(p: &mut PlayerSnapshot, map: &Map, input: InputState) {
             // entity updates. Keep that coroutine latency apart from the
             // phase-2 HUD timer.
             state.timer = -1.0;
+            state.just_started = true;
+            state.walk_last = 0.0;
             state.position = position;
             state.cam_start = p.camera;
             state.cam = p.camera;
@@ -9527,7 +9607,9 @@ fn dummy_update(p: &mut PlayerSnapshot, input: InputState, map: &Map) {
         }
         p.speed.y = approach(
             p.speed.y,
-            p.max_fall,
+            // `DummyUpdate` uses the literal `160f`, not the mutable
+            // `Player.maxFall` (which down-hold / slow-fall can change).
+            160.0,
             GRAVITY * gravity_mult * p.frame_delta_time,
         );
     }
@@ -12275,7 +12357,11 @@ fn try_begin_badeline_boost(p: &mut PlayerSnapshot, map: &mut Map) -> bool {
     if !player_in_control(p.state) {
         return false;
     }
-    let player_box = current_player_rect(p, p.pos.x, p.pos.y);
+    // `BadelineBoost` adds a plain `PlayerCollider(OnPlayer)` with no custom
+    // collider; `Player.Update` polls every `PlayerCollider` with the live
+    // player hurtbox (Player.cs:1898-1909), so the 16 px circle tests against
+    // the 8x9 hurtbox rather than the 8x11 hitbox.
+    let player_box = current_player_hurt_rect(p);
     let Some((entity_origin, current_position, node_count)) =
         map.entities.iter().find_map(|entity| {
             if entity.kind != EntityKind::BadelineBoost {

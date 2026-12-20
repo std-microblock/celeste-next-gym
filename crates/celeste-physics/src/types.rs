@@ -455,6 +455,12 @@ pub struct LookoutSnapshot {
     /// 4 camera control, 5 HUD ease-out, 6 long-distance exit wipe.
     pub phase: u8,
     pub timer: f32,
+    /// `DummyWalkToExact`'s `last = Math.Sign(base.X - x)` from its entry
+    /// frame; the walk's overstep test compares against it on every resume.
+    pub walk_last: f32,
+    /// `Interact` only schedules `LookRoutine`; its first `MoveNext` (the
+    /// `StateMachine.State = 11` assignment) happens on the next update.
+    pub just_started: bool,
     pub position: Vec2,
     pub cam_start: Vec2,
     pub cam: Vec2,
