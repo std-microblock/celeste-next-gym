@@ -8687,6 +8687,7 @@ fn step(
     let was_normal = p.state == PlayerState::Normal;
     let was_dash = p.state == PlayerState::Dash;
     let was_red_dash = p.state == PlayerState::RedDash;
+    let dash_events_called_before_state_change = p.dash_events_called;
     match p.state {
         PlayerState::Normal => normal_update(p, input, map, was_on_ground),
         PlayerState::Dash => dash_update(p, input, map, room),
@@ -8739,11 +8740,22 @@ fn step(
     // call `CallDashEvents` when a dash leaves its state before the coroutine
     // reached its own call - `CallDashEvents` fires the room's `DashListener`s
     // (every `SwapBlock`'s `OnDash`) at most once per dash.
-    if was_dash && p.state != PlayerState::Dash {
-        call_dash_events(p, room);
-    }
-    if was_red_dash && p.state != PlayerState::RedDash {
-        call_dash_events(p, room);
+    if (was_dash && p.state != PlayerState::Dash)
+        || (was_red_dash && p.state != PlayerState::RedDash)
+    {
+        // `StateMachine.State = ...` runs `ends[old]()` (`DashEnd`/`RedDashEnd`
+        // -> `CallDashEvents`) BEFORE `begins[new]()` (`DashBegin` resets
+        // `calledDashEvents = false`). Replay that order: a dash that was
+        // already published keeps its `calledDashEvents` through the end of
+        // the state, so a RedDash -> Dash hand-off must not fire the room's
+        // `SwapBlock.OnDash` again on the new DashBegin frame.
+        let new_dash = matches!(p.state, PlayerState::Dash | PlayerState::RedDash);
+        if !dash_events_called_before_state_change && !p.booster_boosting {
+            notify_swap_blocks_dash(room);
+        }
+        if !new_dash {
+            p.dash_events_called = true;
+        }
     }
 
     // StateMachine.Update applies DreamDashUpdate's returned state
