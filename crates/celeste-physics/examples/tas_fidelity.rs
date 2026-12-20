@@ -22,7 +22,7 @@ use std::process::ExitCode;
 
 use celeste_physics::{
     CoreMode, EntityKind, InputState, Map, PlayerSnapshot, PlayerState, Rect, SimulationError,
-    Simulator, Vec2, celeste_map_rooms, clutter_switch_color_at, decode_map_room,
+    Simulator, Vec2, celeste_map_rooms, clutter_switch_color_at, decode_map_room_mode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value, json};
@@ -1121,7 +1121,7 @@ impl MapCache {
         }
         let key = format!("{}#{room}", path.display());
         if !self.decoded.contains_key(&key) {
-            match decode_map_room(bytes, Some(room)) {
+            match decode_map_room_mode(bytes, Some(room), mode) {
                 Ok(map) => {
                     self.decoded.insert(key.clone(), map);
                 }

@@ -179,8 +179,10 @@ pub enum EntityKind {
     SwitchGate,
     /// Vanilla `Celeste.TouchSwitch : Entity` (map name `touchSwitch`): `Switch(groundReset: false)`
     /// plus `PlayerCollider(OnPlayer, null, new Hitbox(30f, 30f, -15f, -15f))`
-    /// (`TouchSwitch.cs:44-45`), so its activation box is 30x30 centred on the entity position, not
-    /// the 8x8 map rectangle.
+    /// (`TouchSwitch.cs:44-45`). The 30x30 box is the *feather* collider; the ordinary activation
+    /// box is the entity's own `Collider = Hitbox(16f, 16f, -8f, -8f)` (`TouchSwitch.cs:70`). The
+    /// decoded bounds stay the 30x30 rectangle (centred on the entity position) so both boxes can
+    /// be derived from it: the centred 16x16 normally, the bounds themselves in `StStarFly`.
     TouchSwitch,
     /// Vanilla `Celeste.DashSwitch : Solid` (map names `dashSwitchH`/`dashSwitchV`): the Mirror
     /// Temple button that a dash presses. The constructor's `Solid(position, 0f, 0f, safe: true)`
@@ -1550,11 +1552,18 @@ pub fn audit_celeste_map(bytes: &[u8]) -> Result<Vec<CelesteRoomAudit>, MapError
 }
 
 pub fn decode_map_room(bytes: &[u8], room: Option<&str>) -> Result<Map, MapError> {
+    decode_map_room_mode(bytes, room, 0)
+}
+
+/// Decode one room for a specific vanilla `AreaMode` (`Session.Area.Mode`). The mode only changes
+/// the collider of some entities - `Cloud.Added` narrows a cloud's hitbox on B/C-side maps
+/// (`Cloud.cs:58-62`) - so callers that do not know the mode can keep using [`decode_map_room`].
+pub fn decode_map_room_mode(bytes: &[u8], room: Option<&str>, mode: i64) -> Result<Map, MapError> {
     if let Ok(map) = rmp_serde::from_slice::<Map>(bytes) {
         return Ok(map);
     }
     let root = parse_celeste_bin(bytes).map_err(|e| MapError::Unsupported(e.to_string()))?;
-    map_from_binary(root, room)
+    map_from_binary(root, room, mode)
 }
 
 /// Decode only the selected room. Adjacent room bounds are retained, but their
@@ -1565,7 +1574,7 @@ pub fn decode_map_room_local(bytes: &[u8], room: Option<&str>) -> Result<Map, Ma
         return Ok(map);
     }
     let root = parse_celeste_bin(bytes).map_err(|e| MapError::Unsupported(e.to_string()))?;
-    map_from_binary_inner(root, room, false)
+    map_from_binary_inner(root, room, false, 0)
 }
 
 fn attr_f32(el: &BinaryElement, key: &str, default: f32) -> f32 {
@@ -1602,14 +1611,15 @@ fn attr_bool(el: &BinaryElement, key: &str, default: bool) -> bool {
     }
 }
 
-fn map_from_binary(root: BinaryElement, room: Option<&str>) -> Result<Map, MapError> {
-    map_from_binary_inner(root, room, true)
+fn map_from_binary(root: BinaryElement, room: Option<&str>, mode: i64) -> Result<Map, MapError> {
+    map_from_binary_inner(root, room, true, mode)
 }
 
 fn map_from_binary_inner(
     root: BinaryElement,
     room: Option<&str>,
     include_transition_runtime: bool,
+    mode: i64,
 ) -> Result<Map, MapError> {
     let levels = root
         .children
@@ -1687,7 +1697,9 @@ fn map_from_binary_inner(
                 "seeker" => EntityKind::Seeker,
                 "snowball" => EntityKind::Snowball,
                 "killbox" => EntityKind::Killbox,
-                "cloud" if !attr_bool(el, "fragile", false) => EntityKind::Cloud,
+                // Fragile clouds are the same `Cloud : JumpThru` class with `fragile = true`
+                // (`Cloud.cs:25-46`): they still collide as a one-way platform until they break.
+                "cloud" => EntityKind::Cloud,
                 "badelineBoost" => EntityKind::BadelineBoost,
                 "spring" | "wallSpringLeft" | "wallSpringRight" => EntityKind::Spring,
                 "strawberry" => EntityKind::Strawberry,
@@ -1807,10 +1819,19 @@ fn map_from_binary_inner(
                         ),
                         Vec2::default(),
                     ),
-                    "cloud" => (
-                        Rect::new(ex - raw_width * 0.5, ey, raw_width, raw_height),
-                        Vec2::default(),
-                    ),
+                    "cloud" => {
+                        // `Cloud(position, fragile) : base(position, 32, safe: false)` builds
+                        // `JumpThru`'s `Hitbox(32, 5)` and then moves its left edge onto the entity
+                        // position (`Collider.Position.X = -16f`, `Cloud.cs:38-41`). `Cloud.Added`
+                        // narrows it on B/C-side maps: `Position.X += 2f; Width -= 6f`
+                        // (`Cloud.cs:58-62`) -> 26 px wide, 14 px left of the position.
+                        let (left, width) = if mode == 0 {
+                            (ex - 16.0, 32.0)
+                        } else {
+                            (ex - 14.0, 26.0)
+                        };
+                        (Rect::new(left, ey, width, 5.0), Vec2::default())
+                    }
                     "refill" => (
                         Rect::new(ex - 8.0, ey - 8.0, 16.0, 16.0),
                         Vec2::new(
@@ -2205,6 +2226,9 @@ fn map_from_binary_inner(
                     // `data.Bool("waiting")` as the constructor's `skippable` (`FlingBird.cs:80-84`),
                     // which lands in `SegmentsWaiting`; it is the only per-kind bool left.
                     EntityKind::FlingBird => attr_bool(el, "waiting", false),
+                    // `Cloud(EntityData data, Vector2 offset)` forwards `data.Bool("fragile")`
+                    // (`Cloud.cs:48-50`); a fragile cloud breaks instead of rebounding.
+                    EntityKind::Cloud => attr_bool(el, "fragile", false),
                     _ => attr_bool(el, "singleUse", false),
                 },
                 nodes: el
@@ -2271,7 +2295,7 @@ fn map_from_binary_inner(
             .iter()
             .map(|candidate| {
                 let name = attr_text(candidate, "name").ok_or(MapError::NoLevel)?;
-                let decoded = map_from_binary_inner(root.clone(), Some(name), false)?;
+                let decoded = map_from_binary_inner(root.clone(), Some(name), false, mode)?;
                 Ok(RoomRuntime {
                     bounds: decoded.bounds,
                     spawns: if decoded.room_spawns.is_empty() {

@@ -29,6 +29,7 @@ pub use binary_packer::{
 pub use map::{
     CelesteRoomAudit, Entity, EntityKind, Map, MapEncodeError, Rect, RoomRuntime,
     audit_celeste_map, celeste_map_rooms, decode_map, decode_map_room, decode_map_room_local,
+    decode_map_room_mode,
     encode_celeste_map, encode_map,
 };
 pub use map_fixture::{

@@ -1601,7 +1601,18 @@ fn advance_switch_gates(
         let Some(entity) = map.entities.get(switch.entity_index) else {
             continue;
         };
-        if !switch.activated && hurtbox.intersects(entity.bounds) {
+        // `TouchSwitch`'s `PlayerCollider(OnPlayer, null, new Hitbox(30f, 30f, -15f, -15f))`
+        // (`TouchSwitch.cs:45`) passes the 30x30 box as the *FeatherCollider*; the ordinary path
+        // tests the entity's own `Collider = new Hitbox(16f, 16f, -8f, -8f)` (`TouchSwitch.cs:70`).
+        // The decoded bounds are the 30x30 data rectangle centred on the entity position, so the
+        // normal activation box is the centred 16x16. The 30x30 FeatherCollider is only swapped in
+        // while the player is in `StStarFly` (state 19, `PlayerCollider.cs:24-43`).
+        let activation = if p.state == PlayerState::StarFly {
+            entity.bounds
+        } else {
+            Rect::new(entity.bounds.x + 7.0, entity.bounds.y + 7.0, 16.0, 16.0)
+        };
+        if !switch.activated && hurtbox.intersects(activation) {
             state.touch_switches[index].activated = true;
         }
     }
@@ -3241,11 +3252,18 @@ fn position_moving_solids(map: &mut Map, time: f32) {
 }
 
 fn player_riding_jump_thru(p: &PlayerSnapshot, bounds: Rect) -> bool {
+    // `Actor.IsRiding(JumpThru)` (`Actor.cs:120-127`): `IgnoreJumpThrus` off and
+    // `CollideCheckOutside(jumpThru, Position + Vector2.UnitY)` - the current collider must not
+    // touch the platform yet, and the same collider shifted down one pixel must
+    // (`Entity.CollideCheckOutside`, `Monocle/Entity.cs:627-634`). A collider that already
+    // overlaps the platform by a pixel (a duck hitbox clipping a cloud's top, for instance) is
+    // therefore *not* riding it: `Cloud.Update`'s `GetPlayerRider()` is null.
+    if p.ignore_jump_thrus {
+        return false;
+    }
     let player = current_player_rect(p, p.pos.x, p.pos.y);
-    player.x < bounds.right()
-        && player.right() > bounds.x
-        && player.bottom() <= bounds.y + 1.0
-        && player.bottom() + 1.0 > bounds.y
+    let below = Rect::new(player.x, player.y + 1.0, player.width, player.height);
+    !player.intersects(bounds) && below.intersects(bounds)
 }
 
 fn move_cloud_v(
@@ -9873,7 +9891,12 @@ fn touching_jump_thru(p: &PlayerSnapshot, map: &Map) -> bool {
     let player = current_player_rect(p, p.pos.x, p.pos.y);
     map.entities
         .iter()
-        .any(|entity| entity.kind == EntityKind::JumpThru && entity.bounds.intersects(player))
+        // `Player.cs:1787` probes `CollideCheck<JumpThru>()`, whose `[Tracked(true)]` tracker
+        // list also holds `JumpThru` subclasses - `Cloud : JumpThru` (`Cloud.cs:7`).
+        .any(|entity| {
+            matches!(entity.kind, EntityKind::JumpThru | EntityKind::Cloud)
+                && entity.bounds.intersects(player)
+        })
 }
 
 /// `Player.DashAttacking` (`Player.cs:1062-1072`): the dash-attack window is the
