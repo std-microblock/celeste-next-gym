@@ -2101,6 +2101,7 @@ fn advance_switch_gates(
     p: &mut PlayerSnapshot,
     map: &mut Map,
     state: &mut RoomCoroutineState,
+    attachments: &[Option<StaticMoverAttachment>],
 
 ) {
     let dt = p.frame_delta_time;
@@ -2150,6 +2151,10 @@ fn advance_switch_gates(
                         entity.bounds.x = gate.target.x;
                         entity.bounds.y = gate.target.y;
                     }
+                    // `Awake` calls `MoveTo(node)` after `base.Awake` attached the
+                    // gate's static movers, and `Platform.MoveToX/Y` move them with
+                    // the platform (`Solid.cs:168,213`).
+                    sync_platform_static_movers(map, attachments, gate.entity_index, true);
                     state.switch_gates[index].phase = 6;
                     continue;
                 }
@@ -2228,6 +2233,10 @@ fn advance_switch_gates(
                     gate.remainder.y -= whole_y;
                     move_runtime_solid_exact(p, &mut entity.bounds, &env, false, whole_y, lift);
                 }
+                // `Platform.MoveTo` -> `MoveH`/`MoveV` -> `MoveStaticMovers`
+                // (`Platform.cs:301,321`; `Solid.cs:168,213`): spikes and
+                // spinners attached to the gate travel with it.
+                sync_platform_static_movers(map, attachments, gate.entity_index, true);
                 if t >= 1.0 {
                     gate.phase = 5;
                     gate.timer = SWITCH_GATE_SETTLE;
@@ -3757,7 +3766,31 @@ fn supports_static_mover_platform(kind: EntityKind) -> bool {
             | EntityKind::SwapBlock
             | EntityKind::MovingSolid
             | EntityKind::ZipMover
+            // `SwitchGate : Solid` (`SwitchGate.cs:8`) inherits `Solid.Awake`
+            // (`Solid.cs:31-53`), which claims every unattached `StaticMover`
+            // whose `IsRiding(this)` is true, and `SwitchGate.Sequence` moves
+            // the gate with `Platform.MoveTo` -> `MoveH`/`MoveV`
+            // (`Platform.cs:301,321`) -> `MoveStaticMovers`. Its own map
+            // entities - spike walls and `attachToSolid` spinners - therefore
+            // travel with it.
+            | EntityKind::SwitchGate
     )
+}
+
+/// `CrystalStaticSpinner.IsRiding` (`CrystalStaticSpinner.cs:388-391`) /
+/// `DustStaticSpinner.IsRiding` (`DustStaticSpinner.cs:65-68`):
+/// `CollideCheck(solid)` - the spinner's own collider list (`Circle(6)` plus
+/// `Hitbox(16, 4, -8, -3)`, `CrystalStaticSpinner.cs:150`) tested against the
+/// Solid's `Hitbox(width, height)` (`Solid.cs:28`). Spinners have no
+/// `direction`, so the directional `static_mover_rides_platform` test above
+/// (which only covers Spikes/Spring) cannot be used for them.
+fn spinner_rides_platform(entity: &crate::Entity, platform: &crate::Entity) -> bool {
+    let center = Vec2::new(
+        entity.bounds.x + entity.bounds.width * 0.5,
+        entity.bounds.y + entity.bounds.height * 0.5,
+    );
+    circle_rect_intersects(center, 6.0, platform.bounds)
+        || Rect::new(center.x - 8.0, center.y - 3.0, 16.0, 4.0).intersects(platform.bounds)
 }
 
 // Spikes.cs and Spring.cs install StaticMovers whose SolidChecker tests the
@@ -3769,13 +3802,28 @@ fn supports_static_mover_platform(kind: EntityKind) -> bool {
 fn initialize_static_mover_attachments(map: &Map) -> Vec<Option<StaticMoverAttachment>> {
     let mut attachments = vec![None; map.entities.len()];
     for (entity_index, entity) in map.entities.iter().enumerate() {
-        if !matches!(entity.kind, EntityKind::Spikes | EntityKind::Spring) {
+        if entity.kind == EntityKind::CrystalStaticSpinner && !entity.shielded {
+            // `CrystalStaticSpinner` only adds its `StaticMover` when the map
+            // entity has `attachToSolid` (`CrystalStaticSpinner.cs:160-167`),
+            // decoded into `shielded` (see `map.rs`).
+            continue;
+        }
+        if !matches!(
+            entity.kind,
+            EntityKind::Spikes | EntityKind::Spring | EntityKind::CrystalStaticSpinner
+        ) {
             continue;
         }
         let Some((platform_index, platform)) =
             map.entities.iter().enumerate().find(|(_, platform)| {
-                supports_static_mover_platform(platform.kind)
-                    && static_mover_rides_platform(entity, platform)
+                if !supports_static_mover_platform(platform.kind) {
+                    return false;
+                }
+                if entity.kind == EntityKind::CrystalStaticSpinner {
+                    spinner_rides_platform(entity, platform)
+                } else {
+                    static_mover_rides_platform(entity, platform)
+                }
             })
         else {
             continue;
@@ -7948,7 +7996,11 @@ fn scene_on_interval(time_active: f32, interval: f32, offset: f32) -> bool {
     ((time_active - offset - DT) / interval).floor() < ((time_active - offset) / interval).floor()
 }
 
-fn advance_spinners(p: &mut PlayerSnapshot, map: &mut Map) {
+fn advance_spinners(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    attachments: &[Option<StaticMoverAttachment>],
+) {
     let spinner_indices: Vec<usize> = map
         .entities
         .iter()
@@ -7959,6 +8011,18 @@ fn advance_spinners(p: &mut PlayerSnapshot, map: &mut Map) {
         .collect();
     for (spinner_index, entity_index) in spinner_indices.into_iter().enumerate() {
         let mut state = p.spinners[spinner_index].clone();
+        // A spinner constructed with `attachToSolid` carries a `StaticMover`
+        // whose `SolidChecker = IsRiding` (`CollideCheck(solid)`,
+        // `CrystalStaticSpinner.cs:388-391`). `Solid.Awake` claims it and every
+        // `MoveHExact`/`MoveVExact` of the platform calls `MoveStaticMovers`
+        // (`Solid.cs:168,213`), which shifts `Entity.Position` by the same
+        // delta. Mirror that by deriving the spinner center from the current
+        // platform rectangle plus the offset captured at attach time.
+        if let Some(Some(attachment)) = attachments.get(entity_index) {
+            let platform = map.entities[attachment.platform_index].bounds;
+            state.position.x = platform.x + attachment.offset.x + 8.0;
+            state.position.y = platform.y + attachment.offset.y + 6.0;
+        }
         let in_view = spinner_in_view(state.position, p.camera);
         if !state.visible {
             state.collidable = false;
@@ -8427,7 +8491,7 @@ fn advance_post_player_entities(
     // itself runs before the next Player update so its reform MoveV records
     // LiftSpeed for that frame's grounded StarFly Jump.
     advance_cassette_manager(p, map, attachments);
-    advance_spinners(p, map);
+    advance_spinners(p, map, attachments);
 }
 
 fn step(
@@ -8581,7 +8645,7 @@ fn step(
         advance_sandwich_lavas(p, map);
         advance_cassette_blocks(p, map, attachments);
         advance_cassette_manager(p, map, attachments);
-        advance_spinners(p, map);
+        advance_spinners(p, map, attachments);
         // `Actor.OnGround()` is a live collision probe. A screen transition
         // pauses Player.Update, but it does not make a player standing on a
         // floor geometrically airborne for snapshot capture.
@@ -8761,7 +8825,7 @@ fn step(
         update_badeline_boost(p, map);
         advance_floaty_blocks(p, map, &mut room.floaty_blocks);
         advance_crumble_blocks(p, map, crumble_blocks);
-        advance_switch_gates(p, map, room);
+        advance_switch_gates(p, map, room, attachments);
     advance_post_player_entities(p, map, input, attachments, room);
         p.on_ground = grounded(p, map);
         return Ok(());
@@ -8813,7 +8877,7 @@ fn step(
             intro_respawn_update(p);
             advance_floaty_blocks(p, map, &mut room.floaty_blocks);
             advance_crumble_blocks(p, map, crumble_blocks);
-        advance_switch_gates(p, map, room);
+        advance_switch_gates(p, map, room, attachments);
     advance_post_player_entities(p, map, input, attachments, room);
             p.on_ground = grounded(p, map);
             return Ok(());
@@ -8960,7 +9024,7 @@ fn step(
     // player's next action before the platform advances again.
     advance_floaty_blocks(p, map, &mut room.floaty_blocks);
     advance_crumble_blocks(p, map, crumble_blocks);
-    advance_switch_gates(p, map, room);
+    advance_switch_gates(p, map, room, attachments);
     advance_post_player_entities(p, map, input, attachments, room);
     p.on_ground = grounded(p, map);
     // Player.Update's last statement (`Player.cs:1945`): windMovedUp only
@@ -25092,13 +25156,13 @@ mod tests {
         let mut room = initialize_room_coroutines(&mut map);
         // Hurtbox [180, 188) x [129, 138) overlaps the 30x30 feather box [185, 215) but not
         // the 16x16 collider [192, 208).
-        advance_switch_gates(&mut p, &mut map, &mut room);
+        advance_switch_gates(&mut p, &mut map, &mut room, &[]);
         assert!(
             !room.touch_switches[0].activated,
             "the 30x30 box is only the feather collider"
         );
         p.pos = Vec2::new(191.0, 140.0);
-        advance_switch_gates(&mut p, &mut map, &mut room);
+        advance_switch_gates(&mut p, &mut map, &mut room, &[]);
         assert!(room.touch_switches[0].activated);
     }
 

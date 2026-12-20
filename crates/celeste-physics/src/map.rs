@@ -1049,7 +1049,13 @@ pub(crate) fn encode_celeste_rooms(
                 )),
                 EntityKind::CrystalStaticSpinner => {
                     let mut spinner_attrs = vec![
-                        ("attachToSolid", BinaryValue::Bool(false)),
+                        // `CrystalStaticSpinner(EntityData, ...)` forwards
+                        // `data.Bool("attachToSolid")` (`CrystalStaticSpinner.cs:171-174`)
+                        // and only adds its `StaticMover` when that flag is set
+                        // (`:160-167`). Like `DashSwitch.allGates`, the flag rides the
+                        // otherwise-unused `shielded` slot on `Entity`; the encoder
+                        // writes it back so map fixtures round-trip.
+                        ("attachToSolid", BinaryValue::Bool(entity.shielded)),
                         ("id", BinaryValue::Int(id)),
                         ("x", BinaryValue::Int(x + width / 2)),
                         ("y", BinaryValue::Int(y + height / 2)),
@@ -2293,7 +2299,12 @@ fn map_from_binary_inner(
                 // (`DashSwitch.cs:208-221`).
                 shielded: registered.is_some_and(|entry| entry.shielded)
                     || attr_bool(el, "shielded", false)
-                    || (kind == EntityKind::DashSwitch && attr_bool(el, "allGates", false)),
+                    || (kind == EntityKind::DashSwitch && attr_bool(el, "allGates", false))
+                    // `CrystalStaticSpinner` only installs a `StaticMover`
+                    // when its map entity has `attachToSolid` (`:160-167`).
+                    // No other reader of `shielded` sees a spinner.
+                    || (kind == EntityKind::CrystalStaticSpinner
+                        && attr_bool(el, "attachToSolid", false)),
                 single_use: match kind {
                     EntityKind::RisingLava => attr_bool(el, "intro", false),
                     EntityKind::Refill => attr_bool(el, "oneUse", false),
