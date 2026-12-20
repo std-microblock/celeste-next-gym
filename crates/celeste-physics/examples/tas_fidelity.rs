@@ -1465,6 +1465,7 @@ fn replay(
     dump: bool,
     carried_clutter: [bool; 3],
     previous_state: Option<(String, i64, String, PlayerState)>,
+    held_theo: bool,
 ) -> ReplayOutcome {
     let row_count = segment.frames.len();
     let mut outcome = ReplayOutcome {
@@ -1775,6 +1776,9 @@ fn replay(
             return outcome;
         }
     };
+    if held_theo {
+        simulator.seed_holding_theo();
+    }
     // `oshiro_clutter_cleared_*` is chapter state that the trace cannot carry
     // (`ClutterSwitch.cs:138`, `ClutterBlockGenerator.cs:78-81`); restore the
     // caller's carried value before the first replayed frame.
@@ -1898,6 +1902,16 @@ fn replay(
             if first_freeze_disagreement.is_none() {
                 first_freeze_disagreement = Some(offset);
             }
+        }
+        // `Engine.Update` builds this frame's `Engine.DeltaTime` from the
+        // `Engine.TimeRate` left at the end of the previous row (`Engine.cs:226-227`);
+        // entities such as `AngryOshiro`, `SeekerEffectsController` and
+        // `HeartGem` rewrite it during `Scene.Update`, so the previous row is the
+        // only place the source of that clock is visible to a replay. The room
+        // simulation does not model those writers' AI; adopt the exported value
+        // before the transition coroutine or `Simulator::step` uses it.
+        if let Some(rate) = segment.frames[index - 1].time_rate {
+            simulator.set_engine_time_rate(rate as f32);
         }
         let delta = frame.raw_dt.unwrap_or(frame.dt);
         if trace_transition {
@@ -2312,7 +2326,45 @@ fn simulate_segment(
         let chapter = Y3_CHAPTER.with(|c| c.borrow().clone());
         carry.borrow_mut().entry(chapter).or_default().cleared = next;
     });
-    let mut outcome = replay(segment, map, None, None, dump, carried, previous_state);
+    let mut outcome = replay(
+        segment,
+        map,
+        None,
+        None,
+        dump,
+        carried,
+        previous_state.clone(),
+        false,
+    );
+    // The trace cannot export `Player.Holding`, so a segment anchored after a
+    // room transition while already carrying the room's TheoCrystal replays
+    // empty-handed and diverges the first time the game denies a pickup,
+    // climb or dash. Treat the held crystal as a hidden anchor variable and
+    // keep whichever hypothesis reproduces more of the recorded trace.
+    if outcome.status != "ok"
+        && map
+            .entities
+            .iter()
+            .any(|entity| entity.kind == EntityKind::TheoCrystal)
+    {
+        let held = replay(
+            segment,
+            map,
+            None,
+            None,
+            dump,
+            carried,
+            previous_state.clone(),
+            true,
+        );
+        let better = held.exact_prefix > outcome.exact_prefix
+            || (held.exact_prefix == outcome.exact_prefix
+                && held.status == "ok"
+                && outcome.status != "ok");
+        if better {
+            outcome = held;
+        }
+    }
     remember_switch_room_flag(segment, outcome.switches_on);
     let report = SegmentReport {
         sid: segment.sid.clone(),
@@ -2368,7 +2420,7 @@ fn probe_remainder(
     carried: [bool; 3],
 ) -> Value {
     const STEPS: i32 = 32;
-    let baseline = replay(segment, map, None, Some(frame_cap), false, carried, None);
+    let baseline = replay(segment, map, None, Some(frame_cap), false, carried, None, false);
     let mut axes = Vec::new();
     for (axis, name) in [(0usize, "x"), (1usize, "y")] {
         let mut best: Option<(ReplayOutcome, f32)> = None;
@@ -2379,7 +2431,7 @@ fn probe_remainder(
             } else {
                 Vec2::new(0.0, value)
             };
-            let result = replay(segment, map, Some(remainder), Some(frame_cap), false, carried, None);
+            let result = replay(segment, map, Some(remainder), Some(frame_cap), false, carried, None, false);
             if best
                 .as_ref()
                 .is_none_or(|(current, _)| result.exact_prefix > current.exact_prefix)
@@ -2406,7 +2458,7 @@ fn probe_remainder(
         for y_step in -STEPS2D..=STEPS2D {
             let x = x_step as f32 / (2.0 * STEPS2D as f32);
             let y = y_step as f32 / (2.0 * STEPS2D as f32);
-            let result = replay(segment, map, Some(Vec2::new(x, y)), Some(frame_cap), false, carried, None);
+            let result = replay(segment, map, Some(Vec2::new(x, y)), Some(frame_cap), false, carried, None, false);
             if best2d
                 .as_ref()
                 .is_none_or(|(current, _, _)| result.exact_prefix > current.exact_prefix)

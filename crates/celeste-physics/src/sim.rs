@@ -517,6 +517,60 @@ impl Simulator {
         &self.snapshot
     }
 
+    /// Restore the one piece of `Player.Holding` a trace row does not carry.
+    ///
+    /// `Holding` is a reference property, not a declared field of
+    /// `Celeste.Player`, so the trace's `p` object has no entry for it. A
+    /// segment whose anchor is a room transition entered while already carrying
+    /// the room's `TheoCrystal` therefore looks like a fresh, empty-handed
+    /// player: the simulator would try to pick the crystal up off its map
+    /// spawn (and would allow a dash/climb the real Held player cannot do).
+    /// Re-attach the first crystal to the player at the anchor, mirroring
+    /// `TheoCrystal.Update`'s held branch (`theo.position = player.pos - 12`)
+    /// and the runtime map entry's hitbox. Returns whether a crystal exists.
+    pub fn seed_holding_theo(&mut self) -> bool {
+        if self.snapshot.theo_crystals.is_empty() {
+            return false;
+        }
+        let held_position = Vec2::new(self.snapshot.pos.x, self.snapshot.pos.y - 12.0);
+        self.snapshot.holding_theo = Some(0);
+        {
+            let theo = &mut self.snapshot.theo_crystals[0];
+            theo.held = true;
+            theo.position = held_position;
+            theo.speed = Vec2::default();
+            theo.remainder = Vec2::default();
+        }
+        if let Some(entity) = self
+            .runtime_map
+            .entities
+            .iter_mut()
+            .find(|entity| entity.kind == EntityKind::TheoCrystal)
+        {
+            entity.bounds.x = held_position.x - 4.0;
+            entity.bounds.y = held_position.y - 10.0;
+        }
+        true
+    }
+
+    /// Adopt the game's exported `Engine.TimeRate` for the next engine frame.
+    ///
+    /// `Monocle.Engine.Update` reads `Engine.TimeRate` once, before
+    /// `Scene.Update`, to build `Engine.DeltaTime = RawDeltaTime * TimeRate *
+    /// TimeRateB` (`Engine.cs:226-227`). Room entities then rewrite
+    /// `Engine.TimeRate` during their own `Update` (seekers' proximity slow-mo,
+    /// `AngryOshiro`'s chase, `HeartGem` collection, ...). The trace exports the
+    /// resulting value on every row, so a replay anchored after one of those
+    /// writers has run can hand the engine clock back to the simulator. A
+    /// non-finite or negative rate is rejected because `Engine.TimeRate` only
+    /// ever decays toward zero through raw-time `Approach`; a zero rate is a
+    /// legitimate complete freeze.
+    pub fn set_engine_time_rate(&mut self, rate: f32) {
+        if rate.is_finite() && rate >= 0.0 {
+            self.snapshot.time_rate = rate;
+        }
+    }
+
     /// Make the next [`Simulator::step`] reproduce an engine frame whose
     /// `Scene.Update` did not run.
     ///
@@ -3154,9 +3208,12 @@ fn try_dash_collide(
         Vec2::new(0.0, step_sign)
     };
     let result = on_dash_collide(p, map, index, direction)?;
-    // `Player.cs:3158-3165`: `NormalOverride` is remapped to `NormalCollision` first, so only a
-    // plain `NormalCollision` becomes `Ignore` while state 5 is active.
-    if result == DashCollision::NormalCollision && p.state == PlayerState::RedDash {
+    // `Player.cs:3259-3263` (and the matching OnCollideH block): the hit
+    // Solid's `OnDashCollide` still runs its side effects (`DashBlock.Break`,
+    // `DashSwitch.OnDashed`, ...), but while state 5 (`StRedDash`) is active
+    // its result is unconditionally replaced with `Ignore`. The player keeps
+    // its red-dash speed and does not rebound.
+    if p.state == PlayerState::RedDash {
         return Some(DashCollision::Ignore);
     }
     Some(result)
@@ -5506,10 +5563,12 @@ fn try_pickup_theo(p: &mut PlayerSnapshot) -> bool {
     p.ducking = false;
     p.pickup_old_speed = p.speed;
     p.pickup_old_var_jump_timer = p.var_jump_timer;
-    // PickupCoroutine observes the Tween one player frame before Tween.Update
-    // can deactivate it. Keep that trailing frame in the portable timer so
-    // speed restoration matches the real state snapshot boundary.
-    p.pickup_timer = 0.16 + p.frame_delta_time;
+    // `PickupCoroutine` starts a 0.16 s `Tween` (`Player.cs:5105`) and waits on
+    // its nested `Tween.Wait()` enumerator: the frame the tween deactivates is
+    // spent popping that inner enumerator, and the outer coroutine resumes one
+    // frame later (`Coroutine.cs:35-81`). `pickup_timer` is the raw tween clock;
+    // `pickup_update` adds the extra pop frame once it expires.
+    p.pickup_timer = 0.16;
     p.speed = Vec2::default();
     p.demo_dashed = false;
     p.dash_end_pending = false;
@@ -5565,7 +5624,7 @@ fn try_pickup_glider(p: &mut PlayerSnapshot) -> bool {
     p.ducking = false;
     p.pickup_old_speed = p.speed;
     p.pickup_old_var_jump_timer = p.var_jump_timer;
-    p.pickup_timer = 0.16 + p.frame_delta_time;
+    p.pickup_timer = 0.16;
     p.speed = Vec2::default();
     p.demo_dashed = false;
     p.dash_end_pending = false;
@@ -5606,6 +5665,14 @@ fn release_holdable(p: &mut PlayerSnapshot, input: InputState) {
 
 fn pickup_update(p: &mut PlayerSnapshot, input: InputState) {
     if p.pickup_timer > 0.0 {
+        return;
+    }
+    // `PickupCoroutine` is parked on the nested `Tween.Wait()` enumerator. When
+    // the tween deactivates, `Monocle.Coroutine.Update` needs one frame to
+    // notice the inner enumerator ended and pop it, and only resumes the outer
+    // body (`Speed = oldSpeed; State = Normal`) on the frame after that.
+    if p.pickup_timer > -0.5 {
+        p.pickup_timer = -1.0;
         return;
     }
     p.speed = p.pickup_old_speed;
@@ -7858,9 +7925,10 @@ fn step(
         try_end_dream_dash(p, map, input);
     }
 
-    // PickupCoroutine observes the tween before Tween.Update. The pickup
-    // frame only creates it; following Pickup frames decrement it here, and
-    // the coroutine restores speed on the frame after it becomes inactive.
+    // `Monocle.Coroutine` updates before this frame's `Tween.Update` (both are
+    // components of Player, StateMachine added first). The pickup frame only
+    // creates the tween; following Pickup frames subtract `Engine.DeltaTime`
+    // from its `TimeLeft` here (`Tween.cs:122-125`).
     if was_pickup && p.state == PlayerState::Pickup {
         p.pickup_timer -= p.frame_delta_time;
     }
@@ -8711,10 +8779,19 @@ impl PlayerSnapshot {
         if self.state != PlayerState::Dash || !(frame_delta_time > 0.0) {
             return;
         }
-        let frames = ((DASH_ATTACK_TIME - self.dash_attack_timer) / frame_delta_time)
-            .round()
-            .max(0.0);
-        self.state_timer = (DASH_TIME + frame_delta_time - frames * frame_delta_time).max(0.0);
+        // `DashBegin` sets both `dashAttackTimer = 0.3f` (`Player.cs:4296`)
+        // and `dashCooldownTimer = 0.2f` (`Player.cs:4286`), and `Player.Update`
+        // subtracts the same `Engine.DeltaTime` from both (`Player.cs:1577-1580`)
+        // on every unfrozen frame. `dashAttackTimer`, however, is also cleared by
+        // every jump begin (`Jump` :2442, `WallJump` :2555, `ClimbJump` :2614,
+        // `SuperJump` :2486, `SuperWallJump` :2614, ...), so it can read zero in
+        // the middle of a live `StDash`. The dash cooldown is the clock that
+        // keeps running for the whole state, and unlike a rounded frame count it
+        // preserves the sub-frame remainder: the coroutine's `yield return 0.15f`
+        // resumes only on the frame after the remaining wait reaches zero, so a
+        // fraction of a frame decides whether the dash ends one frame early.
+        let elapsed = (DASH_COOLDOWN - self.dash_cooldown_timer).max(0.0);
+        self.state_timer = (DASH_TIME - elapsed + frame_delta_time).max(0.0);
         // `DashCoroutine`'s `yield return 0.15f` only blocks while
         // `waitTimer > 0f` (`Monocle/Coroutine.cs:33-37`): on the frame the
         // countdown reaches zero nothing is resumed, and the *next* frame runs
@@ -8728,7 +8805,7 @@ impl PlayerSnapshot {
         // re-arms it and the dash returns to Normal one frame late
         // (`1-ForsakenCity|2|01|224892`, `|440711`).
         self.dash_end_pending = self.state_timer <= 0.0;
-        if frames == 0.0 && self.time_rate > 0.25 {
+        if elapsed <= 0.0 && self.time_rate > 0.25 {
             self.freeze_timer = DASH_FREEZE_TIME;
         }
     }
@@ -9302,6 +9379,9 @@ fn red_dash_update(p: &mut PlayerSnapshot, input: InputState, map: &mut Map) {
         begin_dash(p, input, true, false, map);
         return;
     }
+    if red_dash_jump(p, input, map) {
+        return;
+    }
     if p.dash_dir == Vec2::default() {
         p.state_timer = (p.state_timer - p.frame_delta_time).max(0.0);
         if p.state_timer <= 0.0 {
@@ -9318,6 +9398,58 @@ fn red_dash_update(p: &mut PlayerSnapshot, input: InputState, map: &mut Map) {
             }
         }
     }
+}
+
+/// The jump block of `Player.RedDashUpdate` (`Player.cs:4783-4843`). It runs
+/// before `RedDashCoroutine` resumes on the same frame, so it reads the
+/// `DashDir` published on the previous frame. A horizontal red dash
+/// (`DashDir.Y == 0`) closes onto JumpThrus and takes a coyote `SuperJump`; a
+/// straight-up red dash converts a wall jump into a `SuperWallJump`; any other
+/// red dash can leave through a `ClimbJump` or plain `WallJump`. Every branch
+/// returns state 0, so `NormalBegin` runs through `enter_normal`.
+fn red_dash_jump(p: &mut PlayerSnapshot, input: InputState, map: &Map) -> bool {
+    if p.dash_dir.y == 0.0 {
+        close_dash_onto_jump_thru(p, map);
+        if can_unduck(p, map) && input.jump_pressed && p.jump_grace_timer > 0.0 {
+            super_jump(p);
+            enter_normal(p);
+            return true;
+        }
+    }
+    if !input.jump_pressed || !can_unduck(p, map) {
+        return false;
+    }
+    let jump_wall = if wall_jump_check(p, map, 1) {
+        1
+    } else if wall_jump_check(p, map, -1) {
+        -1
+    } else {
+        0
+    };
+    if super_wall_jump_angle_check(p) {
+        if jump_wall != 0 {
+            super_wall_jump(p, -jump_wall);
+            enter_normal(p);
+            return true;
+        }
+        return false;
+    }
+    if jump_wall == 0 {
+        return false;
+    }
+    let facing_dir: i8 = if p.facing { 1 } else { -1 };
+    if !holding_holdable(p)
+        && input.grab_held
+        && p.stamina > 0.0
+        && facing_dir == jump_wall
+        && !climb_blocker_check(p, map, 3.0 * jump_wall as f32, 0.0)
+    {
+        climb_jump(p, jump_wall);
+    } else {
+        wall_jump(p, -jump_wall);
+    }
+    enter_normal(p);
+    true
 }
 
 fn hit_squash_update(p: &mut PlayerSnapshot) {
