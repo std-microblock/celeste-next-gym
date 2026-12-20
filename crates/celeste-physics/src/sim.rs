@@ -9241,8 +9241,6 @@ fn step(
     if bumpers_after_player {
         advance_bumpers(p, map);
     }
-    try_begin_lookout(p, map, input);
-    advance_lookouts(p, map, input, menu_cancel_pressed);
     update_strawberry_train(p);
     enforce_level_bounds(p, map, attachments, room);
     // The map loader adds Player before vanilla room entities, so ZipMover's
@@ -9267,6 +9265,15 @@ fn step(
         advance_wind_controller(p);
         apply_wind_movement(p, map);
     }
+    // `Lookout` has `Depth = -8500` (`Lookout.cs:200`), so its `Update` (the TalkComponent poll
+    // and `LookRoutine` coroutine) runs after the equal-depth `WindController` (`WindController`
+    // sits at depth 0) and after every ordinary room entity, but before `BadelineBoost`
+    // (depth -1000000). Measured on `LostLevels|0|h-07|255714` rows 255781-255783: the Lookout
+    // sets `StateMachine.State = 11` in `Lookout.Update`, while the same frame's wind push
+    // (-800 * 0.1 * dt = -1.33334 px) has already run against the still-`StNormal` player;
+    // the next frame's wind push sees `StDummy` (not in control) and does not land.
+    try_begin_lookout(p, map, input);
+    advance_lookouts(p, map, input, menu_cancel_pressed);
     // `BadelineBoost` has `Depth = -1000000` (`BadelineBoost.cs:51`), the lowest depth in the
     // room, so its update is the last one of the frame. `Player.Update` polls the room's
     // `PlayerCollider`s (`Player.cs:1898-1914`) and `OnPlayer` attaches `BoostRoutine` to the
