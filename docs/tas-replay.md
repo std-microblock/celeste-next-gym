@@ -5003,3 +5003,36 @@ Temporary exporter diagnostics live only in `.tmp\tasrun\celestetas-trace` + `ga
    conditionBlock/ExitBlock, Core FireBall (non-notCoreMode), `DuckCorrect` (inert in GoldenRidge slice),
    Moving Cloud depression timing, holdable/glider carry across room transitions.
 6. StAttract (40 segments on 202) is an intentional product exclusion (AGENTS.md).
+
+## FINAL after the regression follow-ups (master `bb8f87e`, fast-profile binary)
+
+Three follow-up commits fixed every regression found at `029c8ec`/`56f4089`:
+
+- `2c4a82a` goldenridge: **the wind ordering is not global** — it is decided per room from the trace's
+  `windTimeout` evidence (`PlayerSnapshot::wind_after_player`; `Simulator::set_wind_after_player`;
+  `tas_fidelity` sets it when a row shows nonzero wind and `windTimeout == 0.2f ± 1e-5`). GoldenRidge
+  wants wind after `Player.Update`, Summit rooms (`g-00b`, `g-00`, `g-01`, `2|01`, `e-00`) want it
+  before. The FNA double-precision vector math and WindMove bounds clamp were innocent. GoldenRidge
+  slice ok 29 -> 88 (100pct 19 -> 52). New unit test `wind_after_player_ramps_in_the_trigger_frame`.
+- `b78dd4d` posspeed: `SwitchGate` (Platform, depth -9000) updates after `Player.Update`, so its
+  `Switch.Check(Scene)` already sees the same frame's `TouchSwitch.OnPlayer` activations — `all_on` is
+  now sampled after the touch-switch activation loop (the 61c464b wait/tween timings stay).
+- `bb8f87e` dashpos: on a `StRedDash -> StDash` hand-off, Monocle runs `ends[RedDash]` (`RedDashEnd` ->
+  `CallDashEvents`, a no-op while `calledDashEvents` is still true) BEFORE `begins[Dash]` (`DashBegin`
+  resets it); the step-level emulation reset first and fired a spurious OnDash one frame early
+  (SwapBlock trip at 5H b-08). Fixed by using the pre-dispatch `dash_events_called` flag.
+
+Final gates on `bb8f87e` (same traces, same baselines; binary = fast release profile; reports
+`final3-202.json`, `final3-100pct.json`, `final3-1a.json` + `segdiff-final3-*.json`):
+
+| trace | ok | mismatch | frames | exact | improved / identical / regressed |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 202 | **892** (was 570, +322) | 575 + 1 no_live_window | **255,172** (+77,483) | **254,576** (+77,805) | **557 / 911 / 0** |
+| 100pct | **568** (was 367, +201) | 350 | **151,812** (+45,843) | **151,450** (+46,044) | **339 / 579 / 0** |
+| 1a | **19** (was 18) | 1 | 2,379 (+36) | 2,378 (+37) | 1 / 19 / 0 |
+
+`cargo test -p celeste-physics --release --lib` on `bb8f87e`: **368 passed, 0 failed**.
+Remaining 202 mismatches: 575 + 1 `no_live_window` (`LostLevels|0|end-granny`, no live window), including
+40 StAttract segments (excluded by AGENTS.md). See the workstream reports in the transcript for the
+ranked remaining leads (dead-cluster mechanism, PlayerSeeker, moving platforms/DreamBlock tween,
+CrushBlock travel, seeker slow-mo TimeRate, CassetteBlockManager beat phase, ZipMover state, FireBall...).
