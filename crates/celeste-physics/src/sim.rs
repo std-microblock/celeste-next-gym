@@ -383,6 +383,19 @@ impl Simulator {
         self.snapshot.wind_after_player = after;
     }
 
+    /// `WindController.targetSpeed` (`WindController.cs:47`) for the next step. Most
+    /// target changes come from `windTrigger` entities the simulator decodes itself, but
+    /// the pattern coroutines (`RightOnOff`: 3 s on / 2 s off, `Alternating`: ...) and the
+    /// StrawberrySeed-driven `LeftGemsOnly` toggle a target with no room entity behind it.
+    /// The trace exports the controller's own target, so the replay hands it over for
+    /// frames whose wind runs after `Player.Update` (where the post-frame target is the
+    /// value that frame's ramp and WindMover call used).
+    pub fn set_wind_target(&mut self, target: Vec2) {
+        if self.snapshot.wind_target != target {
+            self.snapshot.wind_target = target;
+        }
+    }
+
     /// Run the Bumpers' own `Update` for `updates` frames that elapsed
     /// between the room build and the anchor row, with `delta` as the frame's
     /// `Engine.DeltaTime`. The anchor row is the first live `Player.Update`

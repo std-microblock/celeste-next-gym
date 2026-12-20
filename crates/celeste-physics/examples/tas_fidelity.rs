@@ -2092,6 +2092,14 @@ fn replay(
         }
         let input = frame.input.to_input_state(bits_of(delta));
         simulator.set_wind_after_player(frame_wind_order[index]);
+        if frame_wind_order[index] {
+            // With the controller after Player.Update, the post-frame `windTarget` is
+            // exactly the target that frame's ramp and WindMover call used - including
+            // the pattern coroutine's own on/off toggles, which have no map entity.
+            if let Some(target) = frame.wind_target {
+                simulator.set_wind_target(Vec2::new(target[0] as f32, target[1] as f32));
+            }
+        }
         let before = simulator.snapshot().clone();
         match simulator.step(input) {
             Ok(actual) => {
