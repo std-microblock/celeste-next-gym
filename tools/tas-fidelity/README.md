@@ -919,6 +919,17 @@ cargo run -q -p celeste-physics --release --example tas_fidelity -- `
   --out D:\celeste-research\.tmp\tasrun\report-100pct.json
 ```
 
+## Per-segment diff (`segdiff.mjs`)
+
+`node tools/tas-fidelity/segdiff.mjs <baseline.json> <candidate.json> [--json out.json] [--all]`
+
+Streams both reports, keys every segment by `(sid, mode, room, startRow)` and classifies it as
+`improved` / `identical` / `regressed` / `missing` by `(status == ok, frames, exactPrefixFrames)`.
+The JSON on stdout carries the totals, the changed-status list, all regressed segments and the top
+improved segments; stderr carries the one-line `improved=.. identical=.. regressed=.. missing=..`
+summary plus the `ok` / `frames` / `exact` deltas. Use it after swapping only the binary (same trace,
+same maps) to prove a change is zero-regression before landing it.
+
 ## Known limitations
 
 * Room-transition rows (`leadingSkippedFrames`) cannot be replayed: the transition coroutine state
