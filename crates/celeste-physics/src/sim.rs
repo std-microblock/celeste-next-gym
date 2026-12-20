@@ -13743,6 +13743,16 @@ fn load_transition_room(
     // destination room's entities at the wrong offsets.
     room_state.floaty_blocks = initialize_floaty_blocks(map);
     room_state.swap_blocks = initialize_swap_blocks(map);
+    // SwitchGate/TouchSwitch state stores each entity's index into the source room's
+    // `entities` vector. The destination room's list has just replaced it
+    // (`map.entities = room.entities` above), so the old indices would either alias an
+    // unrelated destination entity or run past the end (observed as an index-out-of-bounds
+    // panic in `advance_switch_gates` once the sliding gate started moving solids). Rebuild
+    // them from the destination map; the per-room `switches_on` session flag is kept as the
+    // harness set it for this replay.
+    let destination_coroutines = initialize_room_coroutines(map);
+    room_state.switch_gates = destination_coroutines.switch_gates;
+    room_state.touch_switches = destination_coroutines.touch_switches;
     // `FlingBird.Awake` runs with the destination room's own entity list, and its merge/cull depends
     // on the player's position at load, so the carrier state is rebuilt here too.
     initialize_fling_birds(p, map, room_state);
