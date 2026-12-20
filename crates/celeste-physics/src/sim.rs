@@ -10912,22 +10912,42 @@ fn add_room_edge_tile_bleed(map: &mut Map) {
     if map.tile_grid.is_empty() {
         return;
     }
+    // `LevelLoader.LoadingThread` (`LevelLoader.cs:95-121, 232-264`) walks the full
+    // `TileBounds` rectangle (`LevelData.TileBounds`, `LevelData.cs:76`), not the trimmed
+    // length of each tile row. The binary packer trims trailing empty tiles from every
+    // row, so a long room whose tiles only fill the left columns (e.g. `9-Core|space`,
+    // 287 tiles wide with 49-tile rows) still has its bleed boundary at
+    // `TileBounds.Right - 1` - a completely empty column. Using the trimmed maximum row
+    // length as the room width copied the last occupied column of the floor rows
+    // rightwards into empty space and fabricated solids the room never had.
     let occupied = |x: usize, y: usize| {
         map.tile_grid
             .get(y)
             .and_then(|row| row.chars().nth(x))
             .is_some_and(|c| c != '0' && c != ' ')
     };
-    let rows = map.tile_grid.len();
-    let columns = map
-        .tile_grid
-        .iter()
-        .map(|row| row.chars().count())
-        .max()
-        .unwrap_or(0);
+    let rows = (map.bounds.height / 8.0).ceil() as usize;
+    let columns = (map.bounds.width / 8.0).ceil() as usize;
     if rows == 0 || columns == 0 {
         return;
     }
+    // `virtualMap3` (`LevelLoader.cs:119-125, 372-376`) marks every cell that belongs
+    // to any room in the map (and every filler cell); the bleed stops at the first
+    // such cell. `transition_runtime` carries every room's bounds, so the same guard
+    // can be applied here: never bleed into another room's tile rectangle.
+    let tile_bounds = |bounds: Rect| {
+        let w = (bounds.width / 8.0).ceil() * 8.0;
+        let h = (bounds.height / 8.0).ceil() * 8.0;
+        Rect::new(bounds.x, bounds.y, w, h)
+    };
+    let own = tile_bounds(map.bounds);
+    let other_rooms: Vec<Rect> = map
+        .transition_runtime
+        .iter()
+        .map(|room| tile_bounds(room.bounds))
+        .filter(|room| *room != own)
+        .collect();
+    let protected = |rect: Rect| other_rooms.iter().any(|room| room.intersects(rect));
     let cell = |x: i32, y: i32| {
         Rect::new(
             map.bounds.x + x as f32 * 8.0,
@@ -10941,13 +10961,19 @@ fn add_room_edge_tile_bleed(map: &mut Map) {
         // Bottom boundary row, copied downward.
         if occupied(column, rows - 1) {
             for step in 1..4 {
-                bled.push(cell(column as i32, rows as i32 - 1 + step));
+                let target = cell(column as i32, rows as i32 - 1 + step);
+                if !protected(target) {
+                    bled.push(target);
+                }
             }
         }
         // Top boundary row, copied upward.
         if occupied(column, 0) {
             for step in 1..4 {
-                bled.push(cell(column as i32, -(step as i32)));
+                let target = cell(column as i32, -(step as i32));
+                if !protected(target) {
+                    bled.push(target);
+                }
             }
         }
     }
@@ -10955,13 +10981,19 @@ fn add_room_edge_tile_bleed(map: &mut Map) {
         // Left boundary column, copied leftward.
         if occupied(0, row) {
             for step in 1..4 {
-                bled.push(cell(-step, row as i32));
+                let target = cell(-step, row as i32);
+                if !protected(target) {
+                    bled.push(target);
+                }
             }
         }
         // Right boundary column, copied rightward.
         if occupied(columns - 1, row) {
             for step in 1..4 {
-                bled.push(cell(columns as i32 - 1 + step, row as i32));
+                let target = cell(columns as i32 - 1 + step, row as i32);
+                if !protected(target) {
+                    bled.push(target);
+                }
             }
         }
     }
@@ -23824,6 +23856,31 @@ mod tests {
         assert!(map.solids.contains(&Rect::new(0.0, 184.0, 8.0, 8.0)));
         assert!(map.solids.contains(&Rect::new(312.0, 200.0, 8.0, 8.0)));
         assert_eq!(map.solids.len(), before + 40 * 3 + 5 * 3 * 2);
+    }
+
+    #[test]
+    fn room_edge_tile_bleed_uses_the_full_room_width_not_trimmed_row_length() {
+        // The packer trims trailing empty tiles from each row. `LevelLoader`
+        // (`LevelLoader.cs:232-264`) still uses `TileBounds.Right - 1` as the
+        // right bleed column, so a short row (like `9-Core|space`: 287 tiles
+        // wide, rows at most 49 chars) must not bleed its last occupied cell
+        // rightwards.
+        let mut tile_grid = vec![String::new(); 22];
+        tile_grid.push("999999".to_owned());
+        let mut map = Map {
+            bounds: Rect::new(0.0, 0.0, 320.0, 180.0),
+            tile_grid,
+            ..Map::default()
+        };
+        add_room_edge_tile_bleed(&mut map);
+        // The six bottom-row cells bleed three rows down ...
+        assert!(map.solids.contains(&Rect::new(0.0, 184.0, 8.0, 8.0)));
+        assert!(map.solids.contains(&Rect::new(40.0, 200.0, 8.0, 8.0)));
+        // ... the first column also copies three cells left on that row ...
+        assert!(map.solids.iter().all(|solid| solid.x <= 40.0));
+        assert!(map.solids.contains(&Rect::new(-24.0, 176.0, 8.0, 8.0)));
+        // ... and nothing is written right of the last occupied cell.
+        assert_eq!(map.solids.len(), 6 * 3 + 3);
     }
 
     #[test]
