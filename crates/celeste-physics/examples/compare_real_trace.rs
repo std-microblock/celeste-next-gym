@@ -291,6 +291,7 @@ fn to_snapshot(value: &PortableSnapshot) -> PlayerSnapshot {
                 .copied()
                 .unwrap_or(0.0),
             respawn_timer: 0.0,
+            ..BumperSnapshot::default()
         })
         .collect();
     snapshot

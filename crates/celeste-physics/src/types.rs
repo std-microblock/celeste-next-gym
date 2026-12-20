@@ -274,9 +274,33 @@ pub struct SeekerSnapshot {
 pub struct PufferSnapshot {
     /// Vanilla `Puffer.States` index (Idle, Hit, Gone).
     pub state: u8,
-    /// Entity centre, used to find this record from the interaction loop.
+    /// Live `Puffer.Position` (the entity centre), used to find this record from
+    /// the interaction loop. This is the raw map position (`Level.LoadLevel`
+    /// passes `data.Position + offset`), not the collider centre.
     pub center: Vec2,
     pub cant_explode_timer: f32,
+    /// `Puffer.anchorPosition`: the Idle sine wave oscillates around this.
+    pub anchor: Vec2,
+    /// `Puffer.startPosition`: the bobbed position the Puffer returns to after
+    /// being `Gone`.
+    pub start_position: Vec2,
+    /// `Puffer.idleSine` `SineWave.Counter` (frequency 0.5).
+    pub idle_sine_counter: f32,
+    /// `Puffer.lastSinePosition`: previous live Position used to correct the
+    /// anchor before moving.
+    pub last_sine_position: Vec2,
+    /// `Puffer.goneTimer`.
+    pub gone_timer: f32,
+    /// `Actor.movementCounter` of the Puffer's `MoveToX`/`MoveToY`.
+    pub remainder: Vec2,
+    /// `Puffer.lastSpeedPosition`: where the Puffer last was at the top of its
+    /// `Hit` state (or its constructor position while `Idle`). `OnPlayer`
+    /// compares `player.Bottom` against this, not against the live position.
+    pub last_speed_position: Vec2,
+    /// `Puffer.cannotHitTimer` (0.1 s after each `OnPlayer` interaction).
+    pub cannot_hit_timer: f32,
+    /// `Puffer.hitSpeed` in the `Hit` state.
+    pub hit_speed: Vec2,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -442,6 +466,18 @@ pub struct BumperSnapshot {
     /// Bumper's own respawn timer. This belongs to the entity rather than
     /// Player, because its moving position cannot safely identify it.
     pub respawn_timer: f32,
+    /// `Bumper.node`: when present the constructor installs a looping
+    /// `Tween` that moves `anchor` between the constructor position and this
+    /// node (`Bumper.cs:60-81`).
+    pub node: Option<Vec2>,
+    /// `Monocle.Tween.TimeLeft` of the anchor tween. Starts at the 1.818 s
+    /// duration and is reset to it on every loop completion.
+    pub tween_time_left: f32,
+    /// `Bumper.goBack`: toggled when the tween completes, choosing the
+    /// direction of the next `Vector2.Lerp`.
+    pub tween_go_back: bool,
+    /// Current `Bumper.anchor` interpolated by the tween.
+    pub tween_anchor: Vec2,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -828,6 +864,19 @@ pub struct PlayerSnapshot {
     pub feather_reuse_timer: f32,
     pub last_bumper_target: Vec2,
     pub bumper_reuse_timer: f32,
+    /// Entity update order between `Player` and the room's `Bumper`s.
+    ///
+    /// On a room transition the persistent player is added to the scene
+    /// before `Level.LoadLevel` adds the room entities
+    /// (`Level.cs:1689-1690`), so `Player.Update` - whose tail runs the
+    /// `PlayerCollider` pass - executes before `Bumper.Update` publishes the
+    /// new `SineWave`/tween position. A collision that frame therefore uses
+    /// the position from the end of the previous frame. When the room is
+    /// loaded with a freshly constructed player (intro/respawn, `Level.cs:1315-1318`)
+    /// the player is added last and the same-frame bumper position is used.
+    /// `false` reproduces the fresh-player order (also the historical
+    /// simulator order); `true` is the room-transition order.
+    pub player_before_bumpers: bool,
     /// Bitset of ordinary strawberries already attached to the player's
     /// follower train. The bit index is the map entity index.
     pub strawberry_picked_mask: u64,
@@ -1038,6 +1087,7 @@ impl Default for PlayerSnapshot {
             feather_reuse_timer: 0.0,
             last_bumper_target: Vec2::default(),
             bumper_reuse_timer: 0.0,
+            player_before_bumpers: false,
             strawberry_picked_mask: 0,
             carried_strawberries: 0,
             strawberry_follow_delay_timer: 0.0,

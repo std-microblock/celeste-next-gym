@@ -368,6 +368,34 @@ impl Simulator {
         }
     }
 
+    /// Select the scene's entity update order between the Player and the
+    /// room's Bumpers: `true` when the persistent Player was added before the
+    /// room entities (a room entered through a transition), `false` when the
+    /// Player was constructed after them inside `Level.LoadLevel` (intro or
+    /// respawn). See [`PlayerSnapshot::player_before_bumpers`].
+    pub fn set_player_before_bumpers(&mut self, before: bool) {
+        self.snapshot.player_before_bumpers = before;
+    }
+
+    /// Run the Bumpers' own `Update` for `updates` frames that elapsed
+    /// between the room build and the anchor row, with `delta` as the frame's
+    /// `Engine.DeltaTime`. The anchor row is the first live `Player.Update`
+    /// capture of the segment, so a Bumper built during the room transition
+    /// has already advanced its `SineWave` and anchor tween for those frames
+    /// (and a room whose segments were primed by extra live rows advances for
+    /// each of them).
+    pub fn prime_bumpers(&mut self, updates: u32, delta: f32) {
+        if updates == 0 || delta <= 0.0 {
+            return;
+        }
+        let saved = self.snapshot.frame_delta_time;
+        self.snapshot.frame_delta_time = delta;
+        for _ in 0..updates {
+            advance_bumpers(&mut self.snapshot, &mut self.runtime_map);
+        }
+        self.snapshot.frame_delta_time = saved;
+    }
+
     /// The room's `switches_<room>` session flag, as `Switch.SetLevelFlag`/`CheckLevelFlag` read and
     /// write it (`Switch.cs`). Per *room*, so the gate threads it keyed by room.
     pub fn switches_on(&self) -> bool {
@@ -2365,10 +2393,12 @@ fn initialize_floaty_blocks(map: &mut Map) -> Vec<FloatyBlockGroup> {
 /// which re-seeds from the value the constructor already stored) - never touch the level's stream.
 fn entity_construction_draws(entity: &crate::Entity) -> u32 {
     match entity.name.as_str() {
-        // `CrystalStaticSpinner`'s constructor ends with `randomSeed = Calc.Random.Next()`
-        // (`CrystalStaticSpinner.cs:168`), one draw. `CreateSprites` only *re-seeds* from that
-        // value and runs from `Awake` (`:191-194`), so it consumes nothing here.
-        "spinner" | "VivHelper/CustomSpinner" | "FrostHelper/IceSpinner" => 1,
+        // `CrystalStaticSpinner`'s field initialiser draws `offset = Calc.Random.NextFloat()`
+        // (`CrystalStaticSpinner.cs:139`) and its constructor ends with
+        // `randomSeed = Calc.Random.Next()` (`:168`): two draws. `CreateSprites` only
+        // *re-seeds* from that value and runs from `Awake` (`:191-194`), so it consumes
+        // nothing here.
+        "spinner" | "VivHelper/CustomSpinner" | "FrostHelper/IceSpinner" => 2,
         // `Lightning.toggleOffset = Calc.Random.NextFloat()` is a field initialiser (`:36`).
         "lightning" => 1,
         // `FloatingDebris`'s texture pick and rotation speed are field initialisers
@@ -2383,9 +2413,57 @@ fn entity_construction_draws(entity: &crate::Entity) -> u32 {
         // `Bumper`'s `Randomize()` draws its `SineWave` phase (`Bumper.cs:135` is the ambient
         // particle, not this one; the phase is the `SineWave` component's own randomisation).
         "bigSpinner" => 1,
-        // `TouchSwitch`'s `SineWave` phase (`TouchSwitch.cs:62`) and `SwitchGate`s
-        // (`SwitchGate.cs:222`) are field initialisers.
-        "touchSwitch" | "switchGate" => 1,
+        // `Puffer`'s constructor adds `idleSine = new SineWave(0.5f); idleSine.Randomize();`
+        // (`Puffer.cs:93-94`), one `Calc.Random.NextFloat()` draw.
+        "puffer" | "eyebomb" => 1,
+        // `Refill`'s constructor calls `sine.Randomize()` (`Refill.cs:93-94`) on its
+        // `new SineWave(0.6f)`. `FlyFeather` does the same in its constructor (`:60`).
+        "refill" | "infiniteStar" | "flyFeather" => 1,
+        // `BounceBlock`'s constructor calls `BuildSprite` twice (`BounceBlock.cs:188-195`).
+        // Each pass draws one `Calc.Random.Next(...)` for every interior column of every
+        // cell row, plus one for every interior row of every cell column (`:206-223`):
+        // `ix * cells_y + iy * cells_x` draws, doubled for the hot and cold sprites.
+        "bounceBlock" => {
+            let width = entity.bounds.width;
+            let height = entity.bounds.height;
+            let mut interior_x = 0u32;
+            let mut x = 0.0f32;
+            while x < width {
+                if x != 0.0 && x < width - 8.0 {
+                    interior_x += 1;
+                }
+                x += 8.0;
+            }
+            let mut interior_y = 0u32;
+            let mut y = 0.0f32;
+            while y < height {
+                if y != 0.0 && y < height - 8.0 {
+                    interior_y += 1;
+                }
+                y += 8.0;
+            }
+            let cells_x = (width / 8.0).ceil() as u32;
+            let cells_y = (height / 8.0).ceil() as u32;
+            2 * (interior_x * cells_y + interior_y * cells_x)
+        }
+        // `RisingLava` builds a `new LavaRect(400f, 200f, 4)` in its constructor
+        // (`RisingLava.cs:47`). `LavaRect.timer` is a field initialiser drawing
+        // `Calc.Random.NextFloat(100f)` (`LavaRect.cs:58`) and `Resize` fills
+        // `(int)(width * height * 0.005f)` bubbles with four draws each (`:94-101`).
+        // The game is a 32-bit x87 build: the product is never rounded back to a
+        // single-precision 400.0 before the truncating cast, so it stays
+        // 399.99999... and the bubble count is 399, not 400.
+        "risingLava" => 1 + 4 * (400.0f64 * 200.0f64 * (0.005f32 as f64)) as u32,
+        // `FloatySpaceBlock`'s constructor draws its `sineWave` phase unless
+        // `disableSpawnOffset` pinned it to zero (`FloatySpaceBlock.cs:50-57`); the map
+        // decoder records that pin in `direction.x`.
+        "floatySpaceBlock" => {
+            if entity.direction.x != 0.0 {
+                0
+            } else {
+                1
+            }
+        }
         // `LightBeam.timer = Calc.Random.NextFloat(1000f)` (`LightBeam.cs:25`).
         "lightbeam" => 1,
         // `FallingBlock`'s constructor draws `newSeed` for its own `PushRandom`/`PopRandom`
@@ -2401,8 +2479,10 @@ fn entity_construction_draws(entity: &crate::Entity) -> u32 {
         "moonCreature" => 3,
         // Everything else's `Calc.Random` use is inside `Added`/`Awake`/`Update` - e.g.
         // `Spikes.CreateSprites` (`Spikes.cs:117`), `TriggerSpikes.Added` (`:198-202`),
-        // `HeartGemDoor.Added` (`:132-134`), `JumpthruPlatform.Awake` (`JumpthruPlatform.cs:76-77`)
-        // - which all run after `Calc.PopRandom` (`Level.cs:1386`).
+        // `HeartGemDoor.Added` (`:132-134`), `JumpthruPlatform.Awake` (`JumpthruPlatform.cs:76-77`),
+        // `TouchSwitch`'s activation delegate (`TouchSwitch.cs:57-66`) and `SwitchGate`'s
+        // finishing coroutine (`SwitchGate.cs:220-224`) - which all run after
+        // `Calc.PopRandom` (`Level.cs:1386`), not during the `LoadLevel` loop.
         _ => 0,
     }
 }
@@ -2776,9 +2856,109 @@ fn bumper_entity_indices(map: &Map) -> Vec<usize> {
         .collect()
 }
 
+/// `Bumper`'s `Tween.Create(TweenMode.Looping, Ease.CubeInOut, 1.81818187f, start: true)`
+/// (`Bumper.cs:64`).
+const BUMPER_TWEEN_DURATION: f32 = 1.818_181_9;
+
+/// Initial `SineWave.Counter` of every Bumper in the room, in map entity order.
+///
+/// `Bumper`'s constructor adds `new SineWave(0.44f).Randomize()` (`Bumper.cs:52`), and
+/// `SineWave.Randomize()` assigns `Calc.Random.NextFloat() * ((float)Math.PI * 2f) * 2f`
+/// (`Monocle/SineWave.cs:64-68`); the `Counter` setter wraps it modulo `8π`. `Calc.Random`
+/// is the level's `LoadSeed` stream for the whole of `Level.LoadLevel` (`Level.cs:386-1386`),
+/// and each earlier entity constructor consumes [`entity_construction_draws`] samples, so
+/// the phase is reproducible from the map alone.
+fn constructor_phase_samples(map: &Map, kind: EntityKind) -> Vec<f32> {
+    let mut random = crate::legacy_random::LegacyRandom::new(map.load_seed);
+    let mut phases = Vec::new();
+    for entity in &map.entities {
+        if entity.kind == kind {
+            let sample = random.next_double() as f32;
+            let modulus = std::f32::consts::PI * 8.0;
+            let value = sample * std::f32::consts::TAU * 2.0;
+            phases.push((value + modulus) % modulus);
+        } else {
+            consume_entity_construction_draws(&mut random, entity);
+        }
+    }
+    phases
+}
+
+fn bumper_constructor_phases(map: &Map) -> Vec<f32> {
+    constructor_phase_samples(map, EntityKind::Bumper)
+}
+
+/// Variant of [`entity_construction_draws`] for constructors whose draw count
+/// depends on the RNG stream itself or on attributes the portable map does not
+/// keep as a simple count.
+fn consume_entity_construction_draws(
+    random: &mut crate::legacy_random::LegacyRandom,
+    entity: &crate::Entity,
+) {
+    match entity.name.as_str() {
+        "tentacles" => {
+            // `ReflectionTentacles`' constructor calls `Create(...)` (`ReflectionTentacles.cs:103`):
+            // each of the `Position + data.Nodes` start nodes draws two `Range(-8, 8)` ints
+            // (`:146-148`, one sample per `Next`), then the tentacle loop (`:190-206`) runs
+            // while `count < 100 && accumulated Width < 440`. Each iteration draws seven
+            // samples (`:195-202`, `TargetTentaclePosition` draws nothing) and accumulates
+            // `Width = 4f + NextFloat(16f)`.
+            for _ in 0..2 * (1 + entity.nodes.len()) {
+                random.next_double();
+            }
+            let mut accumulated = 0.0f32;
+            let mut count = 0usize;
+            while count < 100 && accumulated < 440.0 {
+                random.next_double(); // Approach
+                random.next_double(); // Length
+                let width = 4.0f32 + (random.next_double() as f32) * 16.0;
+                random.next_double(); // WaveOffset
+                random.next_double(); // TexIndex
+                random.next_double(); // FillerTexIndex
+                random.next_double(); // LerpDuration
+                accumulated += width;
+                count += 1;
+            }
+        }
+        "water" => {
+            // `Water`'s constructor builds its top `Surface` (`Water.cs:341-346`, `topSurface` is
+            // always true for a map Water), whose constructor creates `(int)(width * 0.2f)`
+            // `Ray`s (`:100-106`). A `Ray` constructor calls `Reset(Calc.Random.NextFloat())`,
+            // which draws five samples in total (`:46-59`: the argument, Position, Duration,
+            // Width and Length).
+            let rays = (entity.bounds.width * 0.2f32) as u32;
+            for _ in 0..rays * 5 {
+                random.next_double();
+            }
+        }
+        _ => {
+            for _ in 0..entity_construction_draws(entity) {
+                random.next_double();
+            }
+        }
+    }
+}
+
+/// `Monocle.Ease.CubeInOut` = `Ease.Follow(CubeIn, CubeOut)` (`Ease.cs:27`, `:100-104`).
+fn bumper_tween_ease(t: f32) -> f32 {
+    if t <= 0.5 {
+        let a = t * 2.0;
+        (a * a * a) / 2.0
+    } else {
+        let a = t * 2.0 - 1.0;
+        let complement = 1.0 - a;
+        (1.0 - complement * complement * complement) / 2.0 + 0.5
+    }
+}
+
 fn initialize_bumpers(p: &mut PlayerSnapshot, map: &mut Map) {
     let indices = bumper_entity_indices(map);
     p.bumpers.truncate(indices.len());
+    let phases = if p.bumpers.len() < indices.len() {
+        bumper_constructor_phases(map)
+    } else {
+        Vec::new()
+    };
     for (bumper_index, entity_index) in indices.into_iter().enumerate() {
         let entity = &mut map.entities[entity_index];
         let anchor = Vec2::new(
@@ -2786,14 +2966,24 @@ fn initialize_bumpers(p: &mut PlayerSnapshot, map: &mut Map) {
             entity.bounds.y + entity.bounds.height * 0.5,
         );
         if bumper_index == p.bumpers.len() {
-            // Fresh portable simulations have no source Randomize() sample.
-            // Keep their default phase deterministic; real comparisons replace
-            // it with the collector's live SineWave.Counter at state zero.
+            // A fresh snapshot has no collected runtime state: reproduce the
+            // constructor's randomized `SineWave.Counter`, the looping anchor tween
+            // for a Bumper with a node, and the initial `UpdatePosition()` call.
+            let sine_counter = phases.get(bumper_index).copied().unwrap_or(0.0);
+            let node = entity.nodes.first().copied();
+            let position = Vec2::new(
+                anchor.x + sine_counter.sin() * 3.0,
+                anchor.y + (sine_counter * 0.5).sin() * 2.0,
+            );
             p.bumpers.push(crate::BumperSnapshot {
                 anchor,
-                position: anchor,
-                sine_counter: 0.0,
+                position,
+                sine_counter,
                 respawn_timer: 0.0,
+                node,
+                tween_time_left: if node.is_some() { BUMPER_TWEEN_DURATION } else { 0.0 },
+                tween_go_back: false,
+                tween_anchor: anchor,
             });
         } else {
             // Map data carries Bumper's immutable constructor position;
@@ -2806,23 +2996,58 @@ fn initialize_bumpers(p: &mut PlayerSnapshot, map: &mut Map) {
 }
 
 fn advance_bumpers(p: &mut PlayerSnapshot, map: &mut Map) {
-    // Bumper's SineWave runs before its PlayerCollider callback. Its following
-    // UpdatePosition writes the two source components:
-    // `anchor + new Vector2(sine.Value * 3f, sine.ValueOverTwo * 2f)`.
-    // Therefore a collision this entity frame samples the newly published
-    // Circle(12) position, rather than the previous frame's one.
+    // `Bumper.Update` calls `base.Update()`, which updates every component in the
+    // order they were added: `sine` (`Bumper.cs:52`), then the anchor `tween`
+    // (`:80`). The body then runs `UpdatePosition()`:
+    // `anchor + new Vector2(sine.Value * 3f, sine.ValueOverTwo * 2f)` (`:110-113`).
     for (bumper_index, entity_index) in bumper_entity_indices(map).into_iter().enumerate() {
         let state = &mut p.bumpers[bumper_index];
         let entity = &mut map.entities[entity_index];
         // Monocle.SineWave.Update advances in cycles/second, not radians:
-        // Counter += 2π * Frequency * DeltaTime, then Counter's setter
-        // refreshes Value, ValueOverTwo, and TwoValue.
-        state.sine_counter = (state.sine_counter
-            + std::f32::consts::TAU * 0.44 * p.frame_delta_time)
-            .rem_euclid(std::f32::consts::TAU * 4.0);
+        // `Counter += (float)Math.PI * 2f * Frequency * Rate * dt`, then the
+        // Counter setter wraps it with `(value + 8π) % 8π` and refreshes
+        // Value/ValueOverTwo/TwoValue (`Monocle/SineWave.cs:29-35`, `:50-57`).
+        // The shipped 32-bit game does that wrap in x87 extended precision, so
+        // `(value + 8π) % 8π` leaves the accumulated f32 counter untouched; the
+        // physical collector's Counter at frame 27 (10.506892, not 10.506918)
+        // proves the wrap adds no per-frame rounding drift.
+        let step = std::f32::consts::TAU * 0.44 * 1.0 * p.frame_delta_time;
+        state.sine_counter = (state.sine_counter + step).rem_euclid(std::f32::consts::TAU * 4.0);
+        // Monocle.Tween.Update (`Monocle/Tween.cs:122-162`) for the looping forward
+        // tween: TimeLeft -= dt, Percent = max(0, TimeLeft) / Duration (inverted
+        // because Reverse is false), Eased = CubeInOut(Percent), then OnUpdate
+        // Lerps the anchor towards the node or back (`Bumper.cs:65-75`). Reaching
+        // zero toggles `goBack` and immediately restarts at TimeLeft = Duration.
+        if let Some(node) = state.node {
+            let duration = BUMPER_TWEEN_DURATION;
+            state.tween_time_left -= p.frame_delta_time;
+            let percent = 1.0 - state.tween_time_left.max(0.0) / duration;
+            let eased = bumper_tween_ease(percent);
+            state.tween_anchor = if state.tween_go_back {
+                Vec2::new(
+                    node.x + (state.anchor.x - node.x) * eased,
+                    node.y + (state.anchor.y - node.y) * eased,
+                )
+            } else {
+                Vec2::new(
+                    state.anchor.x + (node.x - state.anchor.x) * eased,
+                    state.anchor.y + (node.y - state.anchor.y) * eased,
+                )
+            };
+            if state.tween_time_left <= 0.0 {
+                state.tween_time_left = 0.0;
+                state.tween_go_back = !state.tween_go_back;
+                state.tween_time_left = duration;
+            }
+        }
+        let anchor = if state.node.is_some() {
+            state.tween_anchor
+        } else {
+            state.anchor
+        };
         state.position = Vec2::new(
-            state.anchor.x + state.sine_counter.sin() * 3.0,
-            state.anchor.y + (state.sine_counter * 0.5).sin() * 2.0,
+            anchor.x + state.sine_counter.sin() * 3.0,
+            anchor.y + (state.sine_counter * 0.5).sin() * 2.0,
         );
         state.respawn_timer = (state.respawn_timer - p.frame_delta_time).max(0.0);
         entity.bounds = Rect::new(state.position.x - 12.0, state.position.y - 12.0, 24.0, 24.0);
@@ -5838,23 +6063,243 @@ fn move_theo_axis(
     }
 }
 
-/// `Puffer.Added` sets `cantExplodeTimer = 0.5f` (`Puffer.cs:167`) and the collide path refuses to
-/// explode while it is positive (`:552`), so a freshly loaded Puffer cannot launch for half a second.
-/// `Puffer.Update` ticks `cantExplodeTimer` down only while the Puffer is not `Gone` (`Puffer.cs:362-365`).
-fn advance_puffers(p: &mut PlayerSnapshot, map: &mut Map) {
-    let mut puffer_index = 0usize;
-    for entity in map.entities.iter() {
-        if entity.kind != EntityKind::Puffer {
-            continue;
+/// `Monocle.Collide.RectToCircle` / `CircleToRect`: a circle intersects a rectangle
+/// when the closest point of the rectangle is within the radius.
+fn circle_intersects_rect(center: Vec2, radius: f32, rect: Rect) -> bool {
+    let closest_x = center.x.clamp(rect.x, rect.x + rect.width);
+    let closest_y = center.y.clamp(rect.y, rect.y + rect.height);
+    let dx = center.x - closest_x;
+    let dy = center.y - closest_y;
+    dx * dx + dy * dy <= radius * radius
+}
+
+/// Liang-Barsky segment/rectangle intersection, as `Monocle.Collide.LineToRect`
+/// uses for `Scene.CollideCheck<Solid>(from, to)`.
+fn segment_intersects_rect(from: Vec2, to: Vec2, rect: Rect) -> bool {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    let checks = [
+        (-dx, from.x - rect.x),
+        (dx, rect.x + rect.width - from.x),
+        (-dy, from.y - rect.y),
+        (dy, rect.y + rect.height - from.y),
+    ];
+    for (p, q) in checks {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return false;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return false;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
         }
+    }
+    true
+}
+
+/// `Puffer.Explode`'s `!Scene.CollideCheck<Solid>(Position, player.Center)` guard
+/// (`Puffer.cs:231`): is any solid between the Puffer and the player centre?
+fn puffer_has_clear_line(map: &Map, from: Vec2, to: Vec2) -> bool {
+    if map.solids.iter().any(|solid| segment_intersects_rect(from, to, *solid)) {
+        return false;
+    }
+    !map.entities.iter().any(|entity| {
+        (is_solid_entity(entity.kind) || matches!(entity.kind, EntityKind::JumpThru | EntityKind::Cloud))
+            && entity.bounds.x != PARKED_ENTITY_POSITION
+            && segment_intersects_rect(from, to, entity.bounds)
+    })
+}
+
+/// `Puffer.Update` (`Puffer.cs:353-460`) for the states that decide whether a
+/// Puffer launches the player.
+///
+/// * `cantExplodeTimer` is a plain field (initial value 0); `Puffer` has no
+///   `Added` override. It is only raised to 0.5 s when a `Gone` Puffer finishes
+///   its return (`GotoIdle`, `:162-175`), and it ticks down while the Puffer is
+///   not `Gone` (`:362-365`).
+/// * In `States.Idle` the Puffer advances its randomized `idleSine` (frequency
+///   0.5, `SineWave.Update`), moves `Position` towards
+///   `anchorPosition + (Value * 3, ValueOverTwo * 2)` with `MoveToX`/`MoveToY`
+///   (whole-pixel `Position` plus a movement counter), then runs
+///   `ProximityExplodeCheck` (`:504-520`): with `detectRadius = Circle(32f)`
+///   swapped in, a player touching it whose `CenterY >= Position.Y + 1` and with
+///   no solid in between is launched by `Explode()` (`:224-234`,
+///   `ExplodeLaunch(Position, snapUp: false, sidesOnly: true)`) and the Puffer
+///   goes `Gone` for 2.5 s. `Player.Update` runs before `Puffer.Update` in a
+///   transition-entered room, so the check sees the player's post-update
+///   position.
+/// * `States.Gone` counts the timer down and returns to `Idle` at `startPosition`
+///   when it expires (the final 0.5 s return-curve motion is not modelled).
+fn advance_puffers(p: &mut PlayerSnapshot, map: &mut Map, input: InputState) {
+    let puffer_indices: Vec<usize> = map
+        .entities
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entity)| (entity.kind == EntityKind::Puffer).then_some(index))
+        .collect();
+    let dt = p.frame_delta_time;
+    for (puffer_index, entity_index) in puffer_indices.into_iter().enumerate() {
         if puffer_index >= p.puffers.len() {
             break;
         }
-        let puffer = &mut p.puffers[puffer_index];
-        if puffer.state != 2 && puffer.cant_explode_timer > 0.0 {
-            puffer.cant_explode_timer = (puffer.cant_explode_timer - p.frame_delta_time).max(0.0);
+        let player_rect = current_player_rect(p, p.pos.x, p.pos.y);
+        let player_center = Vec2::new(
+            player_rect.x + player_rect.width * 0.5,
+            player_rect.y + player_rect.height * 0.5,
+        );
+        let mut explosion = None;
+        let mut live_center = Vec2::default();
+        {
+            let state = &mut p.puffers[puffer_index];
+            if state.state != 2 && state.cant_explode_timer > 0.0 {
+                state.cant_explode_timer = (state.cant_explode_timer - dt).max(0.0);
+            }
+            if state.cannot_hit_timer > 0.0 {
+                state.cannot_hit_timer = (state.cannot_hit_timer - dt).max(0.0);
+            }
+            match state.state {
+                0 => {
+                    // `Puffer.Update` Idle: re-anchor after any external move, then
+                    // advance `idleSine` (an added component, so it runs in
+                    // `base.Update()` before the switch) and `MoveToX`/`MoveToY`.
+                    if state.center != state.last_sine_position {
+                        state.anchor.x += state.center.x - state.last_sine_position.x;
+                        state.anchor.y += state.center.y - state.last_sine_position.y;
+                    }
+                    let step = std::f32::consts::TAU * 0.5 * 1.0 * dt;
+                    state.idle_sine_counter = (state.idle_sine_counter + step)
+                        .rem_euclid(std::f32::consts::TAU * 4.0);
+                    let target = Vec2::new(
+                        state.anchor.x + state.idle_sine_counter.sin() * 3.0,
+                        state.anchor.y + (state.idle_sine_counter * 0.5).sin() * 2.0,
+                    );
+                    // `Actor.MoveToX`/`MoveToY` (`Actor.cs`): `MoveH(toX - ExactPosition.X)`
+                    // adds to `movementCounter`, rounds it to whole pixels for `Position`
+                    // and keeps the fractional remainder. The constructor leaves `Position`
+                    // fractional (anchor + initial sine offset), so the first few moves can
+                    // round to zero and the stored remainder matters for which pixel the
+                    // Puffer occupies.
+                    let amount_x = target.x - (state.center.x + state.remainder.x);
+                    state.remainder.x += amount_x;
+                    let move_x = state.remainder.x.round_ties_even();
+                    state.remainder.x -= move_x;
+                    state.center.x += move_x;
+                    let amount_y = target.y - (state.center.y + state.remainder.y);
+                    state.remainder.y += amount_y;
+                    let move_y = state.remainder.y.round_ties_even();
+                    state.remainder.y -= move_y;
+                    state.center.y += move_y;
+                    state.last_sine_position = state.center;
+                    if state.cant_explode_timer <= 0.0
+                        && circle_intersects_rect(state.center, 32.0, player_rect)
+                        && player_center.y >= state.center.y + 1.0
+                        && puffer_has_clear_line(map, state.center, player_center)
+                    {
+                        explosion = Some(state.center);
+                    }
+                }
+                1 => {
+                    // `Puffer.Update` `States.Hit` (`Puffer.cs:413-442`):
+                    // `lastSpeedPosition = Position`, `MoveH`/`MoveV` by
+                    // `hitSpeed * dt`, `anchorPosition = Position`, then approach
+                    // the speed to zero. Proximity can still explode it.
+                    state.last_speed_position = state.center;
+                    let dx = state.hit_speed.x * dt;
+                    let dy = state.hit_speed.y * dt;
+                    state.remainder.x += dx;
+                    let mx = state.remainder.x.round_ties_even();
+                    state.remainder.x -= mx;
+                    let sx = mx.signum();
+                    for _ in 0..mx.abs() as i32 {
+                        let next = Vec2::new(state.center.x + sx, state.center.y);
+                        if map.solid_at(Rect::new(next.x - 6.0, next.y - 5.0, 12.0, 10.0)) {
+                            state.hit_speed.x *= -0.8;
+                            state.remainder.x = 0.0;
+                            break;
+                        }
+                        state.center.x += sx;
+                    }
+                    state.remainder.y += dy;
+                    let my = state.remainder.y.round_ties_even();
+                    state.remainder.y -= my;
+                    let sy = my.signum();
+                    for _ in 0..my.abs() as i32 {
+                        let next = Vec2::new(state.center.x, state.center.y + sy);
+                        if map.solid_at(Rect::new(next.x - 6.0, next.y - 5.0, 12.0, 10.0)) {
+                            if sy > 0.0 {
+                                state.hit_speed.y *= -0.2;
+                            } else {
+                                state.hit_speed.y = 0.0;
+                            }
+                            state.remainder.y = 0.0;
+                            break;
+                        }
+                        state.center.y += sy;
+                    }
+                    state.anchor = state.center;
+                    state.hit_speed.x = approach(state.hit_speed.x, 0.0, 150.0 * dt);
+                    state.hit_speed =
+                        approach_vec(state.hit_speed, Vec2::default(), 320.0 * dt);
+                    if state.cant_explode_timer <= 0.0
+                        && circle_intersects_rect(state.center, 32.0, player_rect)
+                        && player_center.y >= state.center.y + 1.0
+                        && puffer_has_clear_line(map, state.center, player_center)
+                    {
+                        explosion = Some(state.center);
+                    } else if state.center.y - 5.0 >= map.bounds.bottom() + 5.0 {
+                        state.state = 2;
+                        state.gone_timer = 2.5;
+                    } else if state.hit_speed == Vec2::default() {
+                        state.state = 0;
+                        state.last_sine_position = state.center;
+                        state.last_speed_position = state.center;
+                        state.anchor = state.center;
+                        state.idle_sine_counter = 0.0;
+                    }
+                }
+                2 => {
+                    state.gone_timer = (state.gone_timer - dt).max(0.0);
+                    if state.gone_timer <= 0.0 {
+                        // `GotoIdle` from `Gone`: Position = startPosition,
+                        // cantExplodeTimer = 0.5, idleSine.Reset().
+                        state.state = 0;
+                        state.center = state.start_position;
+                        state.last_sine_position = state.center;
+                        state.anchor = state.center;
+                        state.cant_explode_timer = 0.5;
+                        state.idle_sine_counter = 0.0;
+                        state.remainder = Vec2::default();
+                        state.last_speed_position = state.center;
+                        state.hit_speed = Vec2::default();
+                    }
+                }
+                _ => {}
+            }
+            live_center = state.center;
         }
-        puffer_index += 1;
+        if let Some(position) = explosion {
+            p.puffers[puffer_index].state = 2;
+            p.puffers[puffer_index].gone_timer = 2.5;
+            explode_launch(p, input, position, false, true);
+        }
+        let entity = &mut map.entities[entity_index];
+        entity.bounds = Rect::new(live_center.x - 6.0, live_center.y - 5.0, 12.0, 10.0);
     }
 }
 
@@ -5866,15 +6311,41 @@ fn initialize_puffers(p: &mut PlayerSnapshot, map: &mut Map) {
         .filter_map(|(index, entity)| (entity.kind == EntityKind::Puffer).then_some(index))
         .collect();
     p.puffers.truncate(puffer_indices.len());
-    for puffer_index in 0..puffer_indices.len() {
+    let phases = if p.puffers.len() < puffer_indices.len() {
+        constructor_phase_samples(map, EntityKind::Puffer)
+    } else {
+        Vec::new()
+    };
+    for (puffer_index, entity_index) in puffer_indices.into_iter().enumerate() {
         if puffer_index == p.puffers.len() {
-            let bounds = map.entities[puffer_indices[puffer_index]].bounds;
+            let bounds = map.entities[entity_index].bounds;
+            // `Level.LoadLevel` passes `data.Position + offset` to the Puffer
+            // constructor; the decoder's `bounds.x`/`bounds.y` are that raw map
+            // position (the collider is centred six pixels right / five below).
+            let anchor = Vec2::new(bounds.x, bounds.y);
+            let idle_sine_counter = phases.get(puffer_index).copied().unwrap_or(0.0);
+            let center = Vec2::new(
+                anchor.x + idle_sine_counter.sin() * 3.0,
+                anchor.y + (idle_sine_counter * 0.5).sin() * 2.0,
+            );
             p.puffers.push(crate::PufferSnapshot {
                 state: 0,
-                cant_explode_timer: 0.5,
-                center: Vec2::new(bounds.x + bounds.width * 0.5, bounds.y + bounds.height * 0.5),
+                center,
+                cant_explode_timer: 0.0,
+                anchor,
+                start_position: center,
+                idle_sine_counter,
+                last_sine_position: center,
+                gone_timer: 0.0,
+                remainder: Vec2::default(),
+                last_speed_position: center,
+                cannot_hit_timer: 0.0,
+                hit_speed: Vec2::default(),
             });
         }
+        let state = &p.puffers[puffer_index];
+        let entity = &mut map.entities[entity_index];
+        entity.bounds = Rect::new(state.center.x - 6.0, state.center.y - 5.0, 12.0, 10.0);
     }
 }
 
@@ -7848,7 +8319,7 @@ fn advance_post_player_entities(
     advance_gliders(p, map);
     advance_clouds(p, map);
     advance_seekers(p, map);
-    advance_puffers(p, map);
+    advance_puffers(p, map, input);
     advance_temple_gates(p, map);
     // CassetteBlockManager writes Activated after Player.Update. The block
     // itself runs before the next Player update so its reform MoveV records
@@ -8326,10 +8797,18 @@ fn step(
         move_axis(p, map, false);
     }
     update_camera(p, map);
-    // Bumper.Update advances its SineWave and updates Position before its
-    // PlayerCollider invokes OnPlayer. Keep it immediately before the
-    // portable collider callbacks, after Player has completed its movement.
-    advance_bumpers(p, map);
+    // Bumper.Update advances its SineWave and anchor tween and then publishes
+    // `Position`. Its `PlayerCollider` is polled by `Player.Update`
+    // (`Player.cs:1898-1914`), so whether a collision this frame sees the new
+    // position depends on the scene's entity order: a room entered through a
+    // transition keeps the persistent Player ahead of the freshly loaded room
+    // entities (`Level.cs:1689-1690`, `Player.Update` runs first and reads the
+    // previous frame's Bumper), while a room whose Player was constructed
+    // inside `LoadLevel` (`Level.cs:1315-1318`) updates the Bumper first.
+    let bumpers_after_player = p.player_before_bumpers;
+    if !bumpers_after_player {
+        advance_bumpers(p, map);
+    }
     advance_refills(p, map);
     interact(p, map, input, lookout_booster_box, &mut room.fling_birds);
     // `EntityList.Update` runs in descending depth
@@ -8340,6 +8819,9 @@ fn step(
     // `FinishFlingBird` likewise lands after the tethering `Player.Update`, so `StNormal` runs from
     // the next frame.
     advance_fling_birds(p, map, room);
+    if bumpers_after_player {
+        advance_bumpers(p, map);
+    }
     try_begin_lookout(p, map, input);
     advance_lookouts(p, map, input, menu_cancel_pressed);
     update_strawberry_train(p);
@@ -12061,8 +12543,14 @@ fn interact(
                 circle_rect_intersects(center, 6.0, player_box)
                     || Rect::new(center.x - 8.0, center.y - 3.0, 16.0, 4.0).intersects(player_box)
             }
-            EntityKind::Puffer
-            | EntityKind::AngryOshiro
+            EntityKind::Puffer => {
+                let center = Vec2::new(
+                    entity.bounds.x + entity.bounds.width * 0.5,
+                    entity.bounds.y + entity.bounds.height * 0.5,
+                );
+                Rect::new(center.x - 7.0, center.y - 7.0, 14.0, 12.0).intersects(player_box)
+            }
+            EntityKind::AngryOshiro
             | EntityKind::Seeker
             | EntityKind::Snowball => {
                 let center = Vec2::new(
@@ -12377,8 +12865,60 @@ fn interact(
                     bounce(p, map, target.y - 2.0);
                 }
             }
-            EntityKind::Puffer
-            | EntityKind::AngryOshiro
+            EntityKind::Puffer => {
+                let target = Vec2::new(
+                    entity.bounds.x + entity.bounds.width * 0.5,
+                    entity.bounds.y + entity.bounds.height * 0.5,
+                );
+                let Some(puffer_index) = p.puffers.iter().position(|q| {
+                    (q.center.x - target.x).abs() < 0.5 && (q.center.y - target.y).abs() < 0.5
+                }) else {
+                    // Portable callers that never ran `initialize_puffers`
+                    // (only the top-callback unit fixture) keep the old
+                    // stateless top-bounce behaviour.
+                    let player_bottom = current_player_rect(p, p.pos.x, p.pos.y).bottom();
+                    if player_bottom <= target.y + 3.0 && p.speed.y >= 0.0 {
+                        bounce(p, map, entity.bounds.y);
+                        p.last_bounce_target = target;
+                        p.bounce_reuse_timer = 0.1;
+                    }
+                    continue;
+                };
+                let (state, cant_explode, cannot_hit, last_speed_y) = {
+                    let q = &p.puffers[puffer_index];
+                    (q.state, q.cant_explode_timer, q.cannot_hit_timer, q.last_speed_position.y)
+                };
+                if state == 2 || cant_explode > 0.0 || cannot_hit > 0.0 {
+                    continue;
+                }
+                // `Puffer.OnPlayer` (`Puffer.cs:550-574`), whose PlayerCollider
+                // hitbox is `Hitbox(14f, 12f, -7f, -7f)` (`:86`) and is checked
+                // with the player's hurtbox installed. `player.Bottom` is the
+                // hurtbox bottom; the branch compares it with the stored
+                // `lastSpeedPosition.Y`, not the live position.
+                let player_bottom = current_player_hurt_rect(p).bottom();
+                p.last_bounce_target = target;
+                if player_bottom > last_speed_y + 3.0 {
+                    explode_launch(p, input, target, false, true);
+                    let q = &mut p.puffers[puffer_index];
+                    q.state = 2;
+                    q.gone_timer = 2.5;
+                    q.cannot_hit_timer = 0.1;
+                    p.bounce_reuse_timer = 2.5;
+                } else {
+                    bounce_truncated(p, map, target.y - 5.0);
+                    let q = &mut p.puffers[puffer_index];
+                    q.state = 1;
+                    q.hit_speed = Vec2::new(0.0, 200.0);
+                    q.idle_sine_counter = 0.0;
+                    q.last_sine_position = q.center;
+                    q.anchor = q.center;
+                    q.last_speed_position = q.center;
+                    q.cannot_hit_timer = 0.1;
+                    p.bounce_reuse_timer = 0.1;
+                }
+            }
+            EntityKind::AngryOshiro
             | EntityKind::Seeker
             | EntityKind::Snowball => {
                 let target = Vec2::new(
@@ -12387,7 +12927,6 @@ fn interact(
                 );
                 let player_bottom = current_player_rect(p, p.pos.x, p.pos.y).bottom();
                 let top_limit = match entity.kind {
-                    EntityKind::Puffer => target.y + 3.0,
                     EntityKind::AngryOshiro => entity.bounds.y + 6.0,
                     EntityKind::Seeker => entity.bounds.y + 4.0,
                     EntityKind::Snowball => entity.bounds.y + 6.0,
@@ -12408,20 +12947,6 @@ fn interact(
                         EntityKind::Snowball => 0.1,
                         _ => 0.0,
                     };
-                } else if entity.kind == EntityKind::Puffer {
-                    // `Puffer.cs:552`: refuse to explode while the Puffer is `Gone` or within the 0.5 s
-                    // spawn cooldown (`:167`, ticked down at `:362-365`).
-                    let may_explode = p
-                        .puffers
-                        .iter()
-                        .find(|q| (q.center.x - target.x).abs() < 0.5 && (q.center.y - target.y).abs() < 0.5)
-                        .map(|q| q.state != 2 && q.cant_explode_timer <= 0.0)
-                        .unwrap_or(true);
-                    if may_explode {
-                    explode_launch(p, input, target, false, true);
-                    }
-                    p.last_bounce_target = target;
-                    p.bounce_reuse_timer = 2.5;
                 } else {
                     p.dead = true;
                     p.speed = Vec2::default();
@@ -12656,6 +13181,47 @@ fn bounce(p: &mut PlayerSnapshot, map: &Map, from_y: f32) {
     if p.state == PlayerState::StarFly {
         // Setting StateMachine.State to Normal invokes StarFlyEnd first. The
         // cached collider is restored only after that callback returns.
+        end_star_fly(p, map);
+    }
+    p.state = PlayerState::Normal;
+    p.star_fly_hitbox_preserved = restore_star_fly_hitbox;
+    p.ducking = restore_duck_hitbox;
+    p.jump_grace_timer = 0.0;
+    p.var_jump_timer = VAR_JUMP_TIME;
+    p.auto_jump = true;
+    p.auto_jump_timer = 0.1;
+    p.dash_attack_timer = 0.0;
+    p.wall_slide_timer = WALL_SLIDE_TIME;
+    p.wall_boost_timer = 0.0;
+    p.var_jump_speed = -140.0;
+    p.speed.y = -140.0;
+    p.launched = false;
+}
+
+/// `Player.Bounce(float fromY)` (`Player.cs:2677-2706`), the top-bounce used by
+/// `Puffer.OnPlayer`. Unlike `SuperBounce` (`MoveV`), this moves with
+/// `MoveVExact((int)(fromY - base.Bottom))`: the correction is truncated toward
+/// zero and `movementCounter.Y` is left untouched.
+fn bounce_truncated(p: &mut PlayerSnapshot, map: &Map, from_y: f32) {
+    let restore_star_fly_hitbox = p.state == PlayerState::StarFly || p.star_fly_hitbox_preserved;
+    let restore_duck_hitbox = !restore_star_fly_hitbox && p.ducking;
+    let move_y = (from_y - p.pos.y) as i32;
+    let sign = move_y.signum();
+    for _ in 0..move_y.unsigned_abs() {
+        let next_y = p.pos.y + sign as f32;
+        if map.non_dream_solid_at(player_rect(p.pos.x, next_y))
+            || map.dream_block_at(player_rect(p.pos.x, next_y))
+        {
+            p.movement_remainder.y = 0.0;
+            break;
+        }
+        p.pos.y = next_y;
+    }
+    if !p.no_refills {
+        refill_dash(p);
+    }
+    p.stamina = 110.0;
+    if p.state == PlayerState::StarFly {
         end_star_fly(p, map);
     }
     p.state = PlayerState::Normal;
@@ -13052,6 +13618,10 @@ fn load_transition_room(
     initialize_cassette_blocks(p, map);
     initialize_spinners(p, map);
     initialize_bumpers(p, map);
+    // A room entered by a transition keeps the persistent Player ahead of the
+    // freshly loaded room entities (`Level.cs:1689-1690`), so its `Player.Update`
+    // - and the `PlayerCollider` pass inside it - runs before `Bumper.Update`.
+    p.player_before_bumpers = true;
     initialize_refills(p, map);
     initialize_falling_blocks(p, map);
     initialize_exit_blocks(p, map);
@@ -16505,6 +17075,7 @@ mod tests {
                 position: Vec2::new(132.483_75, 490.006_56),
                 sine_counter: 9.262_819,
                 respawn_timer: 0.0,
+                ..crate::BumperSnapshot::default()
             }],
             ..PlayerSnapshot::default()
         };
@@ -23360,8 +23931,12 @@ mod tests {
         assert_eq!(p.freeze_timer, 0.1);
         assert_eq!(p.explode_launch_boost_timer, 0.0);
         assert_eq!(p.bumper_reuse_timer, 0.6);
-        assert!((p.last_bumper_target.x - 600.138_2).abs() < 0.000_1);
-        assert!((p.last_bumper_target.y - 200.046_07).abs() < 0.000_1);
+        // Fresh synthetic map: `load_seed = 0`, so the Bumper takes the first
+        // `System.Random(0).NextDouble()` draw (0.72624327) for its
+        // `SineWave.Randomize()` phase: `(float)(r * 2π * 2)` = 9.1262426, then
+        // one `SineWave.Update` step. Position = anchor + (sin*3, sin/2*2).
+        assert!((p.last_bumper_target.x - 600.749_3).abs() < 0.001);
+        assert!((p.last_bumper_target.y - 198.015_9).abs() < 0.001);
     }
 
     #[test]
@@ -23388,6 +23963,7 @@ mod tests {
                 position: Vec2::new(603.0, 201.414_213_5),
                 sine_counter: phase,
                 respawn_timer: 0.0,
+                ..crate::BumperSnapshot::default()
             }],
             ..PlayerSnapshot::default()
         };

@@ -630,6 +630,7 @@ fn unrestored_fields() -> Vec<(&'static str, &'static str)> {
             "feather_reuse_timer",
             "last_bumper_target",
             "bumper_reuse_timer",
+            "player_before_bumpers",
             "star_fly_hitbox_preserved",
             "last_bounce_target",
             "bounce_reuse_timer",
@@ -1771,6 +1772,39 @@ fn replay(
             .push("in_space: the trace row has no `Level.InSpace`".to_owned()),
     }
 
+    // Scene entity order for the Player/Bumper pair, and how many live
+    // Bumper.Update frames elapsed between the room build and the anchor row.
+    //
+    // `Level.TransitionRoutine`/`TeleportTo` adds the persistent Player before
+    // `Level.LoadLevel` constructs the destination room's entities
+    // (`Level.cs:1689-1690`), so `Player.Update` (and its PlayerCollider pass)
+    // runs before `Bumper.Update` for the whole room visit. A segment that
+    // opens with `transitioning` set was entered that way. A room built with a
+    // fresh Player inside `LoadLevel` (`Level.cs:1315-1318`) instead adds the
+    // Player last, so the Bumper updates first.
+    let transition_entry = segment
+        .frames
+        .first()
+        .and_then(|frame| frame.transitioning)
+        == Some(true);
+    // A live (non-stalled) row ran the full `Level.Update` -> `base.Update`,
+    // so every Bumper's components advanced on it. `window_start` is the first
+    // live row, so rows 1..=window_start are the updates that already happened
+    // before the anchor snapshot was captured.
+    let mut bumper_updates_before_anchor = stalled[..=window_start]
+        .iter()
+        .filter(|is_stalled| !**is_stalled)
+        .count() as u32;
+    // On a transition-entry segment row 0 is the frame whose `Player.Update`
+    // (in the room being left) triggered `LoadLevel`; the destination room's
+    // entities were built during that step and first update on the next frame,
+    // so row 0 is not a Bumper update even though its timer witness says the
+    // player updated. A room built with a fresh player (intro) updates its
+    // room entities, Bumpers included, on row 0.
+    if transition_entry && !stalled[0] {
+        bumper_updates_before_anchor = bumper_updates_before_anchor.saturating_sub(1);
+    }
+    let anchor_frame_dt = anchor_delta * snapshot.time_rate;
     let mut simulator = match Simulator::new(snapshot, map) {
         Ok(simulator) => simulator,
         Err(error) => {
@@ -1825,6 +1859,11 @@ fn replay(
     // A trace without the key falls back to `false` (the manager exists), which is the pre-v7
     // behaviour.
     simulator.set_cassette_taken(anchor.cassette.unwrap_or(false));
+    simulator.set_player_before_bumpers(transition_entry);
+    // The trace does not export Bumper runtime state: rebuild each Bumper's
+    // constructor phase (and node tween) from the map's LoadSeed and advance
+    // it for the live frames that elapsed before the anchor row.
+    simulator.prime_bumpers(bumper_updates_before_anchor, anchor_frame_dt);
 
     let mut exact_prefix = 0u64;
     let mut replayed = 0u64;
