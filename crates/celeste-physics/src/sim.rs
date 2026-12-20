@@ -1238,12 +1238,20 @@ fn initialize_clouds(p: &mut PlayerSnapshot, map: &mut Map) {
             p.clouds.push(crate::CloudSnapshot {
                 position: start,
                 start,
+                fragile: entity.single_use,
+                collidable: true,
                 ..crate::CloudSnapshot::default()
             });
         }
-        let state = &p.clouds[cloud_index];
-        entity.bounds.x = state.position.x;
-        entity.bounds.y = state.position.y;
+        let state = &mut p.clouds[cloud_index];
+        state.fragile = entity.single_use;
+        if state.collidable {
+            entity.bounds.x = state.position.x;
+            entity.bounds.y = state.position.y;
+        } else {
+            entity.bounds.x = PARKED_ENTITY_POSITION;
+            entity.bounds.y = PARKED_ENTITY_POSITION;
+        }
     }
 }
 
@@ -3983,7 +3991,7 @@ fn move_cloud_v(
     amount: f32,
     lift_y: f32,
 ) {
-    let riding = player_riding_jump_thru(p, entity.bounds);
+    let riding = state.collidable && player_riding_jump_thru(p, entity.bounds);
     state.remainder_y += amount;
     let move_y = state.remainder_y.round_ties_even();
     state.remainder_y -= move_y;
@@ -3996,27 +4004,28 @@ fn move_cloud_v(
     // platform on this exact step; actors already overlapping are deliberately
     // left alone.  The ordering is observable when a cloud rises past the
     // corner of a solid during a hyper.
-    let previous_bounds = entity.bounds;
-    if !riding && move_y < 0.0 {
-        let player = current_player_rect(p, p.pos.x, p.pos.y);
-        let destination = Rect::new(
-            previous_bounds.x,
-            previous_bounds.y + move_y,
-            previous_bounds.width,
-            previous_bounds.height,
-        );
-        if destination.intersects(player) && !previous_bounds.intersects(player) {
-            p.pos.y += previous_bounds.y + move_y - player.bottom();
+    if state.collidable {
+        let previous_bounds = entity.bounds;
+        if !riding && move_y < 0.0 {
+            let player = current_player_rect(p, p.pos.x, p.pos.y);
+            let destination = Rect::new(
+                previous_bounds.x,
+                previous_bounds.y + move_y,
+                previous_bounds.width,
+                previous_bounds.height,
+            );
+            if destination.intersects(player) && !previous_bounds.intersects(player) {
+                p.pos.y += previous_bounds.y + move_y - player.bottom();
+                set_lift_speed(p, Vec2::new(0.0, lift_y));
+            }
+        }
+        entity.bounds.y += move_y;
+        if riding {
+            p.pos.y += move_y;
             set_lift_speed(p, Vec2::new(0.0, lift_y));
         }
     }
-
-    entity.bounds.y += move_y;
     state.position.y += move_y;
-    if riding {
-        p.pos.y += move_y;
-        set_lift_speed(p, Vec2::new(0.0, lift_y));
-    }
 }
 
 fn advance_clouds(p: &mut PlayerSnapshot, map: &mut Map) {
@@ -4029,9 +4038,35 @@ fn advance_clouds(p: &mut PlayerSnapshot, map: &mut Map) {
     for (cloud_index, entity_index) in cloud_indices.into_iter().enumerate() {
         let mut state = p.clouds[cloud_index].clone();
         let entity = &mut map.entities[entity_index];
+        let dt = p.frame_delta_time;
+        let cloud_bounds = Rect::new(
+            state.position.x,
+            state.position.y,
+            entity.bounds.width,
+            entity.bounds.height,
+        );
+        let riding = player_riding_jump_thru(p, cloud_bounds);
+        // `Cloud.Update` (`Cloud.cs:94-108`): a broken fragile cloud counts down
+        // its respawn timer first and returns on that frame once it expires.
+        if state.respawn_timer > 0.0 {
+            state.respawn_timer -= dt;
+            if state.respawn_timer <= 0.0 {
+                state.respawn_timer = 0.0;
+                state.phase = 0;
+                state.speed = 0.0;
+                state.collidable = true;
+                state.position.y = state.start.y;
+            }
+            if state.collidable {
+                entity.bounds.x = state.position.x;
+                entity.bounds.y = state.position.y;
+            }
+            p.clouds[cloud_index] = state;
+            continue;
+        }
         match state.phase {
             0 => {
-                if player_riding_jump_thru(p, entity.bounds) && p.speed.y >= 0.0 {
+                if riding && p.speed.y >= 0.0 {
                     // Cloud.Update starts the depression with 180 px/s but
                     // does not enter the movement branch until the next frame.
                     state.speed = 180.0;
@@ -4039,15 +4074,30 @@ fn advance_clouds(p: &mut PlayerSnapshot, map: &mut Map) {
                 }
             }
             1 => {
+                // `Cloud.cs:141-145`: a fragile cloud is only collidable while
+                // the player rides it.
+                if state.fragile && state.collidable && !riding {
+                    state.collidable = false;
+                }
                 if state.position.y >= state.start.y {
-                    state.speed -= 1200.0 * p.frame_delta_time;
+                    state.speed -= 1200.0 * dt;
                 } else {
-                    state.speed += 1200.0 * p.frame_delta_time;
+                    state.speed += 1200.0 * dt;
                     if state.speed >= -100.0 {
-                        if player_riding_jump_thru(p, entity.bounds) && p.speed.y >= 0.0 {
+                        if riding && p.speed.y >= 0.0 {
                             p.speed.y = -200.0;
                         }
-                        state.phase = 2;
+                        if state.fragile {
+                            // `Cloud.cs:176-181` + `:194`: the broken cloud stops
+                            // colliding BEFORE this frame's MoveV, so JumpThru's
+                            // `if (Collidable)` rider carry is skipped; it still
+                            // integrates the movement and respawns 2.5 s later.
+                            state.collidable = false;
+                            state.respawn_timer = 2.5;
+                            state.phase = 3;
+                        } else {
+                            state.phase = 2;
+                        }
                     }
                 }
                 let lift_y = if state.speed < 0.0 {
@@ -4079,9 +4129,16 @@ fn advance_clouds(p: &mut PlayerSnapshot, map: &mut Map) {
                 state.speed = 0.0;
                 state.position = state.start;
                 state.remainder_y = 0.0;
-                entity.bounds.x = state.start.x;
-                entity.bounds.y = state.start.y;
+                state.collidable = true;
+                state.respawn_timer = 0.0;
             }
+        }
+        if state.collidable {
+            entity.bounds.x = state.position.x;
+            entity.bounds.y = state.position.y;
+        } else {
+            entity.bounds.x = PARKED_ENTITY_POSITION;
+            entity.bounds.y = PARKED_ENTITY_POSITION;
         }
         p.clouds[cloud_index] = state;
     }
@@ -25179,6 +25236,50 @@ mod tests {
         let trace = simulate_trace(p, &[InputState::default(); 70], &cloud_map(true), 70).unwrap();
         assert!(trace.states.iter().any(|state| state.speed.y == -200.0));
         assert!(trace.states.iter().all(|state| !state.dead));
+    }
+
+    #[test]
+    fn fragile_cloud_launches_without_carrying_then_respawns_at_start() {
+        // `Cloud.cs:176-181`: a fragile (pink) cloud is made non-collidable on the
+        // launch frame before `MoveV`, so its rider stays put and only gains -200
+        // Speed.Y; the cloud respawns at `startY` 2.5 s later (`:94-107`).
+        let mut map = cloud_map(false);
+        map.entities[0].single_use = true;
+        let p = PlayerSnapshot {
+            pos: Vec2::new(100.0, 100.0),
+            on_ground: true,
+            ..PlayerSnapshot::default()
+        };
+        let trace = simulate_trace(p, &[InputState::default(); 40], &map, 40).unwrap();
+        let launch = trace
+            .states
+            .iter()
+            .position(|state| state.speed.y == -200.0)
+            .expect("fragile cloud should still launch its rider");
+        let at_launch = &trace.states[launch];
+        assert!(at_launch.clouds[0].position.y < at_launch.clouds[0].start.y);
+        assert!(!at_launch.clouds[0].collidable);
+        assert!(!at_launch.dead);
+        // The launch frame itself does not carry the rider: the cloud stepped up
+        // while non-collidable, the player only starts moving on the next frame.
+        assert_eq!(at_launch.pos.y, trace.states[launch - 1].pos.y);
+        // Continue from the broken snapshot with a short timer to observe the
+        // respawn branch without running a full 2.5 s of idle frames.
+        let mut broken = PlayerSnapshot {
+            pos: Vec2::new(20.0, 100.0),
+            ..PlayerSnapshot::default()
+        };
+        broken.clouds = at_launch.clouds.clone();
+        broken.clouds[0].respawn_timer = 0.03;
+        let after = simulate_trace(broken, &[InputState::default(); 4], &map, 4).unwrap();
+        let respawned = after
+            .states
+            .iter()
+            .find(|state| state.clouds[0].phase == 0 && state.clouds[0].collidable)
+            .expect("fragile cloud should respawn");
+        assert_eq!(respawned.clouds[0].position.y, respawned.clouds[0].start.y);
+        assert_eq!(respawned.clouds[0].respawn_timer, 0.0);
+        assert!(respawned.clouds[0].fragile);
     }
 
     #[test]

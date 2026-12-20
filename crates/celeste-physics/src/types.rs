@@ -241,7 +241,7 @@ pub struct GliderSnapshot {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CloudSnapshot {
-    /// Vanilla Cloud.Update phase: waiting, rebounding, or returning.
+    /// Vanilla Cloud.Update phase: 0 waiting, 1 rebounding, 2 returning, 3 broken (fragile).
     pub phase: u8,
     /// Vertical speed integrated by the cloud's source-ordered state machine.
     pub speed: f32,
@@ -251,6 +251,15 @@ pub struct CloudSnapshot {
     pub remainder_y: f32,
     /// Original entity position captured before the runtime map is moved.
     pub start: Vec2,
+    /// `Cloud.fragile` (`Cloud.cs:31`, constructor `:48-50`): a fragile (pink) cloud
+    /// disappears at the top of its rebound instead of returning to `startY`.
+    pub fragile: bool,
+    /// `Cloud.Collidable` (`Cloud.cs:103`, `:141-145`, `:178`): a fragile cloud only
+    /// collides while ridden, and vanishes on launch until `respawnTimer` expires.
+    pub collidable: bool,
+    /// `Cloud.respawnTimer` (`Cloud.cs:94-107`, `:180`): seconds until a broken
+    /// fragile cloud reappears at `startY` with `Collidable = true`.
+    pub respawn_timer: f32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
