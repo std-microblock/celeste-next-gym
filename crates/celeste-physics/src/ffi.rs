@@ -508,7 +508,10 @@ pub unsafe extern "C" fn celeste_player_pod_to_msgpack(
 /// Conservative upper bound for the current named MessagePack snapshot representation.
 #[unsafe(no_mangle)]
 pub extern "C" fn celeste_snapshot_size() -> u32 {
-    4096
+    // Raised from 4096 when PlayerSnapshot gained the Snowball/trigger state and
+    // camera-anchor fields: the named MessagePack encoding of a default snapshot
+    // grew past the old bound.
+    8192
 }
 
 /// Validate either the native MessagePack map format or an original Celeste `.bin` map.

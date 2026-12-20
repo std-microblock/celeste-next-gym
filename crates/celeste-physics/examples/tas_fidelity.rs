@@ -480,6 +480,10 @@ macro_rules! restored_fields {
 restored_fields! {
     pos: Vec2 = "Position",
     speed: Vec2 = "Speed",
+    camera_anchor: Vec2 = "CameraAnchor",
+    camera_anchor_lerp: Vec2 = "CameraAnchorLerp",
+    camera_anchor_ignore_x: bool = "CameraAnchorIgnoreX",
+    camera_anchor_ignore_y: bool = "CameraAnchorIgnoreY",
     movement_remainder: Vec2 = "movementCounter",
     current_lift_speed: Vec2 = "currentLiftSpeed",
     last_lift_speed: Vec2 = "lastLiftSpeed",

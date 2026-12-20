@@ -324,6 +324,17 @@ pub struct Map {
     /// `FloatySpaceBlock`'s constructor draws its `sineWave` from (`FloatySpaceBlock.cs:50-57`).
     #[serde(default)]
     pub load_seed: i32,
+    /// Room-local rectangles of the `windAttackTrigger` triggers (`WindAttackTrigger.cs`).
+    /// `Trigger.Collider` is `Hitbox(data.Width, data.Height)` anchored at the trigger's
+    /// position, so these are the raw map rectangles. The first one the player touches
+    /// spawns a `Snowball` (`WindAttackTrigger.OnEnter`); the trigger removes itself.
+    #[serde(default)]
+    pub wind_attack_triggers: Vec<Rect>,
+    /// `Level.CameraOffset` (`Level.cs:111`, set at load as
+    /// `new Vector2(48f, 32f) * levelData.CameraOffset`, `:438`). `Player.CameraTarget`
+    /// adds it to the player-centred target (`Player.cs:815`).
+    #[serde(default)]
+    pub camera_offset: Vec2,
 }
 
 /// Raw per-room contents used by offline compatibility scanners. Unlike
@@ -356,6 +367,8 @@ impl Default for Map {
             tile_grid: vec![],
             entity_visuals: vec![],
             load_seed: 0,
+            wind_attack_triggers: vec![],
+            camera_offset: Vec2::default(),
         }
     }
 }
@@ -1730,6 +1743,10 @@ fn map_from_binary_inner(
             })
             .collect(),
         source_package: root.package.clone(),
+        camera_offset: Vec2::new(
+            48.0 * attr_f32(level, "cameraOffsetX", 0.0),
+            32.0 * attr_f32(level, "cameraOffsetY", 0.0),
+        ),
         ..Map::default()
     };
 
@@ -2335,6 +2352,18 @@ fn map_from_binary_inner(
 
     if let Some(triggers) = level.children.iter().find(|e| e.name == "triggers") {
         for trigger in &triggers.children {
+            if trigger.name == "windAttackTrigger" {
+                // `WindAttackTrigger(EntityData data, Vector2 offset) : base(data, offset)`
+                // (`WindAttackTrigger.cs:9-12`) with `Trigger`'s
+                // `Collider = new Hitbox(data.Width, data.Height)` (`Trigger.cs:24-28`).
+                map.wind_attack_triggers.push(Rect::new(
+                    x + attr_f32(trigger, "x", 0.0),
+                    y + attr_f32(trigger, "y", 0.0),
+                    attr_f32(trigger, "width", 8.0),
+                    attr_f32(trigger, "height", 8.0),
+                ));
+                continue;
+            }
             if trigger.name != "windTrigger" {
                 continue;
             }

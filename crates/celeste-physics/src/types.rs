@@ -312,6 +312,30 @@ pub struct PufferSnapshot {
     pub hit_speed: Vec2,
 }
 
+/// One runtime-spawned `Snowball` (`Snowball.cs:34-110`), the cliffside wind-attack hazard.
+/// `WindAttackTrigger.OnEnter` (`WindAttackTrigger.cs:13-21`) adds it to the scene; from then
+/// on it drifts left at 200 px/s along a sine bob and top-bounces the player through its second
+/// `PlayerCollider` before destroying itself (`Snowball.Destroy` only clears `Collidable`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SnowballState {
+    /// True once `UpdateLists` has moved the queued entity into the scene. `pending` covers
+    /// the one frame between `Scene.Add` (inside `Player.Update`'s trigger pass) and the next
+    /// `EntityList.UpdateLists`.
+    pub active: bool,
+    pub pending: bool,
+    /// `Snowball.Collidable`/`Visible`: cleared by `Destroy()` after a bounce.
+    pub collidable: bool,
+    /// `Entity.Position` (fractional - never rounded by the sine motion).
+    pub position: Vec2,
+    /// `Snowball.atY`: the centre line `base.Y = atY + 4f * sine.Value`.
+    pub at_y: f32,
+    /// `Snowball.resetTimer` (0.8 s while off the left of the camera before respawning).
+    pub reset_timer: f32,
+    /// `Snowball.sine` `SineWave.Counter` (frequency 0.5, reset to 0 on every spawn).
+    pub sine_counter: f32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CassetteManagerSnapshot {
@@ -676,6 +700,13 @@ pub struct PlayerSnapshot {
     /// Level.Camera.Position used by camera-driven hazards.
     pub camera: Vec2,
     pub camera_initialized: bool,
+    /// `Player.CameraAnchor` / `CameraAnchorLerp` / `CameraAnchorIgnoreX/Y`
+    /// (`Player.cs:413-419`), written by `CameraAdvanceTargetTrigger`. Exported in
+    /// the trace's `p` object, so `camera_target` can reproduce the game's target.
+    pub camera_anchor: Vec2,
+    pub camera_anchor_lerp: Vec2,
+    pub camera_anchor_ignore_x: bool,
+    pub camera_anchor_ignore_y: bool,
     /// Session.CoreMode observed by CoreModeListener entities.
     pub core_mode: CoreMode,
     /// `Level.InSpace` (`Level.cs:449`, set from `LevelData.Space` at load): the Core's
@@ -814,6 +845,14 @@ pub struct PlayerSnapshot {
     pub seekers: Vec<SeekerSnapshot>,
     /// Per-entity Puffer state, in map entity order.
     pub puffers: Vec<PufferSnapshot>,
+    /// Dynamic `Snowball` actors spawned by the room's `windAttackTrigger`s. Unlike map
+    /// entities they are constructed at runtime (`WindAttackTrigger.OnEnter`), one per room
+    /// load at most (`Scene.Entities.FindFirst<Snowball>() == null`). Empty for every room
+    /// whose `windAttackTrigger` has not been entered yet.
+    pub snowballs: Vec<SnowballState>,
+    /// Whether a `windAttackTrigger` has already been entered in this room load. Each trigger
+    /// removes itself after its first `OnEnter`, and only the first one ever spawns a snowball.
+    pub snowball_triggered: bool,
     /// Per-entity CloseBehindPlayerAlways TempleGate state.
     pub temple_gates: Vec<TempleGateSnapshot>,
     /// `CoreModeToggle.cooldownTimer` (`CoreModeToggle.cs:12`, `:105`, `:124`, `:128-135`), one
@@ -1009,6 +1048,10 @@ impl Default for PlayerSnapshot {
             post_transition_normal_updates: 0,
             camera: Vec2::default(),
             camera_initialized: false,
+            camera_anchor: Vec2::default(),
+            camera_anchor_lerp: Vec2::default(),
+            camera_anchor_ignore_x: false,
+            camera_anchor_ignore_y: false,
             core_mode: CoreMode::None,
             in_space: false,
             just_respawned: false,
@@ -1078,6 +1121,8 @@ impl Default for PlayerSnapshot {
             clouds: vec![],
             seekers: vec![],
             puffers: Vec::new(),
+            snowballs: vec![],
+            snowball_triggered: false,
             temple_gates: vec![],
             core_mode_toggle_cooldowns: vec![],
             refills: vec![],

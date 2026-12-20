@@ -4998,9 +4998,46 @@ fn initialize_camera(p: &mut PlayerSnapshot, map: &Map) {
 
 fn camera_target(p: &PlayerSnapshot, map: &Map) -> Vec2 {
     let bounds = p.current_room_bounds.unwrap_or(map.bounds);
+    // `Player.CameraTarget` (`Player.cs:805-895`): player-centred target plus the
+    // level's `CameraOffset` (except in StReflectionFall), the per-state bias and
+    // the optional `CameraAnchor` lerp, then clamped to the level bounds.
+    let mut vector = Vec2::new(p.pos.x - 160.0, p.pos.y - 90.0);
+    if p.state != PlayerState::ReflectionFall {
+        vector.x += map.camera_offset.x;
+        vector.y += map.camera_offset.y;
+    }
+    match p.state {
+        PlayerState::StarFly => {
+            vector.x += 0.2 * p.speed.x;
+            vector.y += 0.2 * p.speed.y;
+        }
+        PlayerState::RedDash => {
+            vector.x += 48.0 * math_sign(p.speed.x);
+            vector.y += 48.0 * math_sign(p.speed.y);
+        }
+        PlayerState::SummitLaunch => vector.y -= 64.0,
+        PlayerState::ReflectionFall => vector.y += 32.0,
+        _ => {}
+    }
+    let lerp = p.camera_anchor_lerp;
+    if lerp.x != 0.0 || lerp.y != 0.0 {
+        let anchor = p.camera_anchor;
+        if p.camera_anchor_ignore_x && !p.camera_anchor_ignore_y {
+            vector.y += (anchor.y - vector.y) * lerp.y;
+        } else if !p.camera_anchor_ignore_x && p.camera_anchor_ignore_y {
+            vector.x += (anchor.x - vector.x) * lerp.x;
+        } else {
+            vector.x += (anchor.x - vector.x) * lerp.x;
+            vector.y += (anchor.y - vector.y) * lerp.y;
+        }
+    }
     Vec2::new(
-        (p.pos.x - 160.0).clamp(bounds.x, (bounds.right() - 320.0).max(bounds.x)),
-        (p.pos.y - 90.0).clamp(bounds.y, (bounds.bottom() - 180.0).max(bounds.y)),
+        vector
+            .x
+            .clamp(bounds.x, (bounds.right() - 320.0).max(bounds.x)),
+        vector
+            .y
+            .clamp(bounds.y, (bounds.bottom() - 180.0).max(bounds.y)),
     )
 }
 
@@ -8605,6 +8642,29 @@ fn step(
         p.freeze_timer = (p.freeze_timer - DT).max(0.0);
         return Ok(());
     }
+    // `Scene.BeforeUpdate` -> `EntityList.UpdateLists` moves an entity queued by
+    // `Scene.Add` during the previous frame into the live entity list. A `Snowball`
+    // spawned by `WindAttackTrigger.OnEnter` inside `Player.Update`'s trigger pass is
+    // therefore not in the scene (and its `PlayerCollider`s are not polled) until this
+    // point of the next unfrozen frame; its own `Update` still runs later this frame
+    // because its depth (-12500) is below the player's.
+    let activation_camera = p.camera;
+    let activation_player = current_player_rect(p, p.pos.x, p.pos.y);
+    for snowball in p.snowballs.iter_mut() {
+        if snowball.pending {
+            snowball.pending = false;
+            snowball.active = true;
+            snowball.collidable = true;
+            // `ResetPosition` runs from `Snowball.Added`, i.e. in this frame's
+            // `EntityList.UpdateLists`: `base.X = level.Camera.Right + 10f; atY = base.Y =
+            // entity.CenterY; sine.Reset();` (`Snowball.cs:52-70`). It therefore reads the
+            // camera left at the end of the trigger frame, not the one the trigger saw.
+            snowball.at_y = activation_player.y + activation_player.height * 0.5;
+            snowball.position = Vec2::new(activation_camera.x + 320.0 + 10.0, snowball.at_y);
+            snowball.reset_timer = 0.0;
+            snowball.sine_counter = 0.0;
+        }
+    }
     // `Scene.BeforeUpdate` runs `EntityList.UpdateLists` before `Scene.Update`.
     // A `RemoveSelf()` queued during the previous frame's update invokes the
     // entity's `Removed(scene)` here; `DashBlock.Removed` calls
@@ -8987,6 +9047,11 @@ fn step(
     if p.state != PlayerState::DreamDash {
         move_axis(p, map, false);
     }
+    // `Player.Update`'s trigger pass (`Player.cs:1863-1882`) runs after the state
+    // callback and the MoveH/MoveV pass and before the camera update and the
+    // `PlayerCollider` pass. `WindAttackTrigger` is a `Trigger`, which is polled
+    // by that pass (not by `interact`'s room-entity loop).
+    update_snowball_triggers(p, map);
     update_camera(p, map);
     // Bumper.Update advances its SineWave and anchor tween and then publishes
     // `Position`. Its `PlayerCollider` is polled by `Player.Update`
@@ -9002,6 +9067,12 @@ fn step(
     }
     advance_refills(p, map);
     interact(p, map, input, lookout_booster_box, &mut room.fling_birds);
+    // Snowball has Depth -12500 (`Snowball.cs:45`), so its own Update (sine bob
+    // plus the 200 px/s leftward drift) runs after `Player.Update` in the same
+    // frame. Its collision therefore uses the position left over from the
+    // previous frame, and the position advances even when the snowball is
+    // off-screen or destroyed (only `Destroy`'s `Collidable=false` disables it).
+    advance_snowballs(p, map);
     // `EntityList.Update` runs in descending depth
     // (`EntityList.CompareDepth = Math.Sign(b.actualDepth - a.actualDepth)`), so `Player` (depth 0)
     // updates before `FlingBird` (`Depth = -1`, `FlingBird.cs:55`). The trigger frame's
@@ -13185,6 +13256,126 @@ fn interact(
                 p.wind_target = entity.direction;
             }
             _ => {}
+        }
+    }
+    // Dynamic `Snowball` actors spawned by the room's `windAttackTrigger`s. Their two
+    // `PlayerCollider`s were added after the room entities, so they poll in that order.
+    let hurt = current_player_hurt_rect(p);
+    for snowball_index in 0..p.snowballs.len() {
+        if !p.snowballs[snowball_index].active || !p.snowballs[snowball_index].collidable {
+            continue;
+        }
+        let snowball_position = p.snowballs[snowball_index].position;
+        // `Snowball` constructor (`Snowball.cs:47-50`): `Collider = new Hitbox(12f, 9f, -5f, -2f)`
+        // with the default `PlayerCollider(OnPlayer)`; `bounceCollider = new Hitbox(16f, 6f, -6f, -8f)`
+        // used by `PlayerCollider(OnPlayerBounce, bounceCollider)`.
+        let main = Rect::new(
+            snowball_position.x - 5.0,
+            snowball_position.y - 2.0,
+            12.0,
+            9.0,
+        );
+        if main.intersects(hurt) {
+            // `Snowball.OnPlayer`: `player.Die(new Vector2(-1f, 0f)); Destroy();`
+            p.dead = true;
+            p.speed = Vec2::default();
+            p.death_freeze_pending = true;
+            p.respawn_frames = 95;
+            p.snowballs[snowball_index].collidable = false;
+            return;
+        }
+        let bounce_rect = Rect::new(
+            snowball_position.x - 6.0,
+            snowball_position.y - 8.0,
+            16.0,
+            6.0,
+        );
+        if bounce_rect.intersects(hurt) {
+            // `Snowball.OnPlayerBounce` (`Snowball.cs:79-86`): only when the main collider is
+            // not also touching (`!CollideCheck(player)`), then
+            // `Celeste.Freeze(0.1f); player.Bounce(base.Top - 2f); Destroy();`.
+            if p.freeze_timer < 0.1 {
+                p.freeze_timer = 0.1;
+            }
+            bounce_truncated(p, map, snowball_position.y - 4.0);
+            p.snowballs[snowball_index].collidable = false;
+        }
+    }
+}
+
+/// `Player.Update`'s `Trigger` pass (`Player.cs:1863-1882`) for the room's
+/// `windAttackTrigger`s: `Trigger.Collider` is `Hitbox(data.Width, data.Height)` and is tested
+/// with the player's live collider (`CollideCheck(entity)`). `WindAttackTrigger.OnEnter`
+/// (`WindAttackTrigger.cs:13-21`) adds a `Snowball` when the scene has none, then `RemoveSelf()`.
+fn update_snowball_triggers(p: &mut PlayerSnapshot, map: &Map) {
+    if p.snowball_triggered || map.wind_attack_triggers.is_empty() {
+        return;
+    }
+    let player = current_player_rect(p, p.pos.x, p.pos.y);
+    if !map.wind_attack_triggers.iter().any(|rect| rect.intersects(player)) {
+        return;
+    }
+    p.snowball_triggered = true;
+    if p.snowballs.iter().any(|snowball| snowball.active || snowball.pending) {
+        return;
+    }
+    // `new Snowball()` is queued by `Scene.Add` during this trigger pass; its `Added` ->
+    // `ResetPosition` runs in the next frame's `EntityList.UpdateLists` (see the pending
+    // activation at the top of `step`). The trigger only records the pending entity.
+    p.snowballs.push(crate::SnowballState {
+        active: false,
+        pending: true,
+        collidable: true,
+        position: Vec2::default(),
+        at_y: 0.0,
+        reset_timer: 0.0,
+        sine_counter: 0.0,
+    });
+}
+
+/// `Snowball.Update` (`Snowball.cs:88-110`) plus its `SineWave(0.5f)` component update. The
+/// snowball has depth -12500 (`Snowball.cs:45`), so it runs after `Player.Update` in a frame;
+/// the player-side bounce therefore reads last frame's position. `Destroy()` only clears
+/// `Collidable`, so the motion and the off-screen respawn timer keep running.
+fn advance_snowballs(p: &mut PlayerSnapshot, map: &Map) {
+    if p.snowballs.is_empty() {
+        return;
+    }
+    let dt = p.frame_delta_time;
+    let bounds = p.current_room_bounds.unwrap_or(map.bounds);
+    let cam_left = p.camera.x;
+    let cam_right = p.camera.x + 320.0;
+    let player = current_player_rect(p, p.pos.x, p.pos.y);
+    let player_center_y = player.y + player.height * 0.5;
+    let player_right = player.right();
+    let wrap = std::f32::consts::TAU * 4.0;
+    for snowball in p.snowballs.iter_mut() {
+        if snowball.pending || !snowball.active {
+            continue;
+        }
+        // `Monocle.SineWave.Update`: `Counter += (float)Math.PI * 2f * Frequency * Rate * dt`
+        // with the property setter wrapping at 8π and recomputing `Value = sin(Counter)`.
+        let step = std::f32::consts::PI * 2.0 * 0.5 * 1.0 * dt;
+        snowball.sine_counter = (snowball.sine_counter + step + wrap) % wrap;
+        let value = snowball.sine_counter.sin();
+        // `base.X -= 200f * Engine.DeltaTime; base.Y = atY + 4f * sine.Value;`
+        snowball.position.x -= 200.0 * dt;
+        snowball.position.y = snowball.at_y + 4.0 * value;
+        if snowball.position.x < cam_left - 60.0 {
+            snowball.reset_timer += dt;
+            if snowball.reset_timer >= 0.8 {
+                // `ResetPosition`: respawn only while `entity.Right < level.Bounds.Right - 64`.
+                if player_right < bounds.right() - 64.0 {
+                    snowball.collidable = true;
+                    snowball.reset_timer = 0.0;
+                    snowball.position.x = cam_right + 10.0;
+                    snowball.at_y = player_center_y;
+                    snowball.position.y = player_center_y;
+                    snowball.sine_counter = 0.0;
+                } else {
+                    snowball.reset_timer = 0.05;
+                }
+            }
         }
     }
 }
@@ -26881,5 +27072,87 @@ mod tests {
         assert_eq!(bird.position, Vec2::new(260.0, 100.0));
         assert_eq!(bird.segment_index, 1);
         assert_eq!(bird.state, FLING_BIRD_WAIT);
+    }
+
+    #[test]
+    fn wind_attack_trigger_spawns_a_pending_snowball_once() {
+        let map = Map {
+            bounds: Rect::new(0.0, 0.0, 320.0, 180.0),
+            wind_attack_triggers: vec![Rect::new(40.0, 0.0, 16.0, 180.0)],
+            ..Map::default()
+        };
+        let mut p = PlayerSnapshot {
+            pos: Vec2::new(56.0, 100.0),
+            speed: Vec2::new(0.0, 10.0),
+            on_ground: false,
+            state: PlayerState::Normal,
+            ..PlayerSnapshot::default()
+        };
+        p.camera = Vec2::new(16.0, 0.0);
+        update_snowball_triggers(&mut p, &map);
+        assert!(p.snowball_triggered);
+        assert_eq!(p.snowballs.len(), 1);
+        assert!(p.snowballs[0].pending);
+        assert!(!p.snowballs[0].active);
+        // The trigger removes itself after OnEnter; a room load never spawns a second Snowball.
+        p.snowballs[0].pending = false;
+        p.snowballs[0].active = true;
+        update_snowball_triggers(&mut p, &map);
+        assert_eq!(p.snowballs.len(), 1);
+    }
+
+    #[test]
+    fn snowball_top_bounce_refills_dash_and_freezes_the_engine() {
+        let map = Map {
+            bounds: Rect::new(0.0, 0.0, 320.0, 180.0),
+            ..Map::default()
+        };
+        // Position (80, 85): bounce hitbox (16x6 at -6,-8) spans x 74..90, y 77..83 and
+        // overlaps the player's hurtbox (76..84, 69..78), while the main 12x9 hitbox
+        // (75..87, 83..92) does not - so this is `OnPlayerBounce`, not the lethal `OnPlayer`.
+        let mut p = PlayerSnapshot {
+            pos: Vec2::new(80.0, 80.0),
+            speed: Vec2::new(240.0, 25.0),
+            state: PlayerState::Dash,
+            dashes: 0,
+            stamina: 40.0,
+            ..PlayerSnapshot::default()
+        };
+        p.snowballs.push(crate::SnowballState {
+            active: true,
+            pending: false,
+            collidable: true,
+            position: Vec2::new(80.0, 85.0),
+            at_y: 85.0,
+            reset_timer: 0.0,
+            sine_counter: 0.0,
+        });
+        interact(&mut p, &map, InputState::default(), None, &mut []);
+        assert_eq!(p.state, PlayerState::Normal);
+        // Bounce(base.Top - 2f) = (85 - 2) - 2 = 81: MoveVExact((int)(81 - 80)) moves one
+        // pixel down, and `Destroy()` clears only Collidable.
+        assert_eq!(p.pos, Vec2::new(80.0, 81.0));
+        assert_eq!(p.speed, Vec2::new(240.0, -140.0));
+        assert_eq!(p.dashes, 1);
+        assert_eq!(p.stamina, 110.0);
+        assert_eq!(p.freeze_timer, 0.1);
+        assert!(p.auto_jump);
+        assert_eq!(p.auto_jump_timer, 0.1);
+        assert!(!p.snowballs[0].collidable);
+        assert!(p.snowballs[0].active);
+    }
+
+    #[test]
+    fn camera_target_includes_level_camera_offset() {
+        let map = Map {
+            bounds: Rect::new(0.0, 0.0, 1000.0, 300.0),
+            camera_offset: Vec2::new(72.0, 0.0),
+            ..Map::default()
+        };
+        let p = PlayerSnapshot {
+            pos: Vec2::new(500.0, 200.0),
+            ..PlayerSnapshot::default()
+        };
+        assert_eq!(camera_target(&p, &map), Vec2::new(412.0, 110.0));
     }
 }
