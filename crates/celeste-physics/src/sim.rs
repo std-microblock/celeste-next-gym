@@ -1980,6 +1980,10 @@ struct SwitchGateState {
     /// 0.1 s beat, 4 the 2 s `Ease.CubeOut` slide, 5 the closing 1.8 s, 6 finished.
     phase: u8,
     timer: f32,
+    /// `Platform.movementCounter` (`Platform.cs:11`): `MoveToX`/`MoveToY` accumulate the
+    /// fractional displacement here and commit it with `round_ties_even`, and `LiftSpeed`
+    /// records the fractional request divided by `Engine.DeltaTime` (`:167`, `:198`).
+    remainder: Vec2,
 }
 
 /// One `TouchSwitch`'s `Switch` component: `Switch(groundReset: false)`, so it never deactivates.
@@ -2048,6 +2052,7 @@ fn initialize_room_coroutines(map: &mut Map) -> RoomCoroutineState {
                 target,
                 phase: 0,
                 timer: 0.0,
+                remainder: Vec2::default(),
             }
         })
         .collect();
@@ -2175,28 +2180,42 @@ fn advance_switch_gates(
                 state.switch_gates[index].timer = 0.0;
             }
             4 => {
-                state.switch_gates[index].timer += dt;
-                let t = (state.switch_gates[index].timer / SWITCH_GATE_SLIDE).min(1.0);
+                let mut gate = state.switch_gates[index];
+                gate.timer += dt;
+                let t = (gate.timer / SWITCH_GATE_SLIDE).min(1.0);
                 let eased = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
-                if let Some(entity) = map.entities.get_mut(gate.entity_index) {
-                    // `Platform.MoveTo(position)` (`Platform.cs:241-245`) calls `MoveToX`/`MoveToY`
-                    // -> `MoveH(x - ExactPosition.X)` (`Platform.cs:150-170`): the fractional delta
-                    // goes through `Platform.movementCounter` and is committed with
-                    // `(int)Math.Round(counter)` (banker's rounding), the counter keeping the
-                    // remainder. Since `ExactPosition = Position + movementCounter`, each axis
-                    // lands on `Round(desired - Position)` - i.e. the interpolated target rounded
-                    // ties-to-even, NOT truncated toward zero.
-                    let x_target = gate.start.x + (gate.target.x - gate.start.x) * eased;
-                    let y_target = gate.start.y + (gate.target.y - gate.start.y) * eased;
-                    let move_x = (x_target - entity.bounds.x).round_ties_even();
-                    let move_y = (y_target - entity.bounds.y).round_ties_even();
-                    entity.bounds.x += move_x;
-                    entity.bounds.y += move_y;
-                }
+                // `SwitchGate.Sequence`'s tween callback calls `MoveTo(Vector2.Lerp(start, node,
+                // t.Eased))` (`SwitchGate.cs:127`), i.e. `Platform.MoveToX` then `MoveToY`
+                // (`Platform.cs:221-251`): each axis goes through `MoveH`/`MoveV`, which
+                // accumulate the fractional delta in `movementCounter`, publish `LiftSpeed` as the
+                // fractional request over `Engine.DeltaTime`, and commit `MoveHExact`/`MoveVExact`
+                // (`Solid.cs:68-...`): riders are carried and an overlapping player is pushed with
+                // the requested `LiftSpeed` recorded. Modelled with `move_runtime_solid_exact` so
+                // the player standing on the sliding gate travels with it.
+                let x_target = gate.start.x + (gate.target.x - gate.start.x) * eased;
+                let y_target = gate.start.y + (gate.target.y - gate.start.y) * eased;
+                let env = solid_collision_env(map, gate.entity_index);
+                let entity = &mut map.entities[gate.entity_index];
+                let mut lift = Vec2::default();
+                let exact_x = entity.bounds.x + gate.remainder.x;
+                let move_h = x_target - exact_x;
+                lift.x = move_h / dt;
+                gate.remainder.x += move_h;
+                let whole_x = gate.remainder.x.round_ties_even();
+                gate.remainder.x -= whole_x;
+                move_runtime_solid_exact(p, &mut entity.bounds, &env, true, whole_x, lift);
+                let exact_y = entity.bounds.y + gate.remainder.y;
+                let move_v = y_target - exact_y;
+                lift.y = move_v / dt;
+                gate.remainder.y += move_v;
+                let whole_y = gate.remainder.y.round_ties_even();
+                gate.remainder.y -= whole_y;
+                move_runtime_solid_exact(p, &mut entity.bounds, &env, false, whole_y, lift);
                 if t >= 1.0 {
-                    state.switch_gates[index].phase = 5;
-                    state.switch_gates[index].timer = SWITCH_GATE_SETTLE;
+                    gate.phase = 5;
+                    gate.timer = SWITCH_GATE_SETTLE;
                 }
+                state.switch_gates[index] = gate;
             }
             5 => {
                 state.switch_gates[index].timer -= dt;
