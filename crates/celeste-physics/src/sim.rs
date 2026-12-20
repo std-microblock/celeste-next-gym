@@ -1894,6 +1894,8 @@ struct RoomCoroutineState {
     fling_birds: Vec<FlingBirdState>,
     /// Per-`SwapBlock` (`swapBlock`) runtime state, in map entity order.
     swap_blocks: Vec<SwapBlockState>,
+    /// Per-`SinkingPlatform` (`sinkingPlatform`) runtime state, in map entity order.
+    sinking_platforms: Vec<SinkingPlatformState>,
 }
 
 /// `FloatySpaceBlock.sinkTimer = 0.3f` (`FloatySpaceBlock.cs:247`): a rider re-arms the sink each
@@ -1999,6 +2001,22 @@ struct SwitchGateState {
     remainder: Vec2,
 }
 
+/// One `Celeste.SinkingPlatform` (`sinkingPlatform`, decoded as `EntityKind::JumpThru`):
+/// a wooden `JumpThru` that sinks while the player rides it and floats back to `startY`
+/// when nobody does.
+#[derive(Clone, Copy)]
+struct SinkingPlatformState {
+    entity_index: usize,
+    /// `startY` (`SinkingPlatform.cs:11`).
+    start_y: f32,
+    /// `speed` (`:9`).
+    speed: f32,
+    /// `riseTimer` (`:13`).
+    rise_timer: f32,
+    /// `Platform.movementCounter.Y` (`Platform.cs:11`).
+    remainder_y: f32,
+}
+
 /// One `TouchSwitch`'s `Switch` component: `Switch(groundReset: false)`, so it never deactivates.
 #[derive(Clone, Copy)]
 struct TouchSwitchState {
@@ -2079,6 +2097,19 @@ fn initialize_room_coroutines(map: &mut Map) -> RoomCoroutineState {
             activated: false,
         })
         .collect();
+    let sinking_platforms = map
+        .entities
+        .iter()
+        .enumerate()
+        .filter(|(_, entity)| entity.name == "sinkingPlatform")
+        .map(|(entity_index, entity)| SinkingPlatformState {
+            entity_index,
+            start_y: entity.bounds.y,
+            speed: 0.0,
+            rise_timer: 0.0,
+            remainder_y: 0.0,
+        })
+        .collect();
     RoomCoroutineState {
         crumble_blocks,
         floaty_blocks,
@@ -2087,6 +2118,7 @@ fn initialize_room_coroutines(map: &mut Map) -> RoomCoroutineState {
         touch_switches,
         switches_on: false,
         fling_birds: Vec::new(),
+        sinking_platforms,
     }
 }
 
@@ -4253,6 +4285,94 @@ fn advance_clouds(p: &mut PlayerSnapshot, map: &mut Map) {
             entity.bounds.y = PARKED_ENTITY_POSITION;
         }
         p.clouds[cloud_index] = state;
+    }
+}
+
+/// `Player.IsRiding(JumpThru)` (`Player.cs:3033-3044`): `StDreamDash` never rides, and outside
+/// `StClimb` a player whose `Speed.Y < 0` (rising through the platform) does not ride either —
+/// the geometric `Actor.IsRiding(JumpThru)` is only consulted for `Speed.Y >= 0`.
+fn player_is_riding_jump_thru(p: &PlayerSnapshot, bounds: Rect) -> bool {
+    if p.state == PlayerState::DreamDash {
+        return false;
+    }
+    if p.state != PlayerState::Climb && p.speed.y < 0.0 {
+        return false;
+    }
+    player_riding_jump_thru(p, bounds)
+}
+
+/// `JumpThru.MoveVExact` (`JumpThru.cs:95-148`) as used by `SinkingPlatform`/`MovingPlatform`:
+/// riders are carried with the platform (`Collidable = false` during the actor's move) and get
+/// `LiftSpeed = Platform.LiftSpeed`; a rising platform also pushes an actor it enters from below.
+fn move_sinking_platform_v(
+    p: &mut PlayerSnapshot,
+    entity: &mut crate::Entity,
+    state: &mut SinkingPlatformState,
+    amount: f32,
+    lift_y: f32,
+) {
+    let riding = player_is_riding_jump_thru(p, entity.bounds);
+    state.remainder_y += amount;
+    let move_y = state.remainder_y.round_ties_even();
+    state.remainder_y -= move_y;
+    if move_y == 0.0 {
+        return;
+    }
+    let previous_bounds = entity.bounds;
+    if !riding && move_y < 0.0 {
+        let player = current_player_rect(p, p.pos.x, p.pos.y);
+        let destination = Rect::new(
+            previous_bounds.x,
+            previous_bounds.y + move_y,
+            previous_bounds.width,
+            previous_bounds.height,
+        );
+        if destination.intersects(player) && !previous_bounds.intersects(player) {
+            p.pos.y += previous_bounds.y + move_y - player.bottom();
+            set_lift_speed(p, Vec2::new(0.0, lift_y));
+        }
+    }
+    entity.bounds.y += move_y;
+    if riding {
+        p.pos.y += move_y;
+        set_lift_speed(p, Vec2::new(0.0, lift_y));
+    }
+}
+
+/// `SinkingPlatform.Update` (`SinkingPlatform.cs:76-138`), one frame at a time. The platform is
+/// decoded as `EntityKind::JumpThru` (its runtime collider is a plain JumpThru) but keeps its own
+/// `speed`/`riseTimer`/`startY` and the `Platform.movementCounter` used by `MoveV`.
+fn advance_sinking_platforms(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    states: &mut [SinkingPlatformState],
+) {
+    let dt = p.frame_delta_time;
+    for state in states.iter_mut() {
+        let Some(entity) = map.entities.get_mut(state.entity_index) else {
+            continue;
+        };
+        let rider = player_is_riding_jump_thru(p, entity.bounds);
+        if rider {
+            state.rise_timer = 0.1;
+            let target = if p.ducking { 60.0 } else { 30.0 };
+            state.speed = approach(state.speed, target, 400.0 * dt);
+        } else if state.rise_timer > 0.0 {
+            state.rise_timer -= dt;
+            state.speed = approach(state.speed, 45.0, 600.0 * dt);
+        } else {
+            state.speed = approach(state.speed, -50.0, 400.0 * dt);
+        }
+        let exact_y = entity.bounds.y + state.remainder_y;
+        if state.speed > 0.0 {
+            let amount = state.speed * dt;
+            let lift_y = if dt != 0.0 { amount / dt } else { 0.0 };
+            move_sinking_platform_v(p, entity, state, amount, lift_y);
+        } else if state.speed < 0.0 && exact_y > state.start_y {
+            let amount = approach(exact_y, state.start_y, (-state.speed) * dt) - exact_y;
+            let lift_y = if dt != 0.0 { amount / dt } else { 0.0 };
+            move_sinking_platform_v(p, entity, state, amount, lift_y);
+        }
     }
 }
 
@@ -8711,6 +8831,9 @@ fn step(
     }
     p.scene_time_active += raw_delta_time;
     advance_moving_solids(p, map, attachments);
+    // `SinkingPlatform : JumpThru` sets `Depth = 1` (`SinkingPlatform.cs:15`), ahead of the
+    // depth-0 Player, so its sink/rise step and rider carry happen before `Player.Update`.
+    advance_sinking_platforms(p, map, &mut room.sinking_platforms);
     // InvisibleBarrier has TransitionUpdate and room entities update before
     // Player on an ordinary frame. Its only active Update is therefore run
     // before either Player.Update or the transition coroutine moves Player.
@@ -14087,6 +14210,9 @@ fn load_transition_room(
     let destination_coroutines = initialize_room_coroutines(map);
     room_state.switch_gates = destination_coroutines.switch_gates;
     room_state.touch_switches = destination_coroutines.touch_switches;
+    // A `SinkingPlatform`'s entity index and its speed/riseTimer/startY state belong to the
+    // destination room's own entity list and Awake position, like the gates above.
+    room_state.sinking_platforms = destination_coroutines.sinking_platforms;
     // `FlingBird.Awake` runs with the destination room's own entity list, and its merge/cull depends
     // on the player's position at load, so the carrier state is rebuilt here too.
     initialize_fling_birds(p, map, room_state);
@@ -19641,6 +19767,7 @@ mod tests {
                 switches_on: false,
                 fling_birds: Vec::new(),
                 swap_blocks: Vec::new(),
+                sinking_platforms: Vec::new(),
             },
         );
         assert!(!player.invisible_barriers[0].initialized);
@@ -19660,6 +19787,7 @@ mod tests {
                 switches_on: false,
                 fling_birds: Vec::new(),
                 swap_blocks: Vec::new(),
+                sinking_platforms: Vec::new(),
             },
         )
         .unwrap();
@@ -20475,6 +20603,7 @@ mod tests {
                 switches_on: false,
                 fling_birds: Vec::new(),
                 swap_blocks: Vec::new(),
+                sinking_platforms: Vec::new(),
             },
         )
         .unwrap();
@@ -20507,6 +20636,7 @@ mod tests {
                 switches_on: false,
                 fling_birds: Vec::new(),
                 swap_blocks: Vec::new(),
+                sinking_platforms: Vec::new(),
             },
         )
         .unwrap();
@@ -23919,6 +24049,7 @@ mod tests {
                 switches_on: false,
                 fling_birds: Vec::new(),
                 swap_blocks: Vec::new(),
+                sinking_platforms: Vec::new(),
             },
         );
 
@@ -23946,6 +24077,7 @@ mod tests {
                 switches_on: false,
                 fling_birds: Vec::new(),
                 swap_blocks: Vec::new(),
+                sinking_platforms: Vec::new(),
             },
         )
         .unwrap();
@@ -24264,6 +24396,7 @@ mod tests {
         switches_on: false,
         fling_birds: Vec::new(),
         swap_blocks: Vec::new(),
+        sinking_platforms: Vec::new(),
     };
         begin_transition(
             &mut p,
@@ -27184,5 +27317,70 @@ mod tests {
             ..PlayerSnapshot::default()
         };
         assert_eq!(camera_target(&p, &map), Vec2::new(412.0, 110.0));
+    }
+
+    /// `SinkingPlatform.Update` (`SinkingPlatform.cs:76-138`): a standing/falling player
+    /// (`Player.IsRiding(JumpThru)` requires `Speed.Y >= 0`, `Player.cs:3033-3044`) is carried
+    /// once the accumulated `speed * dt` reaches a whole pixel and gets `LiftSpeed = move / dt`;
+    /// a player rising through the platform is not a rider, so it neither sinks nor carries.
+    #[test]
+    fn sinking_platform_carries_a_rider_only_when_not_rising() {
+        let sinking_entity = || crate::Entity {
+            kind: EntityKind::JumpThru,
+            bounds: Rect::new(120.0, 100.0, 32.0, 5.0),
+            direction: Vec2::default(),
+            shielded: false,
+            single_use: false,
+            nodes: vec![],
+            name: "sinkingPlatform".to_owned(),
+        };
+        let mut map = Map {
+            bounds: Rect::new(0.0, 0.0, 320.0, 176.0),
+            solids: vec![Rect::new(0.0, 168.0, 320.0, 8.0)],
+            ..Map::default()
+        };
+        map.entities.push(sinking_entity());
+        let mut p = PlayerSnapshot {
+            state: PlayerState::Normal,
+            pos: Vec2::new(136.0, 100.0),
+            frame_delta_time: DT,
+            ..PlayerSnapshot::default()
+        };
+        let mut room = initialize_room_coroutines(&mut map);
+        assert_eq!(room.sinking_platforms.len(), 1);
+        for _ in 0..3 {
+            advance_sinking_platforms(&mut p, &mut map, &mut room.sinking_platforms);
+        }
+        assert_eq!(
+            map.entities[0].bounds.y, 101.0,
+            "third frame crosses the rounding boundary"
+        );
+        assert_eq!(p.pos.y, 101.0, "the rider is carried down with the platform");
+        assert!(
+            (p.current_lift_speed.y - 20.0).abs() < 0.01,
+            "LiftSpeed is the fractional move divided by dt"
+        );
+        assert_eq!(p.lift_speed_timer, 0.16);
+
+        let mut rising_map = Map {
+            bounds: Rect::new(0.0, 0.0, 320.0, 176.0),
+            solids: vec![Rect::new(0.0, 168.0, 320.0, 8.0)],
+            ..Map::default()
+        };
+        rising_map.entities.push(sinking_entity());
+        let mut rising = PlayerSnapshot {
+            state: PlayerState::Normal,
+            pos: Vec2::new(136.0, 100.0),
+            speed: Vec2::new(0.0, -40.0),
+            frame_delta_time: DT,
+            ..PlayerSnapshot::default()
+        };
+        let mut rising_room = initialize_room_coroutines(&mut rising_map);
+        for _ in 0..6 {
+            advance_sinking_platforms(&mut rising, &mut rising_map, &mut rising_room.sinking_platforms);
+        }
+        assert_eq!(rising_map.entities[0].bounds.y, 100.0);
+        assert_eq!(rising.pos.y, 100.0);
+        assert_eq!(rising_room.sinking_platforms[0].rise_timer, 0.0);
     }
 }
