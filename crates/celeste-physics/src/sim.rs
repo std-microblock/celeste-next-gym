@@ -8641,7 +8641,14 @@ fn normal_update(p: &mut PlayerSnapshot, input: InputState, map: &Map, was_on_gr
     };
     let move_x = p.move_x;
     if p.ducking && p.on_ground {
-        p.speed.x = approach(p.speed.x, 0.0, DUCK_FRICTION * p.frame_delta_time);
+        // `Player.NormalUpdate` carries Everest's MonoMod `[PatchPlayerApproachMaxMove]`
+        // attribute: the `maxMove` argument of every `Calc.Approach` call in the method is
+        // computed in double precision and narrowed once to float. See `approach_max_move`.
+        p.speed.x = approach(
+            p.speed.x,
+            0.0,
+            approach_max_move(DUCK_FRICTION as f64 * p.frame_delta_time as f64),
+        );
     } else {
         let max_run = if p.holding_theo.is_some() {
             70.0
@@ -8661,15 +8668,15 @@ fn normal_update(p: &mut PlayerSnapshot, input: InputState, map: &Map, was_on_gr
         let same_direction_over_max = move_x != 0
             && p.speed.x.abs() > max_run
             && p.speed.x.signum() == (move_x as f32).signum();
+        let run_step = if same_direction_over_max {
+            RUN_REDUCE
+        } else {
+            RUN_ACCEL
+        };
         p.speed.x = approach(
             p.speed.x,
             target,
-            if same_direction_over_max {
-                RUN_REDUCE
-            } else {
-                RUN_ACCEL
-            } * mult
-                * p.frame_delta_time,
+            approach_max_move(run_step as f64 * mult as f64 * p.frame_delta_time as f64),
         );
     }
     if move_x != 0 {
@@ -8713,7 +8720,7 @@ fn normal_update(p: &mut PlayerSnapshot, input: InputState, map: &Map, was_on_gr
     p.max_fall = approach(
         p.max_fall,
         target_max_fall,
-        FAST_MAX_ACCEL * p.frame_delta_time,
+        approach_max_move(FAST_MAX_ACCEL as f64 * p.frame_delta_time as f64),
     );
     let mut fall_target = p.max_fall;
     // Player.cs:3742-3748. `NormalUpdate`'s `!onGround` block mirrors the down
@@ -8776,7 +8783,7 @@ fn normal_update(p: &mut PlayerSnapshot, input: InputState, map: &Map, was_on_gr
         p.speed.y = approach(
             p.speed.y,
             fall_target,
-            GRAVITY * gravity_mult * p.frame_delta_time,
+            approach_max_move(GRAVITY as f64 * gravity_mult as f64 * p.frame_delta_time as f64),
         );
     }
     if p.var_jump_timer > 0.0 {
@@ -11619,6 +11626,9 @@ fn move_axis_amount_inner(
                         p.wall_speed_retention_timer = 0.06;
                     }
                     p.speed.x = 0.0;
+                    // `Player.OnCollideH` (`Player.cs:3219-3221`) also ends the dash-attack window
+                    // for a plain dash, not only for StRedDash's HitSquash transition below.
+                    p.dash_attack_timer = 0.0;
                 }
                 p.movement_remainder.x = 0.0;
                 if p.state == PlayerState::RedDash {
@@ -11742,6 +11752,12 @@ fn move_axis_amount_inner(
                     }
                 } else {
                     p.speed.y = 0.0;
+                    if sign < 0 {
+                        // `Player.OnCollideV`'s rising (ceiling) branch (`Player.cs:3406-3408`):
+                        // `dashAttackTimer = 0f; gliderBoostTimer = 0f; Speed.Y = 0f;`. The falling
+                        // (landing) branch above has no such timer reset.
+                        p.dash_attack_timer = 0.0;
+                    }
                 }
                 p.movement_remainder.y = 0.0;
                 if p.state == PlayerState::RedDash {
@@ -13459,6 +13475,36 @@ fn approach(value: f32, target: f32, max_move: f32) -> f32 {
     } else {
         (value - max_move).max(target)
     }
+}
+
+/// The `maxMove` argument of `Player.NormalUpdate`'s `Calc.Approach` calls, narrowed the way
+/// the shipped game computes it.
+///
+/// `Player.NormalUpdate` in `Celeste.dll` is tagged with Everest's MonoMod
+/// `MonoMod.PatchPlayerApproachMaxMoveAttribute` ("fix float jank when calculating
+/// Calc.ApproachTo maxMove values"). Its IL widens the constant and the multiplier to double
+/// before multiplying (`ldc.r4 1000; conv.r8; ldloc num2; conv.r8; mul; call get_DeltaTime;
+/// mul`), so the product is rounded to float once, at the end. That differs from the plain
+/// `float * float * float` the decompiled `Player.cs` text suggests: with `dt = 0x3c88889a`
+/// and the air multiplier `0.65f`, single precision gives `10.833355` per frame where the
+/// game's double product narrows to `10.833354`. That one-ULP difference accumulates through
+/// a whole run-acceleration ramp and drifts `movementCounter` (measured: `LostLevels|0|g-06`
+/// offset 41 begins with gameCounter.x - simCounter.x = 1e-5 after an air deceleration ramp;
+/// a scan of 1217 trace deceleration steps matched the double-rounded product every time and
+/// the single-precision product never).
+///
+/// This is unrelated to the FNA `Calc.Approach(Vector2, Vector2, float)` double math used by
+/// `approach_vector`: here the multiplication that builds *maxMove* is what is widened, not the
+/// vector approach itself (`approach(..)` below is the scalar `Calc.Approach(float,float,float)`,
+/// which is plain single precision in the shipped FNA build).
+///
+/// The same attribute is on `DummyUpdate`, `DummyWalkTo` and `DummyWalkToExact`; of their
+/// `Calc.Approach` calls only ones with a non-power-of-two multiplier can differ from the
+/// single-precision product, and their multipliers are exact halves, so only NormalUpdate
+/// needs the widened multiplication.
+#[inline]
+fn approach_max_move(product_in_double: f64) -> f32 {
+    product_in_double as f32
 }
 
 /// `Math.Sign(float)` from the BCL: -1, 0 or +1.
@@ -17573,7 +17619,7 @@ mod tests {
         let one = [InputState::default(); 1];
         assert_eq!(
             simulate(falling(true), &one, &map, 1).unwrap().speed.y,
-            GRAVITY * SPACE_PHYSICS_MULT * DT
+            approach_max_move(GRAVITY as f64 * SPACE_PHYSICS_MULT as f64 * DT as f64)
         );
         assert_eq!(
             simulate(falling(false), &one, &map, 1).unwrap().speed.y,
@@ -22234,7 +22280,12 @@ mod tests {
         assert!(on_time.states[42].wall_speed_retained > 0.0);
         assert_eq!(on_time.states[42].jump_buffer_timer, 0.0);
         assert_eq!(early.states[42].stamina, 110.0);
-        assert_eq!(early.states[42].speed.x, AIR_MULT * RUN_ACCEL * DT);
+        // Everest's `[PatchPlayerApproachMaxMove]` evaluates `1000f * num2 * DeltaTime` in double
+        // before narrowing to float; `650f * DT` in single precision would be one ULP higher.
+        assert_eq!(
+            early.states[42].speed.x,
+            approach_max_move(RUN_ACCEL as f64 * AIR_MULT as f64 * DT as f64)
+        );
     }
 
     #[test]
