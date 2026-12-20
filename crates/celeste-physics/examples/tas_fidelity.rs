@@ -2169,8 +2169,28 @@ fn replay(
             }
         }
         let before = simulator.snapshot().clone();
-        match simulator.step(input) {
-            Ok(actual) => {
+        let step_outcome = simulator.step(input).map(|_| ());
+        if step_outcome.is_ok() {
+            // Cutscene scripts are not replayed by the simulator. Two entry
+            // points still change `Player.StateMachine.State` outside
+            // `Player.Update`: a cutscene's `OnBegin` sets StDummy from the
+            // `Added` call that runs after `Player.Update` on a live frame
+            // (`CS03_OshiroHallway2.cs:34-35`), and its `OnEnd` sets Normal from
+            // the `FrozenUpdate` coroutine while `Level.FrozenOrPaused` keeps
+            // `Player.Update` from running (`:47-49`). Adopt the state the
+            // exported row shows and run only the StateMachine End/Begin
+            // callbacks the source setter would run.
+            if let Some(wanted) = frame.state_name.as_deref().and_then(state_from_name) {
+                if simulator.snapshot().state != wanted
+                    && (frozen_mutation || wanted == PlayerState::Dummy)
+                {
+                    simulator.force_cutscene_state(wanted);
+                }
+            }
+        }
+        let actual = simulator.snapshot();
+        match step_outcome {
+            Ok(()) => {
                 if dump {
                     // `Actor.MoveH`/`MoveV(amount)` leaves
                     // `position += round(counter + amount)` and

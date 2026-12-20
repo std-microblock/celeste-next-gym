@@ -635,6 +635,56 @@ impl Simulator {
         self.snapshot.freeze_timer = self.snapshot.freeze_timer.max(DT);
     }
 
+    /// Emulate a `StateMachine.State = wanted` assignment made outside
+    /// `Player.Update`: a cutscene entity's `OnBegin` (`player.StateMachine.State
+    /// = 11; Locked = true`, e.g. `CS03_OshiroHallway2.cs:34-35`) on the frame
+    /// its `Added` runs after `Player.Update`, or its `OnEnd`
+    /// (`player.StateMachine.Locked = false; player.StateMachine.State = 0;`,
+    /// e.g. `CS03_OshiroHallway2.cs:47-49`) while the level is frozen.
+    ///
+    /// The `StateMachine.State` setter (`Monocle/StateMachine.cs:32-78`) only
+    /// runs the old state's `End` callback and the new state's `Begin`
+    /// callback; no state `Update` runs. The simulator does not replay the
+    /// cutscene scripts themselves, so the harness hands over the state the
+    /// exported row shows and this performs exactly those callbacks so the
+    /// following live frames resume from the same player fields.
+    pub fn force_cutscene_state(&mut self, wanted: PlayerState) {
+        let old = self.snapshot.state;
+        if old == wanted {
+            return;
+        }
+        match old {
+            PlayerState::Normal => normal_end(&mut self.snapshot),
+            PlayerState::Dash | PlayerState::RedDash => {
+                // DashEnd / RedDashEnd (`Player.cs:4333-4338, 4767-4770`)
+                // call `CallDashEvents` when the dash state is left. With no
+                // booster the room's DashListeners (SwapBlocks) observe the
+                // dash; a booster that was already published keeps its guard.
+                if !self.snapshot.dash_events_called {
+                    self.snapshot.dash_events_called = true;
+                    if !self.snapshot.booster_boosting {
+                        notify_swap_blocks_dash(&mut self.room);
+                    }
+                }
+            }
+            PlayerState::Climb => {
+                // ClimbEnd (`Player.cs:3911-3924`).
+                self.snapshot.wall_speed_retention_timer = 0.0;
+            }
+            _ => {}
+        }
+        match wanted {
+            PlayerState::Normal => enter_normal(&mut self.snapshot),
+            PlayerState::Dummy => {
+                // DummyBegin (`Player.cs:5680-5685`).
+                self.snapshot.state = PlayerState::Dummy;
+                self.snapshot.dummy_moving = false;
+                self.snapshot.dummy_gravity = true;
+            }
+            other => self.snapshot.state = other,
+        }
+    }
+
     /// A replayed row whose `Level.Transitioning` is true (`Level.cs:221`).
     ///
     /// While a room transition runs, `Level.Update` takes the `Transitioning` branch
@@ -6234,6 +6284,11 @@ fn release_theo(p: &mut PlayerSnapshot, input: InputState) {
         theo.speed = Vec2::new(facing * 200.0, -80.0);
         p.speed.x -= facing * 80.0;
     }
+    // `TheoCrystal.OnRelease` (`TheoCrystal.cs:444-456`): a non-zero release
+    // speed also arms its own no-gravity window.
+    if theo.speed != Vec2::default() {
+        theo.no_gravity_timer = 0.1;
+    }
 }
 
 fn glider_body_rect(position: Vec2) -> Rect {
@@ -6949,21 +7004,24 @@ fn hit_theo_spring(theo: &mut crate::TheoCrystalSnapshot, map: &Map) {
         if spring.direction.y < 0.0 && theo.speed.y >= 0.0 {
             theo.speed.x *= 0.5;
             theo.speed.y = -160.0;
-            theo.gravity_timer = 0.15;
+            // `TheoCrystal.HitSpring` (`TheoCrystal.cs:316-321`): sets only
+            // the crystal's own no-gravity window; Holdable.gravityTimer is
+            // untouched here.
+            theo.no_gravity_timer = 0.15;
             return;
         }
         if spring.direction.x > 0.0 && theo.speed.x <= 0.0 {
             theo.position.y = approach(theo.position.y, spring.bounds.y + 13.0, 4.0);
             theo.speed.x = 220.0;
             theo.speed.y = -80.0;
-            theo.gravity_timer = 0.1;
+            theo.no_gravity_timer = 0.1;
             return;
         }
         if spring.direction.x < 0.0 && theo.speed.x >= 0.0 {
             theo.position.y = approach(theo.position.y, spring.bounds.y + 13.0, 4.0);
             theo.speed.x = -220.0;
             theo.speed.y = -80.0;
-            theo.gravity_timer = 0.1;
+            theo.no_gravity_timer = 0.1;
             return;
         }
     }
@@ -6994,23 +7052,46 @@ fn advance_theo_crystals(p: &mut PlayerSnapshot, map: &mut Map) {
             theo.held = false;
             let on_ground = theo_collides(map, Vec2::new(theo.position.x, theo.position.y + 1.0));
             if on_ground {
-                theo.speed.x = approach(theo.speed.x, 0.0, 800.0 * p.frame_delta_time);
+                // `TheoCrystal.Update` (`TheoCrystal.cs:123-126`): resting on a
+                // ledge drifts off it at +/-20 px/s; open floor settles to 0.
+                let target = if !theo_collides(
+                    map,
+                    Vec2::new(theo.position.x + 3.0, theo.position.y + 1.0),
+                ) {
+                    20.0
+                } else if theo_collides(
+                    map,
+                    Vec2::new(theo.position.x - 3.0, theo.position.y + 1.0),
+                ) {
+                    0.0
+                } else {
+                    -20.0
+                };
+                theo.speed.x = approach(theo.speed.x, target, 800.0 * p.frame_delta_time);
             } else if theo.gravity_timer <= 0.0 {
+                // `TheoCrystal.Update` (`TheoCrystal.cs:151-171`):
+                //   num  = 800 (half while |Speed.Y| <= 30)
+                //   num2 = 350 (half while Speed.Y < 0)
+                // Speed.X approaches 0 by num2; then, only if the crystal's
+                // own `noGravityTimer` has run out, Speed.Y approaches 200
+                // by num. `noGravityTimer` itself is only decremented inside
+                // this branch - i.e. after `Holdable.gravityTimer` expired.
                 let gravity = if theo.speed.y.abs() <= 30.0 {
                     400.0
                 } else {
                     800.0
                 };
+                let friction = if theo.speed.y < 0.0 { 175.0 } else { 350.0 };
                 theo.speed.x = approach(
                     theo.speed.x,
                     0.0,
-                    // TheoCrystal's release gravity delay postpones vertical
-                    // acceleration only. Its airborne horizontal damping is
-                    // still the 200 px/s² carry-release curve, including
-                    // after the crystal starts falling back toward the floor.
-                    200.0 * p.frame_delta_time,
+                    friction * p.frame_delta_time,
                 );
-                theo.speed.y = approach(theo.speed.y, 200.0, gravity * p.frame_delta_time);
+                if theo.no_gravity_timer > 0.0 {
+                    theo.no_gravity_timer -= p.frame_delta_time;
+                } else {
+                    theo.speed.y = approach(theo.speed.y, 200.0, gravity * p.frame_delta_time);
+                }
             }
             move_theo_axis(&mut theo, map, true, p.frame_delta_time);
             move_theo_axis(&mut theo, map, false, p.frame_delta_time);
@@ -9057,7 +9138,7 @@ fn step(
         PlayerState::Swim => swim_update(p, input, map),
         PlayerState::Boost => boost_update(p, input, map),
         PlayerState::RedDash => red_dash_update(p, input, map, room),
-        PlayerState::HitSquash => hit_squash_update(p),
+        PlayerState::HitSquash => hit_squash_update(p, input, map),
         PlayerState::Pickup => pickup_update(p, input),
         PlayerState::Launch => launch_update(p, input, map),
         PlayerState::DreamDash => dream_dash_update(p),
@@ -10750,13 +10831,97 @@ fn red_dash_jump(p: &mut PlayerSnapshot, input: InputState, map: &Map) -> bool {
     true
 }
 
-fn hit_squash_update(p: &mut PlayerSnapshot) {
+/// `Player.Jump(bool particles = true, bool playSfx = true)` (`Player.cs:2436-2478`)
+/// without the cosmetic side effects. Used by `HitSquashUpdate`'s grounded
+/// `Input.Jump.Pressed` branch (`Player.cs:4871-4874`).
+fn ground_jump(p: &mut PlayerSnapshot) {
+    p.jump_buffer_timer = 0.0;
+    p.jump_grace_timer = 0.0;
+    p.var_jump_timer = VAR_JUMP_TIME;
+    p.auto_jump = false;
+    p.dash_attack_timer = 0.0;
+    p.wall_slide_timer = WALL_SLIDE_TIME;
+    p.wall_boost_timer = 0.0;
+    p.speed.x += 40.0 * p.move_x as f32;
+    p.speed.y = JUMP_SPEED;
+    add_lift_boost(p);
+    p.var_jump_speed = p.speed.y;
+    let boost = lift_boost(p);
+    p.launched = boost.x * boost.x + boost.y * boost.y >= LAUNCHED_BOOST_CHECK_SPEED_SQ
+        && p.speed.x * p.speed.x + p.speed.y * p.speed.y >= LAUNCHED_SPEED_SQ;
+}
+
+/// `Player.HitSquashUpdate` (`Player.cs:4865-4917`). The full callback reacts
+/// to jump, dash and grab input before the no-move timer is consulted: a jump
+/// press while airborne and off-wall exits to Normal without jumping, a grab
+/// on a climbable wall enters Climb, and a dash starts a dash. The previous
+/// implementation only decayed `state_timer`, so every such input left the
+/// player stuck in StHitSquash until the 0.1 s timer elapsed.
+fn hit_squash_update(p: &mut PlayerSnapshot, input: InputState, map: &mut Map) {
     p.speed.x = approach(p.speed.x, 0.0, 800.0 * p.frame_delta_time);
     p.speed.y = approach(p.speed.y, 0.0, 800.0 * p.frame_delta_time);
+    if input.jump_pressed {
+        if p.on_ground {
+            ground_jump(p);
+        } else if wall_jump_check(p, map, 1) {
+            if p.facing
+                && !holding_holdable(p)
+                && input.grab_held
+                && p.stamina > 0.0
+                && !climb_blocker_check(p, map, 3.0, 0.0)
+            {
+                climb_jump(p, 1);
+            } else {
+                wall_jump(p, -1);
+            }
+        } else if wall_jump_check(p, map, -1) {
+            if !p.facing
+                && !holding_holdable(p)
+                && input.grab_held
+                && p.stamina > 0.0
+                && !climb_blocker_check(p, map, -3.0, 0.0)
+            {
+                climb_jump(p, -1);
+            } else {
+                wall_jump(p, 1);
+            }
+        } else {
+            p.jump_buffer_timer = 0.0;
+        }
+        enter_normal(p);
+        return;
+    }
+    if (input.dash_pressed || input.crouch_dash_pressed)
+        && p.dashes > 0
+        && p.dash_cooldown_timer <= 0.0
+        && !(input.talk_pressed && talk_component_player_over(p, map))
+    {
+        begin_dash(p, input, true, false, map);
+        return;
+    }
+    let facing_dir: i8 = if p.facing { 1 } else { -1 };
+    if input.grab_held && climb_check(p, map, facing_dir, 0.0) {
+        // `return 1` -> ClimbBegin (`Player.cs:3882-3909`).
+        p.auto_jump = false;
+        p.speed.x = 0.0;
+        p.speed.y *= 0.2;
+        p.wall_slide_timer = WALL_SLIDE_TIME;
+        p.climb_no_move_timer = 0.1;
+        p.wall_boost_timer = 0.0;
+        p.last_climb_move = 0;
+        p.state = PlayerState::Climb;
+        for _ in 0..CLIMB_CHECK_DIST as u8 {
+            if map.solid_at(current_player_rect(p, p.pos.x + facing_dir as f32, p.pos.y)) {
+                break;
+            }
+            p.pos.x += facing_dir as f32;
+        }
+        return;
+    }
     if p.state_timer > 0.0 {
         p.state_timer -= p.frame_delta_time;
     } else {
-        p.state = PlayerState::Normal;
+        enter_normal(p);
     }
 }
 
@@ -13128,7 +13293,7 @@ fn interact(
             EntityKind::Booster | EntityKind::RedBooster
                 if !matches!(
                     p.state,
-                    PlayerState::Boost | PlayerState::RedDash | PlayerState::HitSquash
+                    PlayerState::Boost | PlayerState::HitSquash
                 ) && {
                     let target = Vec2::new(
                         entity.bounds.x + entity.bounds.width * 0.5,
@@ -17153,10 +17318,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(floor.theo_crystals[0].speed.y, -160.0);
-        // Airborne Theo keeps the 200 px/s² release curve before the spring
-        // halves its horizontal speed on contact.
-        assert!((floor.theo_crystals[0].speed.x - 38.333_332).abs() < 0.000_1);
-        assert_eq!(floor.theo_crystals[0].gravity_timer, 0.15);
+        // Airborne Theo uses the falling branch's 350 px/s² horizontal damping
+        // (`Speed.Y >= 0`), then the spring halves the resulting speed:
+        // (80 - 350 * dt) * 0.5.
+        assert!((floor.theo_crystals[0].speed.x - 37.083_332).abs() < 0.000_1);
+        assert_eq!(floor.theo_crystals[0].no_gravity_timer, 0.15);
+        assert_eq!(floor.theo_crystals[0].gravity_timer, 0.0);
 
         let mut wall_map = theo_crystal_map();
         wall_map.solids.clear();
@@ -17186,7 +17353,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(wall.theo_crystals[0].speed, Vec2::new(220.0, -80.0));
-        assert_eq!(wall.theo_crystals[0].gravity_timer, 0.1);
+        assert_eq!(wall.theo_crystals[0].no_gravity_timer, 0.1);
+        assert_eq!(wall.theo_crystals[0].gravity_timer, 0.0);
     }
 
     #[test]
@@ -22862,6 +23030,18 @@ mod tests {
                 grab_held: true,
                 ..InputState::default()
             }; 30],
+        );
+        // `TheoCrystal.Update` keeps the thrown crystal at (200, -80) through
+        // both the Holdable 0.1 s gravity delay and its own `noGravityTimer`
+        // (`TheoCrystal.cs:151-171`), so it flies farther right than the old
+        // fixture assumed. Walk after it once it falls to the floor so the
+        // regrab the test exercises is still reachable.
+        inputs.extend(
+            [InputState {
+                move_x: 1,
+                grab_held: true,
+                ..InputState::default()
+            }; 240],
         );
 
         let trace = simulate_trace(initial.clone(), &inputs, &map, inputs.len() as u32).unwrap();

@@ -169,6 +169,11 @@ pub struct TheoCrystalSnapshot {
     pub held: bool,
     pub cannot_hold_timer: f32,
     pub gravity_timer: f32,
+    /// `TheoCrystal.noGravityTimer` (`TheoCrystal.cs:29`): set by `OnRelease`
+    /// (0.1 s) and `HitSpring`. It is only decremented inside the airborne
+    /// `Hold.ShouldHaveGravity` branch, i.e. after `Holdable.gravityTimer`
+    /// has already expired, so the two timers run back to back.
+    pub no_gravity_timer: f32,
     /// TheoCrystal.Die disables pushing and kills the player after failed squish escape.
     pub dead: bool,
 }
