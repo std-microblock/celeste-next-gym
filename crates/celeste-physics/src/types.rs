@@ -646,6 +646,12 @@ pub struct PlayerSnapshot {
     /// Global Monocle freeze remaining. While positive, Engine frames advance
     /// but the scene and player state machine do not update.
     pub freeze_timer: f32,
+    /// `Celeste.Freeze` requested from an entity's deferred `Removed(scene)`
+    /// callback (`EntityList.Remove` only queues the entity; `UpdateLists` runs
+    /// the callback in the next unfrozen frame's `Scene.BeforeUpdate`, after
+    /// that frame's Engine freeze gate). Applied at the start of that scene
+    /// update, so it freezes the frame after.
+    pub pending_removed_freeze_timer: f32,
     /// Engine.TimeRate written by HeartGem. Raw engine-frame time remains DT.
     pub time_rate: f32,
     /// Engine.DeltaTime captured once at the beginning of the current raw
@@ -1032,6 +1038,7 @@ impl Default for PlayerSnapshot {
             bounce_reuse_timer: 0.0,
             pending_bounce_from_y: None,
             pending_floaty_dash: None,
+            pending_removed_freeze_timer: 0.0,
             explode_launch_boost_timer: 0.0,
             explode_launch_boost_speed: 0.0,
             badeline_boost_active: false,

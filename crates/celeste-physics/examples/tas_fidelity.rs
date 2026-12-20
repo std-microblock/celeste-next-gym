@@ -552,8 +552,8 @@ const DERIVED_FIELDS: &[(&str, &str)] = &[
     ("facing", "`p.Facing` (`Facings` enum: -1 Left, 1 Right) compared against the boolean `facing`."),
     ("time_rate", "top-level `timeRate` (`Engine.TimeRate`)."),
     ("player_on_ground_initialized", "set to true; the anchor row is a post-`Player.Update` capture, so the source-private `onGround` is authoritative."),
-    ("max_dashes", "`Player.MaxDashes` -> `PlayerInventory.Dashes` for the segment's `Session.Area.ID` (`AreaData`), tightened by the largest `Dashes` the trace reports in the segment."),
-    ("no_refills", "`PlayerInventory.NoRefills` for the segment's `Session.Area.ID` (`AreaData`)."),
+    ("max_dashes", "`Player.MaxDashes` -> top-level `inventory.Dashes` (`Session.Inventory.Dashes`, `PlayerInventory.cs:22-28`); older rows without `inventory` fall back to `AreaData`'s area table tightened by the largest `Dashes` the trace reports in the segment."),
+    ("no_refills", "`PlayerInventory.NoRefills` -> top-level `inventory.NoRefills` (`Session.Inventory.NoRefills`); older rows without `inventory` fall back to `AreaData`'s area table (area 9 Core is `PlayerInventory.Core`, but a trace row may carry `false`)."),
     ("frame_delta_time", "`#[serde(skip)]` on the wire type. `Simulator::step` recomputes it every frame as the supplied `rawDt` bits times `time_rate`."),
     ("state_timer", "in the Dash state, `PlayerSnapshot::restore_dash_phase` rebuilds the simulator's dash clock from `p.dashAttackTimer`: Celeste times the dash with `DashCoroutine` (`Player.cs:4465-4567`), not a `StateMachine.Timer`, and `dashAttackTimer` (`Player.cs:4296`, decremented per unfrozen frame at `Player.cs:1577-1580`) counts exactly those frames."),
     ("wind", "top-level `wind` (`Celeste.Level.Wind`, `Level.cs:149`). Restored verbatim from the anchor row so the room segment continues the source's own ramp: `WindController.Update` rewrites it with `Calc.Approach(level.Wind, targetSpeed, 1000f * Engine.DeltaTime)` (`WindController.cs:194`) and displaces the Player's `WindMover` component (`Player.cs:1180`) by `level.Wind * 0.1f * Engine.DeltaTime` (`WindController.cs:199-201`)."),
@@ -633,6 +633,7 @@ fn unrestored_fields() -> Vec<(&'static str, &'static str)> {
             "bounce_reuse_timer",
             "pending_bounce_from_y",
             "pending_floaty_dash",
+            "pending_removed_freeze_timer",
             "temple_fall_landed",
             "temple_fall_wait_frames",
             "reflection_fall_phase",
@@ -1567,11 +1568,21 @@ fn replay(
     let mut snapshot = PlayerSnapshot::default();
     restore_restored_fields(&mut snapshot, anchor_fields);
     // `Player.MaxDashes` and `PlayerInventory.NoRefills` are session state, not
-    // `Player` fields, so the reflection dump cannot carry them. Restore them
-    // from the area's `PlayerInventory` (`AreaData`) as tightened by the
-    // capacity the trace itself witnesses in this segment.
-    snapshot.max_dashes = observe_session_dashes(segment.area, witnessed_session_dashes(map, &truth));
-    snapshot.no_refills = area_inventory_no_refills(segment.area);
+    // `Player` fields, so the reflection dump cannot carry them. v7 traces
+    // export `Session.Inventory` on every Level row; that is the live session
+    // value (`PlayerInventory.Core` is not what a Core segment necessarily
+    // runs: the trace reports `NoRefills=false`, i.e. `Default`, and its
+    // ground refills do happen). Fall back to the area's `PlayerInventory`
+    // (`AreaData`) tightened by the witnessed capacity only for older rows
+    // without `inventory`.
+    let trace_inventory = anchor.inventory.as_ref();
+    snapshot.max_dashes = match trace_inventory.and_then(|inventory| inventory.dashes) {
+        Some(dashes) if (0..=u8::MAX as i64).contains(&dashes) => dashes as u8,
+        _ => observe_session_dashes(segment.area, witnessed_session_dashes(map, &truth)),
+    };
+    snapshot.no_refills = trace_inventory
+        .and_then(|inventory| inventory.no_refills)
+        .unwrap_or_else(|| area_inventory_no_refills(segment.area));
     snapshot.state = anchor_state;
     // `Monocle.StateMachine.PreviousState`. The trace carries only the current state per
     // row, so take it from the row before the anchor: the rows between are the stalled
@@ -1912,6 +1923,19 @@ fn replay(
         // colour's `ClutterBlockBase` solids (`ClutterSwitch.cs:227-233`).
         if let Some(resting) = clutter_press_rect(frame) {
             simulator.press_clutter_switch(resting);
+        }
+        // `Session.Inventory` (`PlayerInventory.cs:22-28`) changes mid-chapter
+        // through triggers the simulator does not decode (`NoRefillTrigger` in
+        // Core sets `NoRefills=false` at `9-Core|1|00` row 215979, and again in
+        // the space room; the gravestone cutscenes change `Dashes`). The row's
+        // exported `inventory` is the value *after* that frame, so hand the
+        // previous row's value in before stepping.
+        if let Some(inventory) = segment.frames[index - 1].inventory.as_ref() {
+            let dashes = inventory
+                .dashes
+                .filter(|value| (0..=u8::MAX as i64).contains(value))
+                .map(|value| value as u8);
+            simulator.set_session_inventory(dashes, inventory.no_refills);
         }
         let input = frame.input.to_input_state(bits_of(delta));
         let before = simulator.snapshot().clone();

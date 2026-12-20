@@ -351,6 +351,22 @@ impl Simulator {
         self.do_not_load = keys;
     }
 
+    /// `Session.Inventory` (`PlayerInventory.cs:22-28`) is chapter/session state
+    /// that the v7 trace exports on every Level row. `NoRefillTrigger`
+    /// (`NoRefillTrigger.cs`) and `CS10_Gravestone`/`CS10_FinalRoom` can change
+    /// it mid-chapter (`Inventory.NoRefills = true/false`,
+    /// `Inventory.Dashes = 2/1`); the simulator has no entity model for those
+    /// triggers, so a caller replaying a segment hands the exported values in
+    /// before each frame.
+    pub fn set_session_inventory(&mut self, max_dashes: Option<u8>, no_refills: Option<bool>) {
+        if let Some(max_dashes) = max_dashes {
+            self.snapshot.max_dashes = max_dashes;
+        }
+        if let Some(no_refills) = no_refills {
+            self.snapshot.no_refills = no_refills;
+        }
+    }
+
     /// The room's `switches_<room>` session flag, as `Switch.SetLevelFlag`/`CheckLevelFlag` read and
     /// write it (`Switch.cs`). Per *room*, so the gate threads it keyed by room.
     pub fn switches_on(&self) -> bool {
@@ -3035,7 +3051,12 @@ fn on_dash_collide(
                 // `DashBlock.Break` sets `Collidable = false` and `RemoveSelf`/
                 // `RemoveAndFlagAsGone`; the `Removed` override then runs
                 // `Celeste.Freeze(0.05f)` (`DashBlock.cs:80-84,114-122`).
-                p.freeze_timer = 0.05;
+                // `EntityList.Remove` only queues the removal: `Removed(scene)`
+                // is invoked from `UpdateLists` in the next unfrozen frame's
+                // `Scene.BeforeUpdate` (after that frame's Engine freeze gate),
+                // so the freeze starts one frame later than a direct
+                // `Celeste.Freeze` call made by Player.Update.
+                p.pending_removed_freeze_timer = p.pending_removed_freeze_timer.max(0.05);
             }
             Some(DashCollision::Rebound)
         }
@@ -6517,6 +6538,34 @@ fn try_begin_lookout(p: &mut PlayerSnapshot, map: &Map, input: InputState) {
     }
 }
 
+/// `TalkComponent.PlayerOver != null` (`TalkComponent.cs:Update`) for the
+/// vanilla talk entities this simulator models: a `Lookout`/`towerviewer`,
+/// which installs `TalkComponent(new Rectangle(-24,-8,48,8), ...)` with
+/// `PlayerMustBeFacing = false` (`Lookout.cs:101`). The component publishes
+/// the player only while it is grounded, in `StNormal`, inside the rectangle
+/// and its bottom is above the rectangle's bottom + 4.
+fn talk_component_player_over(p: &PlayerSnapshot, map: &Map) -> bool {
+    if p.dead || p.state != PlayerState::Normal || !grounded(p, map) {
+        return false;
+    }
+    let player = current_player_rect(p, p.pos.x, p.pos.y);
+    for (lookout_index, entity_index) in lookout_entity_indices(map).into_iter().enumerate() {
+        let Some(state) = p.lookouts.get(lookout_index) else {
+            continue;
+        };
+        if state.interacting || state.removed {
+            continue;
+        }
+        let entity = &map.entities[entity_index];
+        let position = Vec2::new(entity.bounds.x + 2.0, entity.bounds.y + 4.0);
+        let talk = Rect::new(position.x - 24.0, position.y - 8.0, 48.0, 8.0);
+        if talk.intersects(player) && player.bottom() < position.y + 8.0 + 4.0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn clamped_map(value: f32, min: f32, max: f32, out_min: f32, out_max: f32) -> f32 {
     if max == min {
         return out_min;
@@ -7522,6 +7571,19 @@ fn step(
         p.freeze_timer = (p.freeze_timer - DT).max(0.0);
         return Ok(());
     }
+    // `Scene.BeforeUpdate` runs `EntityList.UpdateLists` before `Scene.Update`.
+    // A `RemoveSelf()` queued during the previous frame's update invokes the
+    // entity's `Removed(scene)` here; `DashBlock.Removed` calls
+    // `Celeste.Freeze(0.05f)`. The Engine freeze gate above has already passed
+    // for this frame, so the scene still updates once more (`Player.Update`
+    // included) and the freeze starts on the following frame.
+    if p.pending_removed_freeze_timer > 0.0 {
+        let time = p.pending_removed_freeze_timer;
+        p.pending_removed_freeze_timer = 0.0;
+        if p.freeze_timer < time {
+            p.freeze_timer = time;
+        }
+    }
     if p.just_respawned && p.speed != Vec2::default() {
         p.just_respawned = false;
     }
@@ -7614,8 +7676,25 @@ fn step(
         if !dash_refill_cooldown_active && !p.no_refills {
             // Player.Update: `else if (!Inventory.NoRefills) { ... onGround &&
             // CollideCheck<Solid, NegaBlock>(Position + UnitY) ... -> RefillDash(); }`
-            // (Player.cs). Excludes the state-3 branch handled below.
-            refill_dash(p);
+            // (Player.cs:1602-1611). Excludes the state-3 branch handled below.
+            // The solid probe excludes `NegaBlock` (not decoded by this
+            // simulator) and the JumpThru probe is `CollideCheckOutside` - a
+            // JumpThru the player already overlaps does not count. The refill
+            // is also suppressed while the standing collider touches any
+            // `Spikes` entity (`!CollideCheck<Spikes>(Position)`), which is
+            // what stops a ground dash refill when riding an edge next to a
+            // spike strip (e.g. `1-ForsakenCity|1|01|153100`).
+            let solid_support = map.solid_at(current_player_rect(p, p.pos.x, p.pos.y + 1.0));
+            let jump_thru_support = jump_thru_outside(p, map, 1.0);
+            let touching_spikes = map.entities.iter().any(|entity| {
+                entity.kind == EntityKind::Spikes
+                    && entity
+                        .bounds
+                        .intersects(current_player_rect(p, p.pos.x, p.pos.y))
+            });
+            if (solid_support || jump_thru_support) && !touching_spikes {
+                refill_dash(p);
+            }
         }
         p.stamina = 110.0;
     }
@@ -8046,6 +8125,11 @@ fn normal_update(p: &mut PlayerSnapshot, input: InputState, map: &Map, was_on_gr
         && (input.dash_pressed || input.crouch_dash_pressed)
         && p.dashes > 0
         && p.dash_cooldown_timer <= 0.0
+        // Player.CanDash (`Player.cs:1078`): `(TalkComponent.PlayerOver == null
+        // || !Input.Talk.Pressed)`. TalkComponent only publishes PlayerOver for
+        // a Normal-state, grounded player inside its talk rectangle
+        // (`TalkComponent.cs:Update`), so this only gates NormalUpdate's dash.
+        && !(input.talk_pressed && talk_component_player_over(p, map))
     {
         add_lift_boost(p);
         begin_dash(p, input, true, false, map);
