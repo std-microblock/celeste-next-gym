@@ -100,11 +100,6 @@ pub enum EntityKind {
     Glider,
     /// Vanilla Celeste ZipMover Solid. The first node is its target position.
     ZipMover,
-    /// Vanilla `Celeste.SwapBlock : Solid` (`SwapBlock.cs:9`), the Mirror Temple
-    /// block that travels to its first node when any dash in the room fires
-    /// `DashListener.OnDash`, then returns 0.8 s later. The raw map rectangle is
-    /// the collider (`Solid(position, width, height, safe: false)`, `:90`).
-    SwapBlock,
     /// Vanilla `Celeste.TempleCrackedBlock : Solid` (`TempleCrackedBlock.cs:8,22-23`), the
     /// breakable Mirror Temple wall. The raw map rectangle is its collider; it starts
     /// `Collidable = false` and `Added` makes it collidable unless the player already
@@ -934,39 +929,6 @@ pub(crate) fn encode_celeste_rooms(
                             ("originX", BinaryValue::Int(0)),
                             ("originY", BinaryValue::Int(0)),
                             ("theme", BinaryValue::String("Normal".to_owned())),
-                            ("width", BinaryValue::Int(width)),
-                            ("x", BinaryValue::Int(x)),
-                            ("y", BinaryValue::Int(y)),
-                        ],
-                        vec![element(
-                            "node",
-                            [
-                                (
-                                    "x",
-                                    BinaryValue::Int((target.x - map.bounds.x).round() as i32),
-                                ),
-                                (
-                                    "y",
-                                    BinaryValue::Int((target.y - map.bounds.y).round() as i32),
-                                ),
-                            ],
-                            vec![],
-                        )],
-                    ))
-                }
-                EntityKind::SwapBlock => {
-                    let target = entity
-                        .nodes
-                        .first()
-                        .copied()
-                        .unwrap_or(Vec2::new(entity.bounds.x, entity.bounds.y));
-                    Some(element(
-                        "swapBlock",
-                        [
-                            ("height", BinaryValue::Int(height)),
-                            ("id", BinaryValue::Int(id)),
-                            ("originX", BinaryValue::Int(0)),
-                            ("originY", BinaryValue::Int(0)),
                             ("width", BinaryValue::Int(width)),
                             ("x", BinaryValue::Int(x)),
                             ("y", BinaryValue::Int(y)),
@@ -1822,7 +1784,6 @@ fn map_from_binary_inner(
                 "swapBlock" => EntityKind::SwapBlock,
                 "templeCrackedBlock" => EntityKind::TempleCrackedBlock,
                 "moveBlock" => EntityKind::MoveBlock,
-                "swapBlock" => EntityKind::SwapBlock,
                 "templeGate" => EntityKind::TempleGate,
                 "cassetteBlock" => EntityKind::CassetteBlock,
                 "spinner" | "VivHelper/CustomSpinner" | "FrostHelper/IceSpinner" => {
@@ -2502,7 +2463,6 @@ impl Map {
                         | EntityKind::SwapBlock
                         | EntityKind::MovingSolid
                         | EntityKind::ZipMover
-                        | EntityKind::SwapBlock
                         | EntityKind::TempleCrackedBlock
                         | EntityKind::TempleGate
                         // Kept in step with `sim::is_solid_entity`: this list is what the

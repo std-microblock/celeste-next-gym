@@ -48,6 +48,6 @@ pub use types::{
     FallingBlockSnapshot, GliderSnapshot, HeartGemSnapshot, InputState, InvisibleBarrierSnapshot,
     KillboxSnapshot, LookoutSnapshot, MoveBlockSnapshot, PlayerSnapshot, PlayerState,
     RefillSnapshot, RisingLavaSnapshot, SandwichLavaSnapshot, SeekerSnapshot, SpinnerSnapshot,
-    SwapBlockSnapshot, TempleGateSnapshot, TheoCrystalSnapshot, Vec2, ZipMoverSnapshot,
+    TempleGateSnapshot, TheoCrystalSnapshot, Vec2, ZipMoverSnapshot,
 
     PufferSnapshot,};
