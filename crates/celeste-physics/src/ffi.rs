@@ -65,6 +65,7 @@ impl CelesteInputPod {
         InputState {
             move_x: self.move_x,
             move_y: self.move_y,
+            feather: Vec2::new(self.move_x as f32, self.move_y as f32),
             jump_pressed: self.flags & (1 << 0) != 0,
             jump_held: self.flags & (1 << 1) != 0,
             dash_pressed: self.flags & (1 << 2) != 0,

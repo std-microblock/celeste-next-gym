@@ -57,6 +57,7 @@ impl FrameButtons {
             crouch_dash_pressed: self.crouch_dash && !previous.crouch_dash,
             grab_held: self.grab,
             talk_pressed: false,
+            feather: Default::default(),
             frame_delta_time_bits: None,
             // This reader derives raw press edges from the held flags, so the
             // simulator keeps its own `VirtualButton` buffer for them.

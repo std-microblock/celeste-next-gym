@@ -47,11 +47,19 @@ pub enum PlayerState {
     IntroThinkForABit = 25,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[repr(C)]
 pub struct InputState {
     pub move_x: i8,
     pub move_y: i8,
+    /// Exact `Celeste.Input.Feather.Value` (`Celeste/Input.cs:151`,
+    /// `Monocle/VirtualJoystick.cs:71-233`): the raw virtual-joystick vector,
+    /// NOT normalised. Keyboard diagonals are (+-1, +-1) with length sqrt(2),
+    /// and the analog stick keeps its analog magnitude/direction. Zero falls
+    /// back to the digital `(move_x, move_y)` vector so portable scenarios
+    /// that only set the axis inputs behave as before.
+    #[serde(default)]
+    pub feather: Vec2,
     pub jump_pressed: bool,
     pub jump_held: bool,
     pub dash_pressed: bool,
@@ -776,9 +784,14 @@ pub struct PlayerSnapshot {
     pub summit_launch_particle_timer: f32,
     pub star_fly_timer: f32,
     pub star_fly_transforming: bool,
-    /// Remaining source update frames before the startStarFly animation and
-    /// its trailing 0.1 second coroutine wait release the player.
+    /// Remaining source update frames during which `StarFlyCoroutine` is still
+    /// blocked on `while (Sprite.CurrentAnimationID == "startStarFly")`.
     pub star_fly_transform_frames: u8,
+    /// `Monocle.Coroutine.waitTimer` of the trailing `yield return 0.1f` after
+    /// the `startStarFly` animation and the `while (Speed != Vector2.Zero)`
+    /// loop. `0` = still waiting for the speed to reach zero, `> 0` = counting
+    /// down, `< 0` = expired and the next update releases the launch.
+    pub star_fly_coroutine_wait: f32,
     pub star_fly_speed_lerp: f32,
     pub star_fly_last_dir: Vec2,
     pub last_feather_target: Vec2,
@@ -985,6 +998,7 @@ impl Default for PlayerSnapshot {
             star_fly_timer: 0.0,
             star_fly_transforming: false,
             star_fly_transform_frames: 0,
+            star_fly_coroutine_wait: 0.0,
             star_fly_speed_lerp: 0.0,
             star_fly_last_dir: Vec2::default(),
             last_feather_target: Vec2::default(),

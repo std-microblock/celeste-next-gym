@@ -95,14 +95,21 @@ const STAR_FLY_TIME: f32 = 2.0;
 const STAR_FLY_START_SPEED: f32 = 250.0;
 const STAR_FLY_TARGET_SPEED: f32 = 140.0;
 const STAR_FLY_MAX_SPEED: f32 = 190.0;
-const STAR_FLY_SLOW_SPEED: f32 = STAR_FLY_TARGET_SPEED * 0.65;
+const STAR_FLY_SLOW_SPEED: f32 = 91.0;
 const STAR_FLY_ACCEL: f32 = 1000.0;
-const STAR_FLY_ROTATE_SPEED: f32 = 320.0 * std::f32::consts::PI / 180.0;
+const STAR_FLY_ROTATE_SPEED: f32 = 5.58505344;
 const STAR_FLY_END_NO_BOUNCE_TIME: f32 = 0.2;
 const STAR_FLY_WALL_BOUNCE: f32 = -0.5;
 const STAR_FLY_MAX_EXIT_X: f32 = 140.0;
 const STAR_FLY_EXIT_UP: f32 = -100.0;
-const STAR_FLY_TRANSFORM_FRAMES: u8 = 27;
+/// Update frames after the entering frame during which `StarFlyCoroutine` is
+/// still held by `while (Sprite.CurrentAnimationID == "startStarFly")`.
+/// `Player.cs:5375-5378`; `startStarFly` is a 4-frame `delay="0.08"` sprite
+/// animation (`Content/Graphics/Sprites.xml:61`), i.e. 0.32s = 20 checks at
+/// 60fps: the entry frame itself plus these 19 following updates.
+const STAR_FLY_ANIMATION_FRAMES: u8 = 19;
+/// `yield return 0.1f` in `StarFlyCoroutine` (`Player.cs:5383`).
+const STAR_FLY_COROUTINE_WAIT: f32 = 0.1;
 const FEATHER_RESPAWN_TIME: f32 = 3.0;
 const REFILL_RESPAWN_TIME: f32 = 2.5;
 const REFILL_FREEZE_TIME: f32 = 0.05;
@@ -9698,7 +9705,8 @@ fn begin_star_fly(p: &mut PlayerSnapshot) {
     p.state = PlayerState::StarFly;
     p.star_fly_hitbox_preserved = false;
     p.star_fly_transforming = true;
-    p.star_fly_transform_frames = STAR_FLY_TRANSFORM_FRAMES;
+    p.star_fly_transform_frames = STAR_FLY_ANIMATION_FRAMES;
+    p.star_fly_coroutine_wait = 0.0;
     p.star_fly_timer = STAR_FLY_TIME;
     p.star_fly_speed_lerp = 0.0;
     p.star_fly_last_dir = Vec2::default();
@@ -9707,29 +9715,57 @@ fn begin_star_fly(p: &mut PlayerSnapshot) {
 
 fn star_fly_update(p: &mut PlayerSnapshot, input: InputState, map: &Map) {
     if p.star_fly_transforming {
+        // `if (starFlyTransforming) Speed = Calc.Approach(Speed, Vector2.Zero,
+        // 1000f * Engine.DeltaTime);` (`Player.cs:5413-5416`), followed by the
+        // coroutine's animation wait, `while (Speed != Vector2.Zero) yield
+        // return null;` and `yield return 0.1f` (`Player.cs:5373-5407`).
         p.speed = approach_vector(
             p.speed,
             Vec2::default(),
             STAR_FLY_TRANSFORM_DECEL * p.frame_delta_time,
         );
-        p.star_fly_transform_frames = p.star_fly_transform_frames.saturating_sub(1);
-        if p.star_fly_transform_frames == 0 {
-            p.star_fly_transforming = false;
-            p.star_fly_timer = STAR_FLY_TIME;
-            // Player.StarFlyBegin (feather transform): RefillDash(); RefillStamina();
-            refill_dash(p);
-            p.stamina = 110.0;
-            let mut dir = input_vector(input);
-            if dir == Vec2::default() {
-                dir.x = if p.facing { 1.0 } else { -1.0 };
-            }
-            p.speed = scale(dir, STAR_FLY_START_SPEED);
-            p.star_fly_last_dir = dir;
+        if p.star_fly_transform_frames > 0 {
+            p.star_fly_transform_frames -= 1;
+            return;
         }
+        // The startStarFly animation has finished: the coroutine is now in
+        // `while (Speed != Vector2.Zero) yield return null;`.
+        if p.speed != Vec2::default() {
+            return;
+        }
+        // `Monocle.Coroutine.Update` only decrements a positive wait timer and
+        // resumes the iterator on the following update once it has expired.
+        if p.star_fly_coroutine_wait < 0.0 {
+            // Timer expired on the previous update: release the launch below.
+        } else if p.star_fly_coroutine_wait == 0.0 {
+            p.star_fly_coroutine_wait = STAR_FLY_COROUTINE_WAIT;
+            return;
+        } else {
+            let next = p.star_fly_coroutine_wait - p.frame_delta_time;
+            p.star_fly_coroutine_wait = if next > 0.0 { next } else { -1.0 };
+            return;
+        }
+        p.star_fly_coroutine_wait = 0.0;
+        p.star_fly_transforming = false;
+        p.star_fly_timer = STAR_FLY_TIME;
+        // Player.StarFlyCoroutine: RefillDash(); RefillStamina();
+        refill_dash(p);
+        p.stamina = 110.0;
+        // `Vector2 vector = Input.Feather.Value; if (vector == Vector2.Zero)
+        // vector = Vector2.UnitX * Facing; Speed = vector * 250f;
+        // starFlyLastDir = vector;` -- the raw joystick vector is NOT
+        // normalised, so a keyboard diagonal starts at (250, 250).
+        let mut dir = feather_input_vector(input);
+        if dir == Vec2::default() {
+            dir.x = if p.facing { 1.0 } else { -1.0 };
+        }
+        p.speed = scale(dir, STAR_FLY_START_SPEED);
+        p.star_fly_last_dir = dir;
         return;
     }
 
-    let mut aim = input_vector(input);
+    // `Vector2 value = Input.Feather.Value;` -- raw virtual-joystick vector.
+    let mut aim = feather_input_vector(input);
     let slow = aim == Vec2::default();
     if slow {
         aim = p.star_fly_last_dir;
@@ -9750,6 +9786,8 @@ fn star_fly_update(p: &mut PlayerSnapshot, input: InputState, map: &Map) {
     let max_speed = if slow {
         p.star_fly_speed_lerp = 0.0;
         STAR_FLY_SLOW_SPEED
+    // `Vector2.Dot(vector, value) >= 0.45f` uses the raw (unnormalised)
+    // feather vector, so a diagonal keyboard aim has length sqrt(2).
     } else if current_dir != Vec2::default() && dot(current_dir, aim) >= 0.45 {
         p.star_fly_speed_lerp = approach(p.star_fly_speed_lerp, 1.0, p.frame_delta_time);
         STAR_FLY_TARGET_SPEED + (STAR_FLY_MAX_SPEED - STAR_FLY_TARGET_SPEED) * p.star_fly_speed_lerp
@@ -9854,6 +9892,7 @@ fn star_fly_update(p: &mut PlayerSnapshot, input: InputState, map: &Map) {
 fn end_star_fly(p: &mut PlayerSnapshot, map: &Map) {
     p.star_fly_transforming = false;
     p.star_fly_transform_frames = 0;
+    p.star_fly_coroutine_wait = 0.0;
     p.star_fly_hitbox_preserved = false;
     let normal = player_rect(p.pos.x, p.pos.y);
     if map.solid_at(normal) {
@@ -10032,6 +10071,21 @@ fn input_vector(input: InputState) -> Vec2 {
         y *= DIAG;
     }
     Vec2::new(x, y)
+}
+
+/// `Celeste.Input.Feather.Value`: a `VirtualJoystick` (`Celeste/Input.cs:151`,
+/// `Monocle/VirtualJoystick.cs:71-233`). Unlike the MoveX/MoveY integer axes,
+/// its raw vector is never normalised: keyboard diagonals are (+-1, +-1) of
+/// length sqrt(2), and an analog stick keeps its analog components/magnitude.
+/// `InputState.feather` carries that captured vector; a zero value means the
+/// scenario did not provide one, so the raw digital `(move_x, move_y)` axes
+/// are the keyboard VirtualJoystick value.
+fn feather_input_vector(input: InputState) -> Vec2 {
+    if input.feather != Vec2::default() {
+        input.feather
+    } else {
+        Vec2::new(input.move_x as f32, input.move_y as f32)
+    }
 }
 
 fn grounded(p: &PlayerSnapshot, map: &Map) -> bool {
@@ -11676,19 +11730,22 @@ fn point_bounce(p: &mut PlayerSnapshot, from: Vec2) {
         collider.x + collider.width * 0.5,
         collider.y + collider.height * 0.5,
     );
-    // Player.PointBounce uses the regular actor center without an artificial
-    // vertical-angle clamp. The horizontal multiplier and minimum are applied
-    // after SafeNormalize, which matters for the nearly level Seeker contact.
-    p.speed = scale(
-        normalize(Vec2::new(center.x - from.x, center.y - from.y)),
-        200.0,
-    );
-    p.speed.x *= 1.2;
-    if p.speed.x.abs() < 120.0 {
+    // `Player.PointBounce` (`Celeste/Player.cs:3051-3080`, the vendored game
+    // build): `vector = (base.Center - from).SafeNormalize(); if (vector.Y >
+    // -0.2f && vector.Y <= 0.4f) vector.Y = -0.2f; Speed = vector * 220f;
+    // Speed.X *= 1.5f; if (Math.Abs(Speed.X) < 100f) ...` The vertical clamp
+    // is applied to the normalised vector without re-normalising it.
+    let mut vector = normalize(Vec2::new(center.x - from.x, center.y - from.y));
+    if vector.y > -0.2 && vector.y <= 0.4 {
+        vector.y = -0.2;
+    }
+    p.speed = scale(vector, 220.0);
+    p.speed.x *= 1.5;
+    if p.speed.x.abs() < 100.0 {
         p.speed.x = if p.speed.x == 0.0 {
-            if p.facing { -120.0 } else { 120.0 }
+            if p.facing { -100.0 } else { 100.0 }
         } else {
-            p.speed.x.signum() * 120.0
+            math_sign(p.speed.x) * 100.0
         };
     }
 }
@@ -21126,7 +21183,7 @@ mod tests {
     }
 
     #[test]
-    fn featherboost_uses_the_first_live_diagonal_for_the_250_start_speed() {
+    fn featherboost_multiplies_the_unnormalised_diagonal_feather_by_250() {
         let p = PlayerSnapshot {
             pos: Vec2::new(120.0, 200.0),
             ..PlayerSnapshot::default()
@@ -21138,9 +21195,27 @@ mod tests {
         let launched = &trace.states[28];
         assert_eq!(launched.state, PlayerState::StarFly);
         assert!(!launched.star_fly_transforming);
-        assert!((length(launched.speed) - STAR_FLY_START_SPEED).abs() < 0.001);
-        assert!((launched.speed.x - 176.776_69).abs() < 0.001);
-        assert!((launched.speed.y + 176.776_69).abs() < 0.001);
+        // `Speed = Input.Feather.Value * 250f` (`Player.cs:5392-5397`): the
+        // diagonal VirtualJoystick vector is (+-1, +-1), not normalised.
+        assert_eq!(launched.speed, Vec2::new(250.0, -250.0));
+    }
+
+    #[test]
+    fn featherboost_preserves_the_analog_feather_vector() {
+        let p = PlayerSnapshot {
+            pos: Vec2::new(120.0, 200.0),
+            ..PlayerSnapshot::default()
+        };
+        let mut inputs = [InputState::default(); 28];
+        inputs[27].feather = Vec2::new(1.0, -0.577_337_74);
+        let trace = simulate_trace(p, &inputs, &feather_map(false), 28).unwrap();
+        let launched = &trace.states[28];
+        assert!(!launched.star_fly_transforming);
+        assert_eq!(
+            launched.speed,
+            Vec2::new(250.0, 250.0 * -0.577_337_74_f32)
+        );
+        assert_eq!(launched.star_fly_last_dir, Vec2::new(1.0, -0.577_337_74));
     }
 
     #[test]
@@ -21937,7 +22012,9 @@ mod tests {
         };
         let p = simulate(p, &[InputState::default()], &feather_map(true), 1).unwrap();
         assert_eq!(p.state, PlayerState::Normal);
-        assert_eq!(p.speed, Vec2::new(-120.0, -200.0));
+        // Vendored `Player.PointBounce`: 220f launch speed, Speed.X *= 1.5,
+        // minimum |Speed.X| = 100f (`Player.cs:3068-3079`).
+        assert_eq!(p.speed, Vec2::new(-100.0, -220.0));
     }
 
     #[test]
@@ -22502,14 +22579,16 @@ mod tests {
         assert!(!p.dead);
         assert_eq!(p.dashes, 1);
         assert_eq!(p.stamina, 110.0);
-        // Player.PointBounce uses 200 speed, a 1.2 horizontal multiplier,
-        // and only then applies its 120-pixel horizontal minimum.
+        // Vendored `Player.PointBounce` (`Player.cs:3063-3069`): normalise
+        // Center - from, clamp `vector.Y` into (-0.2, 0.4] to -0.2, multiply
+        // by 220, then apply the 1.5 horizontal multiplier (all before the
+        // 100-pixel horizontal minimum).
         assert!(
-            (p.speed.x + 238.146_68).abs() < 0.000_01,
+            (p.speed.x - (-(8.0_f32 / 65.0_f32.sqrt()) * 220.0 * 1.5)).abs() < 0.000_01,
             "unexpected point-bounce speed: {:?}",
             p.speed
         );
-        assert!((p.speed.y + 24.806_946).abs() < 0.000_01);
+        assert!((p.speed.y + 44.0).abs() < 0.000_01);
         assert_eq!(p.seekers[0].speed, Vec2::new(100.0, 0.0));
         assert_eq!(p.seekers[0].state, 4);
     }

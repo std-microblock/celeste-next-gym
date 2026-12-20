@@ -104,6 +104,10 @@ struct InputRec {
     crouch_dash_pressed_0: Option<bool>,
     grab: bool,
     talk: bool,
+    /// Captured `Celeste.Input.Feather.Value` (raw, unnormalised virtual
+    /// joystick vector; analog when the gamepad stick was deflected).
+    #[serde(default)]
+    feather: Option<Vec<f64>>,
     #[serde(rename = "talkP")]
     talk_pressed: Option<bool>,
     #[serde(rename = "talkP0")]
@@ -112,9 +116,14 @@ struct InputRec {
 
 impl InputRec {
     fn to_input_state(&self, frame_delta_time_bits: u32) -> InputState {
+        let feather_pair = self.feather.as_deref().unwrap_or(&[]);
         InputState {
             move_x: self.mx.clamp(-1, 1) as i8,
             move_y: self.my.clamp(-1, 1) as i8,
+            feather: Vec2::new(
+                feather_pair.first().copied().unwrap_or(0.0) as f32,
+                feather_pair.get(1).copied().unwrap_or(0.0) as f32,
+            ),
             jump_pressed: self.jump_pressed_0.unwrap_or(self.jump_pressed),
             jump_held: self.jump,
             dash_pressed: self.dash_pressed_0.unwrap_or(self.dash_pressed),
@@ -612,6 +621,7 @@ fn unrestored_fields() -> Vec<(&'static str, &'static str)> {
             "last_booster_target",
             "booster_reuse_timer",
             "star_fly_transform_frames",
+            "star_fly_coroutine_wait",
             "last_feather_target",
             "feather_reuse_timer",
             "last_bumper_target",
