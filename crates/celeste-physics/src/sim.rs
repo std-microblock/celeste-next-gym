@@ -10252,6 +10252,77 @@ fn naive_move(p: &mut PlayerSnapshot, amount: Vec2) {
     p.pos.y += move_y;
 }
 
+/// `Player.DreamDashCheck(Vector2 dir)` (`Player.cs:3418-3473`), called from
+/// `OnCollideH` (`Player.cs:3203`) and `OnCollideV` (`Player.cs:3311`, `:3394`).
+///
+/// The probe is `Position + dir` (the pixel the move just failed to enter). A
+/// `DreamBlock` alone enters the dash. When an ordinary `Solid` also overlaps
+/// that pixel (`CollideCheck<Solid, DreamBlock>(Position + dir)`), the source
+/// first tries to slip perpendicular to the dash by up to four pixels -
+/// `vector = (|dir.Y|, |dir.X|)`, the negative offsets first while the
+/// perpendicular speed is `<= 0`, the positive ones while it is `>= 0` - and
+/// takes the first offset where no ordinary solid overlaps. The accepted
+/// offset is written straight to `Position`, leaving `movementCounter` alone.
+/// Only when every offset is blocked does the check return `false`, and the
+/// caller then falls through to the ordinary collision response.
+fn dream_dash_check(p: &mut PlayerSnapshot, map: &Map, dir: Vec2) -> bool {
+    if !(p.can_dream_dash
+        && dash_attacking(p)
+        && (dir.x == p.dash_dir.x.signum() || dir.y == p.dash_dir.y.signum()))
+    {
+        return false;
+    }
+    let probe_x = p.pos.x + dir.x;
+    let probe_y = p.pos.y + dir.y;
+    if !map.dream_block_at(current_player_rect(p, probe_x, probe_y)) {
+        return false;
+    }
+    if !map.non_dream_solid_at(current_player_rect(p, probe_x, probe_y)) {
+        return true;
+    }
+    let vector = Vec2::new(dir.y.abs(), dir.x.abs());
+    let (try_negative, try_positive) = if dir.x != 0.0 {
+        (p.speed.y <= 0.0, p.speed.y >= 0.0)
+    } else {
+        (p.speed.x <= 0.0, p.speed.x >= 0.0)
+    };
+    if try_negative {
+        for offset in [-1.0f32, -2.0, -3.0, -4.0] {
+            let at_x = probe_x + vector.x * offset;
+            let at_y = probe_y + vector.y * offset;
+            if !map.non_dream_solid_at(current_player_rect(p, at_x, at_y)) {
+                p.pos.x += vector.x * offset;
+                p.pos.y += vector.y * offset;
+                return true;
+            }
+        }
+    }
+    if try_positive {
+        for offset in [1.0f32, 2.0, 3.0, 4.0] {
+            let at_x = probe_x + vector.x * offset;
+            let at_y = probe_y + vector.y * offset;
+            if !map.non_dream_solid_at(current_player_rect(p, at_x, at_y)) {
+                p.pos.x += vector.x * offset;
+                p.pos.y += vector.y * offset;
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The `StateMachine.State = 9` side of a successful `DreamDashCheck`:
+/// `Player.DreamDashBegin` (`Player.cs:5135-5149`) plus the two timers cleared
+/// at each of the three call sites (`Player.cs:3206`, `:3314`, `:3397`).
+fn enter_dream_dash(p: &mut PlayerSnapshot) {
+    p.state = PlayerState::DreamDash;
+    p.speed = Vec2::new(p.dash_dir.x * DASH_SPEED, p.dash_dir.y * DASH_SPEED);
+    p.dream_dash_can_end_timer = 0.1;
+    p.stamina = 110.0;
+    p.dash_attack_timer = 0.0;
+    p.dash_end_pending = false;
+}
+
 fn move_axis_amount(p: &mut PlayerSnapshot, map: &mut Map, horizontal: bool, amount: f32) {
     move_axis_amount_inner(p, map, horizontal, amount, true);
 }
@@ -10318,18 +10389,6 @@ fn move_axis_amount_inner(
                 // `Player.OnCollideH`/`OnCollideV` response may run.
                 return;
             }
-            if dream_block
-                && p.can_dream_dash
-                && (p.dash_attack_timer > 0.0 || p.state == PlayerState::RedDash)
-            {
-                p.state = PlayerState::DreamDash;
-                p.speed = Vec2::new(p.dash_dir.x * DASH_SPEED, p.dash_dir.y * DASH_SPEED);
-                p.dream_dash_can_end_timer = 0.1;
-                p.stamina = 110.0;
-                p.dash_attack_timer = 0.0;
-                p.dash_end_pending = false;
-                break;
-            }
             if horizontal {
                 // `Player.OnCollideH`'s `OnDashCollide` branch runs before the
                 // dash corner correction (`Player.cs:3155-3177`). A `Rebound`
@@ -10364,6 +10423,14 @@ fn move_axis_amount_inner(
                             }
                         }
                     }
+                }
+                // `Player.DreamDashCheck(UnitX * sign(Speed.X))` runs only after
+                // the `OnDashCollide` and corner-correction branches above
+                // (`Player.cs:3203`), so a corner pull-back wins over entering
+                // the dash.
+                if dream_dash_check(p, map, Vec2::new(p.speed.x.signum(), 0.0)) {
+                    enter_dream_dash(p);
+                    break;
                 }
                 if p.state == PlayerState::StarFly {
                     if p.star_fly_timer < STAR_FLY_END_NO_BOUNCE_TIME {
@@ -10455,7 +10522,7 @@ fn move_axis_amount_inner(
                             let corrected = Vec2::new(p.pos.x + offset, p.pos.y);
                             if !grounded_at_position(p, map, corrected) {
                                 p.pos = Vec2::new(corrected.x, corrected.y + 1.0);
-                                p.movement_remainder = Vec2::default();
+                                p.movement_remainder.y = 0.0;
                                 return;
                             }
                         }
@@ -10466,11 +10533,19 @@ fn move_axis_amount_inner(
                             let corrected = Vec2::new(p.pos.x + offset, p.pos.y);
                             if !grounded_at_position(p, map, corrected) {
                                 p.pos = Vec2::new(corrected.x, corrected.y + 1.0);
-                                p.movement_remainder = Vec2::default();
+                                p.movement_remainder.y = 0.0;
                                 return;
                             }
                         }
                     }
+                }
+                // `Player.OnCollideV` calls `DreamDashCheck(UnitY * sign(Speed.Y))`
+                // at `Player.cs:3311` (falling) and `:3394` (rising) - after the
+                // falling landing-correction and the rising ceiling slide above,
+                // and before the diagonal-to-horizontal landing boost below.
+                if dream_dash_check(p, map, Vec2::new(0.0, p.speed.y.signum())) {
+                    enter_dream_dash(p);
+                    break;
                 }
                 if sign > 0 && p.dash_dir.x != 0.0 && p.dash_dir.y > 0.0 && p.speed.y > 0.0 {
                     p.dash_dir.x = p.dash_dir.x.signum();
@@ -19866,6 +19941,91 @@ mod tests {
         assert_eq!(travelled.pos, Vec2::new(879.0, -11.0));
         assert!((travelled.speed.x - 169.705_63).abs() < 0.000_1);
         assert!((travelled.speed.y - 169.705_63).abs() < 0.000_1);
+    }
+
+    #[test]
+    fn dream_dash_check_slips_perpendicular_past_an_overlapped_solid() {
+        // `Player.DreamDashCheck` (`Player.cs:3425-3466`): the probed pixel is
+        // a DreamBlock *and* an ordinary Solid, so the source walks the
+        // perpendicular offsets in `-1..-4`, `+1..+4` order and takes the first
+        // one free of ordinary solids. Here the ordinary solid covers the
+        // probe and the -1..-4 / +1 offsets, so the first free offset is
+        // (0, +2) and the raw `Position += vector * offset` moves the player
+        // from y=52 to y=54 before the dash state is entered.
+        let map = Map {
+            bounds: Rect::new(0.0, 0.0, 320.0, 180.0),
+            solids: vec![Rect::new(40.0, 41.0, 8.0, 2.0)],
+            entities: vec![crate::Entity {
+                kind: EntityKind::DreamBlock,
+                bounds: Rect::new(40.0, 40.0, 32.0, 40.0),
+                direction: Vec2::default(),
+                shielded: false,
+                single_use: false,
+                nodes: vec![],
+                name: "dreamBlock".to_owned(),
+            }],
+            ..Map::default()
+        };
+        let p = PlayerSnapshot {
+            pos: Vec2::new(36.0, 52.0),
+            speed: Vec2::new(240.0, 0.0),
+            state: PlayerState::Dash,
+            facing: true,
+            dashes: 0,
+            stamina: 110.0,
+            dash_dir: Vec2::new(1.0, 0.0),
+            dash_attack_timer: 0.2,
+            state_timer: 0.2,
+            can_dream_dash: true,
+            ..PlayerSnapshot::default()
+        };
+        let p = simulate(p, &[InputState::default()], &map, 1).unwrap();
+
+        assert_eq!(p.state, PlayerState::DreamDash);
+        assert_eq!(p.pos, Vec2::new(36.0, 54.0));
+        assert_eq!(p.speed, Vec2::new(240.0, 0.0));
+        assert_eq!(p.movement_remainder, Vec2::new(0.0, 0.0));
+        assert_eq!(p.dream_dash_can_end_timer, 0.1);
+    }
+
+    #[test]
+    fn dream_dash_check_fails_when_every_slip_offset_is_blocked() {
+        // Same overlapped probe, but the ordinary solid spans every
+        // perpendicular offset, so `DreamDashCheck` returns false and the
+        // ordinary `OnCollideH` response stops the dash (`Speed.X = 0`)
+        // instead of entering DreamDash.
+        let map = Map {
+            bounds: Rect::new(0.0, 0.0, 320.0, 180.0),
+            solids: vec![Rect::new(40.0, 30.0, 8.0, 30.0)],
+            entities: vec![crate::Entity {
+                kind: EntityKind::DreamBlock,
+                bounds: Rect::new(40.0, 40.0, 32.0, 40.0),
+                direction: Vec2::default(),
+                shielded: false,
+                single_use: false,
+                nodes: vec![],
+                name: "dreamBlock".to_owned(),
+            }],
+            ..Map::default()
+        };
+        let p = PlayerSnapshot {
+            pos: Vec2::new(36.0, 52.0),
+            speed: Vec2::new(240.0, 0.0),
+            state: PlayerState::Dash,
+            facing: true,
+            dashes: 0,
+            stamina: 110.0,
+            dash_dir: Vec2::new(1.0, 0.0),
+            dash_attack_timer: 0.2,
+            state_timer: 0.2,
+            can_dream_dash: true,
+            ..PlayerSnapshot::default()
+        };
+        let p = simulate(p, &[InputState::default()], &map, 1).unwrap();
+
+        assert_eq!(p.state, PlayerState::Dash);
+        assert_eq!(p.pos, Vec2::new(36.0, 52.0));
+        assert_eq!(p.speed.x, 0.0);
     }
 
     #[test]
