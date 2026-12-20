@@ -2031,7 +2031,11 @@ fn advance_switch_gates(
                     state.switches_on = true;
                 }
                 state.switch_gates[index].phase = 1;
-                state.switch_gates[index].timer = SWITCH_GATE_OPEN_BEAT;
+                // `Monocle.Coroutine.Update` only subtracts `waitTimer` while it is
+                // positive and does not resume the enumerator on the frame the timer
+                // reaches zero, so `yield return 0.1f` holds the sequence for 7 frames
+                // at 60 Hz, not 6. Keep the wait length including that resume frame.
+                state.switch_gates[index].timer = SWITCH_GATE_OPEN_BEAT + dt;
             }
             1 => {
                 state.switch_gates[index].timer -= dt;
@@ -2047,19 +2051,20 @@ fn advance_switch_gates(
                     continue;
                 }
                 state.switch_gates[index].phase = 3;
-                state.switch_gates[index].timer = SWITCH_GATE_OPEN_BEAT;
+                state.switch_gates[index].timer = SWITCH_GATE_OPEN_BEAT + dt;
             }
             3 => {
                 state.switch_gates[index].timer -= dt;
                 if state.switch_gates[index].timer > 0.0 {
                     continue;
                 }
-                // `Tween.Create(..., start: true)` is added from inside the coroutine, so Monocle
-                // updates it on the following frame; priming the timer with one tick starts the
-                // slide on the same frame the game does. Starting it unprimed cost one frame on
-                // `2-OldSite|0|6`, where the player's head clipped the gate.
+                // `Tween.Create(..., start: true)` is added from inside the coroutine while
+                // `ComponentList.Update` is locked; Monocle flushes the add only after the
+                // component loop, so the tween's first `Update` is the frame after creation and
+                // its first step is `Percent = dt / Duration` (elapsed dt, i.e. half of the old
+                // primed step). Start the timer at zero and let the following frame add dt.
                 state.switch_gates[index].phase = 4;
-                state.switch_gates[index].timer = dt;
+                state.switch_gates[index].timer = 0.0;
             }
             4 => {
                 state.switch_gates[index].timer += dt;
