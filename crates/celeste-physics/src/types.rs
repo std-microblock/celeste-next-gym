@@ -65,6 +65,12 @@ pub struct InputState {
     pub dash_pressed: bool,
     #[serde(default)]
     pub crouch_dash_pressed: bool,
+    /// `Input.GliderMoveY` (`Input.cs`): the same Up/Down bindings with a lower
+    /// analog threshold, so it can differ from `MoveY` on an analog stick. The
+    /// harness exports it separately as `gly`; `None` falls back to `move_y`
+    /// for portable scenarios that do not model the threshold difference.
+    #[serde(default)]
+    pub glider_move_y: Option<i8>,
     pub grab_held: bool,
     #[serde(default)]
     pub talk_pressed: bool,
@@ -662,6 +668,11 @@ pub struct PlayerSnapshot {
     /// Persistent WindController target selected by the last entered wind trigger.
     pub wind_target: Vec2,
     pub no_wind_timer: f32,
+    /// `Player.windMovedUp`: set by `WindMove` on an upward push and cleared at
+    /// the end of `Player.Update` (`Player.cs:3130`, `1945`). It selects the
+    /// glider's `-32`/`0` `maxFall` targets (`Player.cs:3725`).
+    #[serde(default)]
+    pub wind_moved_up: bool,
     pub wall_slide_timer: f32,
     pub wall_slide_dir: i8,
     pub jump_grace_timer: f32,
@@ -727,6 +738,9 @@ pub struct PlayerSnapshot {
     pub theo_crystals: Vec<TheoCrystalSnapshot>,
     /// Per-entity vanilla HeartGem collection coroutine state.
     pub heart_gems: Vec<HeartGemSnapshot>,
+    /// Per-entity SummitGem state: 0 idle, 1 smash coroutine running
+    /// (freeze/TimeRate ramp), 2 removed.
+    pub summit_gems: Vec<u8>,
     /// Per-entity Core RisingLava camera-following hazard state.
     pub rising_lavas: Vec<RisingLavaSnapshot>,
     /// Per-entity persistent Core SandwichLava hazard state.
@@ -931,6 +945,7 @@ impl Default for PlayerSnapshot {
             wind: Vec2::default(),
             wind_target: Vec2::default(),
             no_wind_timer: 0.0,
+            wind_moved_up: false,
             wall_slide_timer: 1.2,
             wall_slide_dir: 0,
             jump_grace_timer: 0.0,
@@ -967,6 +982,7 @@ impl Default for PlayerSnapshot {
             move_blocks: vec![],
             theo_crystals: vec![],
             heart_gems: vec![],
+            summit_gems: vec![],
             rising_lavas: vec![],
             sandwich_lavas: vec![],
             gliders: vec![],

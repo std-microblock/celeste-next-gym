@@ -135,6 +135,7 @@ impl InputRec {
                 .talk_pressed_0
                 .or(self.talk_pressed)
                 .unwrap_or(self.talk),
+            glider_move_y: Some(self.gly.clamp(-1, 1) as i8),
             frame_delta_time_bits: Some(frame_delta_time_bits),
             // `*P0` is `Monocle.VirtualButton.Pressed`, i.e. the buffered level the
             // game itself read, already zeroed wherever the game consumed the
@@ -500,6 +501,7 @@ restored_fields! {
     boost_target: Vec2 = "boostTarget",
     boost_red: bool = "boostRed",
     no_wind_timer: f32 = "noWindTimer",
+    wind_moved_up: bool = "windMovedUp",
     wall_slide_timer: f32 = "wallSlideTimer",
     wall_slide_dir: i8 = "wallSlideDir",
     jump_grace_timer: f32 = "jumpGraceTimer",

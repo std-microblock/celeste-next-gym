@@ -287,6 +287,7 @@ impl Simulator {
         initialize_move_blocks(&mut snapshot, &mut runtime_map);
         initialize_theo_crystals(&mut snapshot, &mut runtime_map);
         initialize_heart_gems(&mut snapshot, &mut runtime_map);
+        initialize_summit_gems(&mut snapshot, &runtime_map);
         initialize_rising_lavas(&mut snapshot, &mut runtime_map);
         initialize_sandwich_lavas(&mut snapshot, &mut runtime_map);
         initialize_gliders(&mut snapshot, &mut runtime_map);
@@ -4128,6 +4129,19 @@ fn initialize_heart_gems(p: &mut PlayerSnapshot, map: &mut Map) {
     }
 }
 
+fn initialize_summit_gems(p: &mut PlayerSnapshot, map: &Map) {
+    let count = map
+        .entities
+        .iter()
+        .filter(|entity| entity.kind == EntityKind::SummitGem)
+        .count();
+    p.summit_gems.truncate(count);
+    p.summit_gems.resize(count, 0);
+    if !p.time_rate.is_finite() || p.time_rate <= 0.0 {
+        p.time_rate = 1.0;
+    }
+}
+
 fn initialize_camera(p: &mut PlayerSnapshot, map: &Map) {
     if p.camera_initialized {
         return;
@@ -5719,6 +5733,31 @@ fn advance_heart_gems(p: &mut PlayerSnapshot) {
     }
 }
 
+/// `SummitGem.SmashRoutine`'s time-rate ramp (`SummitGem.cs:118-128`):
+/// `Engine.TimeRate = 0.5f; while (Engine.TimeRate < 1f) { Engine.TimeRate +=
+/// Engine.RawDeltaTime * 0.5f; yield return null; }`. The first increment runs
+/// in the same frame the gem is smashed (`advance_post_player_entities` follows
+/// `interact`); frozen frames never reach this point.
+fn advance_summit_gems(p: &mut PlayerSnapshot) {
+    for state in &mut p.summit_gems {
+        if *state == 3 {
+            // The smash frame itself already ran the routine's first
+            // `Engine.TimeRate += RawDeltaTime * 0.5f` step.
+            *state = 1;
+        } else if *state == 1 {
+            let raw_delta_time = if p.time_rate > 0.0 {
+                p.frame_delta_time / p.time_rate
+            } else {
+                DT
+            };
+            p.time_rate += raw_delta_time * 0.5;
+            if p.time_rate >= 1.0 {
+                *state = 2;
+            }
+        }
+    }
+}
+
 fn update_camera(p: &mut PlayerSnapshot, map: &Map) {
     if p.transition_timer > 0.0 || p.dead {
         return;
@@ -7019,6 +7058,7 @@ fn advance_post_player_entities(
     advance_exit_blocks(p, map);
     advance_theo_crystals(p, map);
     advance_heart_gems(p);
+    advance_summit_gems(p);
     advance_rising_lavas(p, map);
     advance_sandwich_lavas(p, map);
     advance_gliders(p, map);
@@ -7487,6 +7527,9 @@ fn step(
     advance_switch_gates(p, map, room);
     advance_post_player_entities(p, map, input, attachments);
     p.on_ground = grounded(p, map);
+    // Player.Update's last statement (`Player.cs:1945`): windMovedUp only
+    // describes the current frame's WindMover push.
+    p.wind_moved_up = false;
     Ok(())
 }
 
@@ -7803,8 +7846,23 @@ fn normal_update(p: &mut PlayerSnapshot, input: InputState, map: &Map, was_on_gr
     } else {
         FAST_MAX_FALL
     };
+    let glider_move_y = input.glider_move_y.unwrap_or(input.move_y);
     let target_max_fall = if holding_slow_fall(p) && p.force_move_x_timer <= 0.0 {
-        if input.move_y > 0 { 120.0 } else { 40.0 }
+        // Player.cs:3725. `GliderMoveY` is the same Up/Down axis with a lower
+        // threshold: down is the 120 fast-fall, up is 24 (or -32 while the wind
+        // mover pushed upward this frame), neutral is 40 (0 after an upward wind
+        // push).
+        if glider_move_y == 1 {
+            120.0
+        } else if p.wind_moved_up && glider_move_y == -1 {
+            -32.0
+        } else if glider_move_y == -1 {
+            24.0
+        } else if !p.wind_moved_up {
+            40.0
+        } else {
+            0.0
+        }
     } else if input.move_y > 0 && p.speed.y >= max_fall_cap {
         fast_max_fall_cap
     } else {
@@ -10497,6 +10555,22 @@ fn move_axis_amount_inner(
                     Some(DashCollision::Ignore) => return,
                     _ => {}
                 }
+                // Player.OnCollideH (`Player.cs:3178-3184`): a horizontal dash
+                // (Dash or RedDash) whose player is still `onGround` and whose
+                // 8x6 duck hitbox fits one pixel into the wall just plays the
+                // dash-slide: `Ducking = true; return;` keeps Speed.X intact
+                // (MoveHExact already zeroed the fractional remainder). This is
+                // the low-ceiling poke an 11-c dash does off a 1px clutter lip.
+                if matches!(p.state, PlayerState::Dash | PlayerState::RedDash)
+                    && p.on_ground
+                    && !map.solid_at(duck_player_rect(
+                        p.pos.x + sign as f32,
+                        p.pos.y,
+                    ))
+                {
+                    p.ducking = true;
+                    return;
+                }
                 if matches!(p.state, PlayerState::Dash | PlayerState::RedDash)
                     && p.speed.y == 0.0
                     && p.speed.x != 0.0
@@ -10616,8 +10690,14 @@ fn move_axis_amount_inner(
                             let offset = -(correction as f32);
                             let corrected = Vec2::new(p.pos.x + offset, p.pos.y);
                             if !grounded_at_position(p, map, corrected) {
-                                p.pos = Vec2::new(corrected.x, corrected.y + 1.0);
-                                p.movement_remainder.y = 0.0;
+                                // Player.OnCollideV calls MoveHExact(num) then MoveVExact(1):
+                                // whole-pixel moves that leave movementCounter untouched
+                                // unless a pixel is blocked. Clearing the remainder here put
+                                // the player a fraction of a pixel to the right of the ledge
+                                // corner, so the next leftward MoveH skipped the floor tile
+                                // it should have clipped (2-OldSite|0|10|19749).
+                                move_h_exact(p, map, offset as i32);
+                                move_v_exact(p, map, 1);
                                 return;
                             }
                         }
@@ -10627,8 +10707,8 @@ fn move_axis_amount_inner(
                             let offset = correction as f32;
                             let corrected = Vec2::new(p.pos.x + offset, p.pos.y);
                             if !grounded_at_position(p, map, corrected) {
-                                p.pos = Vec2::new(corrected.x, corrected.y + 1.0);
-                                p.movement_remainder.y = 0.0;
+                                move_h_exact(p, map, offset as i32);
+                                move_v_exact(p, map, 1);
                                 return;
                             }
                         }
@@ -10825,6 +10905,7 @@ fn interact(
     }
     let hitbox = current_player_rect(p, p.pos.x, p.pos.y);
     let mut heart_index = 0usize;
+    let mut summit_gem_index = 0usize;
     let mut rising_lava_index = 0usize;
     let mut sandwich_lava_index = 0usize;
     let mut bumper_index = 0usize;
@@ -10839,6 +10920,13 @@ fn interact(
         let current_heart = if entity.kind == EntityKind::HeartGem {
             let index = heart_index;
             heart_index += 1;
+            Some(index)
+        } else {
+            None
+        };
+        let current_summit_gem = if entity.kind == EntityKind::SummitGem {
+            let index = summit_gem_index;
+            summit_gem_index += 1;
             Some(index)
         } else {
             None
@@ -10907,6 +10995,7 @@ fn interact(
                 // hurtbox first reached it at 188676.
                 | EntityKind::Refill
                 | EntityKind::HeartGem
+                | EntityKind::SummitGem
                 | EntityKind::Puffer
                 | EntityKind::Strawberry
         ) {
@@ -11210,6 +11299,36 @@ fn interact(
                         // following frame.
                         heart.wait_frames = 2;
                     }
+                } else {
+                    point_bounce(p, target);
+                }
+            }
+            EntityKind::SummitGem => {
+                let Some(index) = current_summit_gem else {
+                    continue;
+                };
+                if !matches!(p.summit_gems.get(index), Some(0)) {
+                    continue;
+                }
+                let target = Vec2::new(
+                    entity.bounds.x + entity.bounds.width * 0.5,
+                    entity.bounds.y + entity.bounds.height * 0.5,
+                );
+                if p.dash_attack_timer > 0.0 || p.state == PlayerState::RedDash {
+                    // SummitGem.OnPlayer -> SmashRoutine: non-collidable, full
+                    // stamina, Freeze(0.1), TimeRate = 0.5 and a raw-time ramp
+                    // back to 1 at +RawDeltaTime*0.5 per unfrozen frame.
+                    p.summit_gems[index] = 3;
+                    p.stamina = 110.0;
+                    if p.freeze_timer < 0.1 {
+                        p.freeze_timer = 0.1;
+                    }
+                    let raw_delta_time = if p.time_rate > 0.0 {
+                        p.frame_delta_time / p.time_rate
+                    } else {
+                        DT
+                    };
+                    p.time_rate = 0.5 + raw_delta_time * 0.5;
                 } else {
                     point_bounce(p, target);
                 }
@@ -11892,6 +12011,7 @@ fn load_transition_room(
     initialize_move_blocks(p, map);
     initialize_theo_crystals(p, map);
     initialize_heart_gems(p, map);
+    initialize_summit_gems(p, map);
     initialize_rising_lavas(p, map);
     initialize_sandwich_lavas(p, map);
     initialize_gliders(p, map);
@@ -12258,6 +12378,11 @@ fn apply_wind_movement(p: &mut PlayerSnapshot, map: &mut Map) {
             } else {
                 return;
             }
+        }
+        if move_y < 0.0 {
+            // Player.WindMove (`Player.cs:3130`) sets windMovedUp before the
+            // actual MoveV; Player.Update clears it again at the end of the frame.
+            p.wind_moved_up = true;
         }
         move_axis_amount_silent(p, map, false, move_y);
     }
@@ -14460,7 +14585,12 @@ mod tests {
         // frame preserves that cap (rather than applying another 5 px/s
         // approach) before the second pickup starts.
         assert_eq!(trace.states[62].pos, Vec2::new(96.0, 381.0));
-        assert!((trace.states[62].speed.y - 40.0).abs() <= 0.01);
+        // Held Glider with MoveY = -1 is GliderMoveY = -1: target 24 (Player.cs:3725).
+        // Held Glider with MoveY = -1 is GliderMoveY = -1: Player.cs:3725
+        // targets 24 px/s, so the 300 px/s maxFall ramp is still descending at
+        // frame 62 (35) and only reaches the 24 px/s GliderSlowFall cap at 65.
+        assert!((trace.states[62].speed.y - 35.0).abs() <= 0.01);
+        assert!((trace.states[65].speed.y - 24.0).abs() <= 0.01);
     }
 
     #[test]
@@ -17741,7 +17871,11 @@ mod tests {
         let demo = simulate(start.clone(), &demo_inputs, &map, 20).unwrap();
         let normal = simulate(start, &normal_inputs, &map, 20).unwrap();
         assert!(demo.pos.x > 70.0);
-        assert_eq!(normal.pos.x, 36.0);
+        // Player.OnCollideH (`Player.cs:3180-3184`): any grounded horizontal
+        // dash that hits a wall whose next pixel fits the 8x6 duck hitbox sets
+        // Ducking = true and returns without killing Speed.X. The 6-pixel gap
+        // here is therefore entered by the plain horizontal dash as well.
+        assert!(normal.pos.x > 70.0);
         assert!(demo.demo_dashed);
     }
 

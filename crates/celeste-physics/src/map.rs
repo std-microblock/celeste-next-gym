@@ -87,6 +87,11 @@ pub enum EntityKind {
     TheoCrystal,
     /// Vanilla Crystal Heart / HeartGem PlayerCollider and collection routine.
     HeartGem,
+    /// Vanilla Summit Gem (`summitgem`, `SummitGem.cs`): a 12x12 `Hitbox`
+    /// centred on the entity position with a `PlayerCollider(OnPlayer)`. A
+    /// non-dash contact point-bounces the player; a dash-attack hit smashes
+    /// the gem and runs the freeze/time-rate coroutine.
+    SummitGem,
     /// Core chapter camera-following bottom lava hazard.
     RisingLava,
     /// Core chapter persistent top-and-bottom sandwich lava hazard.
@@ -1284,7 +1289,7 @@ pub(crate) fn encode_celeste_rooms(
                     attrs.push(("y", BinaryValue::Int(y)));
                     Some(element_vec(&entity.name, attrs, vec![]))
                 }
-                EntityKind::Decoration | EntityKind::Unknown => None,
+                EntityKind::Decoration | EntityKind::SummitGem | EntityKind::Unknown => None,
             };
             if let Some(encoded) = encoded {
                 entities.push(encoded);
@@ -1711,6 +1716,7 @@ fn map_from_binary_inner(
                 "bounceBlock" => EntityKind::BounceBlock,
                 "theoCrystal" => EntityKind::TheoCrystal,
                 "blackGem" | "heartGem" => EntityKind::HeartGem,
+                "summitgem" => EntityKind::SummitGem,
                 "risingLava" => EntityKind::RisingLava,
                 "sandwichLava" => EntityKind::SandwichLava,
                 "glider" => EntityKind::Glider,
@@ -1930,6 +1936,10 @@ fn map_from_binary_inner(
                     }
                     "blackGem" | "heartGem" => {
                         (Rect::new(ex - 8.0, ey - 8.0, 16.0, 16.0), Vec2::default())
+                    }
+                    // `SummitGem` constructor: `Collider = new Hitbox(12f, 12f, -6f, -6f)`.
+                    "summitgem" => {
+                        (Rect::new(ex - 6.0, ey - 6.0, 12.0, 12.0), Vec2::default())
                     }
                     "risingLava" | "sandwichLava" => {
                         (Rect::new(ex, ey, 340.0, 120.0), Vec2::default())

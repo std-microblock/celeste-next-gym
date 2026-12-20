@@ -58,6 +58,7 @@ impl FrameButtons {
             grab_held: self.grab,
             talk_pressed: false,
             feather: Default::default(),
+            glider_move_y: None,
             frame_delta_time_bits: None,
             // This reader derives raw press edges from the held flags, so the
             // simulator keeps its own `VirtualButton` buffer for them.
