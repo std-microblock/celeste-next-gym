@@ -29180,6 +29180,24 @@ mod tests {
         assert!((p.speed.y - 7.500_015).abs() < 0.0001);
     }
     #[test]
+    fn entering_swim_from_normal_runs_normal_end() {
+        // `Player.cs:1821-1824` sets `StateMachine.State = 3` from StNormal, so
+        // the setter runs `NormalEnd` (`Player.cs:3536-3541`) before SwimBegin.
+        let p = PlayerSnapshot {
+            pos: Vec2::new(504.0, 456.0),
+            wall_boost_timer: 0.2,
+            wall_boost_dir: 1,
+            wall_speed_retention_timer: 0.1,
+            hop_wait_x: 1,
+            ..PlayerSnapshot::default()
+        };
+        let p = simulate(p, &[InputState::default()], &water_map(), 1).unwrap();
+        assert_eq!(p.state, PlayerState::Swim);
+        assert_eq!(p.wall_boost_timer, 0.0);
+        assert_eq!(p.wall_speed_retention_timer, 0.0);
+        assert_eq!(p.hop_wait_x, 0);
+    }
+    #[test]
     fn underwater_swim_uses_sixty_horizontal_max() {
         let p = PlayerSnapshot {
             pos: Vec2::new(504.0, 456.0),
