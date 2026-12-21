@@ -834,6 +834,13 @@ pub struct PlayerSnapshot {
     /// force-move override cached in `Player.moveX`.
     #[serde(default)]
     pub raw_input_move_x: i8,
+    /// `Player.climbTriggerDir` (`Player.cs:463`): set by `ClimbTrigger`
+    /// (`:3552`) and cleared at the start of every `Player.Update` (`:1437`).
+    /// `Player.IsRiding(Solid)` (`:3026-3029`) probes the collider shifted one
+    /// pixel sideways while it is non-zero, so a wall-grabbing player counts as
+    /// a rider of the wall's Solid for that frame.
+    #[serde(default)]
+    pub climb_trigger_dir: i8,
     pub force_move_x: i8,
     pub force_move_x_timer: f32,
     /// A neutral wall jump performed on the first NormalUpdate after a room
@@ -1155,6 +1162,7 @@ impl Default for PlayerSnapshot {
             max_fall: 160.0,
             move_x: 0,
             raw_input_move_x: 0,
+            climb_trigger_dir: 0,
             force_move_x: 0,
             force_move_x_timer: 0.0,
             neutral_wall_jump_friction_delay: 0,

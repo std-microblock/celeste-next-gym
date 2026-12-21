@@ -6160,11 +6160,17 @@ fn sine_in(value: f32) -> f32 {
 fn player_riding_solid(p: &PlayerSnapshot, bounds: Rect) -> bool {
     match p.state {
         PlayerState::Attract => false,
+        PlayerState::IntroMoonJump => false,
         PlayerState::DreamDash => bounds.intersects(current_player_rect(p, p.pos.x, p.pos.y)),
         PlayerState::Climb | PlayerState::HitSquash => {
             let facing = if p.facing { 1.0 } else { -1.0 };
             bounds.intersects(current_player_rect(p, p.pos.x + facing, p.pos.y))
         }
+        _ if p.climb_trigger_dir != 0 => bounds.intersects(current_player_rect(
+            p,
+            p.pos.x + p.climb_trigger_dir as f32,
+            p.pos.y,
+        )),
         _ => bounds.intersects(current_player_rect(p, p.pos.x, p.pos.y + 1.0)),
     }
 }
@@ -10121,6 +10127,9 @@ fn step(
         }
     }
     tick_timers(p);
+    // `Player.Update` (`Player.cs:1437`): cleared at the start of every update
+    // before the state callback can call `ClimbTrigger`.
+    p.climb_trigger_dir = 0;
     if p.wall_slide_dir != 0 {
         p.wall_slide_timer = (p.wall_slide_timer - p.frame_delta_time).max(0.0);
     }
@@ -10918,6 +10927,13 @@ fn normal_update(p: &mut PlayerSnapshot, input: InputState, map: &Map, was_on_gr
             p.wall_slide_dir = facing_dir;
         }
         if p.wall_slide_dir != 0 {
+            // `Player.cs:3757-3760`: grabbing while wall-sliding calls
+            // `ClimbTrigger(wallSlideDir)`. `Player.IsRiding(Solid)` then
+            // probes one pixel into that wall, so Solids (ZipMover, Floaty,
+            // ...) see the player as a rider for this frame.
+            if input.grab_held {
+                p.climb_trigger_dir = p.wall_slide_dir;
+            }
             // Player.cs:3762-3765: a wall next to a ClimbBlocker only ever
             // reaches the slowest quarter of the slide ramp.
             if p.wall_slide_timer > 0.6
