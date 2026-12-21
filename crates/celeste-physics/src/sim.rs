@@ -13964,17 +13964,6 @@ fn advance_post_player_entities(
     advance_crush_and_dash_blocks(p, map);
     advance_move_blocks(p, map, input, attachments);
     advance_lightning_boxes(p, map);
-    // In a room whose `WindController` ticks after the persistent Player, it was
-    // added by `Level.LoadLevel` before the freshly loaded room entities
-    // (`Level.cs:440` vs `:468`), so same-depth map entities such as
-    // `FallingBlock` observe the post-wind position. Negative-depth entities
-    // still update before the wind, which is why the push is only brought
-    // forward to here rather than to the top of this pass.
-    let wind_before_falling_blocks = wind_controller_precedes_falling_blocks(p, map);
-    if wind_before_falling_blocks {
-        advance_wind_controller(p);
-        apply_wind_movement(p, map);
-    }
     advance_falling_blocks(p, map, attachments);
     advance_exit_blocks(p, map);
     advance_theo_crystals(p, map);
@@ -14903,6 +14892,19 @@ fn step(
         detect_badeline_boost_trigger(p, map)
     };
     enforce_level_bounds(p, map, attachments, room);
+    // `WindController` has depth 0 like the Player, so when its entity-list slot
+    // follows the persistent Player it updates right after `Player.Update`
+    // (`Player.cs:1945` cleared `windMovedUp` at that point) and before every
+    // negative-depth room entity (`SwitchGate`/`Platform` -9000, `DreamBlock`
+    // -11000, `FallingBlock` 0 added after the controller, ...). Its `WindMove`
+    // whole-pixel push therefore shares the post-Player `movementCounter` and is
+    // blocked by solids at their pre-update positions of this frame.
+    p.wind_moved_up = false;
+    if wind_after_player {
+        p.on_ground = grounded(p, map);
+        advance_wind_controller(p);
+        apply_wind_movement(p, map);
+    }
     // The map loader adds Player before vanilla room entities, so ZipMover's
     // coroutine and Solid carry/push run after Player.Update. A lift speed
     // written by the previous ZipMover update is therefore visible to the
@@ -14923,19 +14925,6 @@ fn step(
         moving_dream_blocks_before_player,
     );
     p.on_ground = grounded(p, map);
-    // Player.Update's last statement (`Player.cs:1945`): windMovedUp only
-    // describes the current frame's WindMover push.
-    p.wind_moved_up = false;
-    if wind_after_player && !wind_controller_precedes_falling_blocks(p, map) {
-        // This room's entity order puts the WindController after
-        // `Player.Update` (see the ordering comment near the top of `step`). `WindMove`
-        // therefore sees the post-Player position, `Speed`, state and
-        // `onGround` probe, and its whole-pixel move shares `movementCounter`
-        // with the player's movement. Its `windMovedUp` write survives into
-        // the next frame because `Player.Update` has already cleared it.
-        advance_wind_controller(p);
-        apply_wind_movement(p, map);
-    }
     // `Lookout` has `Depth = -8500` (`Lookout.cs:200`), so its `Update` (the TalkComponent poll
     // and `LookRoutine` coroutine) runs after the equal-depth `WindController` (`WindController`
     // sits at depth 0) and after every ordinary room entity, but before `BadelineBoost`
@@ -14975,17 +14964,6 @@ fn step(
     p.clutter_press_pending = None;
     p.clutter_press_solid = None;
     Ok(())
-}
-
-/// Whether this room's `WindController` runs before its `FallingBlock`s in the
-/// same frame: only the after-Player placement exists in rooms that have any,
-/// and those controllers were appended before the freshly loaded room entities.
-fn wind_controller_precedes_falling_blocks(p: &PlayerSnapshot, map: &Map) -> bool {
-    p.wind_after_player
-        && map
-            .entities
-            .iter()
-            .any(|entity| entity.kind == EntityKind::FallingBlock)
 }
 
 /// `Player.RefillDash()` (`Player.cs`):
