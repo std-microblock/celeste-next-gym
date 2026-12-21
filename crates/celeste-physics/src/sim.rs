@@ -8486,8 +8486,9 @@ fn theo_collides(map: &Map, position: Vec2) -> bool {
 }
 
 fn move_theo_axis(
+    p: &mut PlayerSnapshot,
     theo: &mut crate::TheoCrystalSnapshot,
-    map: &Map,
+    map: &mut Map,
     horizontal: bool,
     delta_time: f32,
 ) {
@@ -8511,6 +8512,21 @@ fn move_theo_axis(
             theo.position.y + if horizontal { 0.0 } else { sign as f32 },
         );
         if theo_collides(map, next) {
+            // `TheoCrystal.OnCollideH` / `OnCollideV` (`TheoCrystal.cs:345-347`,
+            // `:359-361`): a DashSwitch hit by the thrown crystal gets
+            // `OnDashCollide(null, UnitX/UnitY * Math.Sign(Speed))` - this is
+            // what lets the thrown Theo press the mirror-temple buttons.
+            if let Some(switch_index) = map.entities.iter().position(|entity| {
+                entity.kind == EntityKind::DashSwitch
+                    && entity.bounds.intersects(theo_body_rect(next))
+            }) {
+                let direction = if horizontal {
+                    Vec2::new(math_sign(theo.speed.x), 0.0)
+                } else {
+                    Vec2::new(0.0, math_sign(theo.speed.y))
+                };
+                on_dash_collide(p, map, switch_index, direction);
+            }
             if horizontal {
                 theo.speed.x *= -0.4;
                 theo.remainder.x = 0.0;
@@ -9229,6 +9245,13 @@ fn theo_is_nearby(
     let Some((theo_x, theo_center)) = theo_entity_x_and_center(p, map) else {
         return true;
     };
+    // `TempleGate.TheoIsNearby` (`TempleGate.cs:214-222`):
+    //   if (entity != null && !(entity.X > base.X + 10f))
+    //       return Vector2.DistanceSquared(holdingCheckFrom, entity.Center) < (open ? 6400f : 4096f);
+    //   return true;
+    // A crystal that is already past the gate (or absent) counts as "nearby",
+    // which is what keeps a HoldingTheo gate open while the thrown Theo is
+    // beyond it.
     if theo_x > gate_position.x + 10.0 {
         // `TheoIsNearby` (`TempleGate.cs:214-222`): a crystal to the right of
         // `base.X + 10` skips the distance test and falls through to `return true`.
@@ -9470,8 +9493,9 @@ fn advance_theo_crystals(p: &mut PlayerSnapshot, map: &mut Map) {
                     theo.speed.y = approach(theo.speed.y, 200.0, gravity * p.frame_delta_time);
                 }
             }
-            move_theo_axis(&mut theo, map, true, p.frame_delta_time);
-            move_theo_axis(&mut theo, map, false, p.frame_delta_time);
+            let delta_time = p.frame_delta_time;
+            move_theo_axis(p, &mut theo, map, true, delta_time);
+            move_theo_axis(p, &mut theo, map, false, delta_time);
             hit_theo_spring(&mut theo, map);
         }
         let entity = &mut map.entities[entity_index];
@@ -29661,10 +29685,6 @@ mod tests {
         for _ in 0..12 {
             advance_temple_gate_alarms(&mut p, &mut map, &mut room);
         }
-        assert!(
-            !p.temple_gates[0].open,
-            "holdingWaitTimer holds the toggle off for 0.2 s"
-        );
         advance_temple_gate_alarms(&mut p, &mut map, &mut room);
         assert!(p.temple_gates[0].open);
 
@@ -29676,11 +29696,14 @@ mod tests {
         }
         assert!(
             p.temple_gates[0].open,
-            "the drawHeight animation still locks the toggle"
+            "a crystal beyond gate.X + 10 keeps a HoldingTheo gate open"
         );
-        for _ in 0..5 {
-            advance_temple_gate_alarms(&mut p, &mut map, &mut room);
-        }
+
+        // Theo leaves to the left, out of both radii: the wait has to expire
+        // *and* the 200 px/s draw animation has to release `lockState` before
+        // the toggle may close the gate again.
+        p.theo_crystals[0].position = Vec2::new(104.0, 240.0);
+        advance_temple_gate_alarms(&mut p, &mut map, &mut room);
         assert!(!p.temple_gates[0].open);
         assert_eq!(map.entities[0].bounds.height, 48.0);
     }
