@@ -2498,6 +2498,68 @@ fn map_from_binary_inner(
         }
     }
 
+    // `Decal.Added` (`Decal.cs:184-210`) turns a handful of decals into invisible
+    // `Solid`s via `MakeSolid` (`Decal.cs:402-409`): the Resort roof pieces
+    // (`3-resort/roofcenter*` -> 16x8 at (-8,-4); `3-resort/roofedge*` -> 8x8
+    // at (scaleX < 0 ? 0 : -8, -4)), the bridge columns / broken elevator and
+    // Cliffside's `bridge_a` (48x8 at (-24,0)). `Level.LoadLevel` adds every
+    // `FgDecals`/`BgDecals` entry (`Level.cs:1289-1296`), so those Solids exist
+    // from the first frame even though no map entity or `solids` cell describes
+    // them. The name is normalised like `Decal`'s constructor (`Decal.cs:158-162`):
+    // path under `decals/`, extension removed, backslashes to `/`, lowercase.
+    for decals in level
+        .children
+        .iter()
+        .filter(|e| e.name == "fgdecals" || e.name == "bgdecals")
+    {
+        for decal in &decals.children {
+            let Some(texture) = attr_text(decal, "texture") else {
+                continue;
+            };
+            let normalized = texture.replace('\\', "/");
+            let stem = normalized.rsplit('/').next().unwrap_or(&normalized);
+            let stem = stem.rsplit_once('.').map_or(stem, |(s, _)| s);
+            let dir = normalized.rsplit_once('/').map_or("", |(d, _)| d);
+            let key = format!("{dir}/{stem}").to_ascii_lowercase();
+            let dx = x + attr_f32(decal, "x", 0.0);
+            let dy = y + attr_f32(decal, "y", 0.0);
+            let scale_x = attr_f32(decal, "scaleX", 1.0);
+            match key.as_str() {
+                "3-resort/roofcenter"
+                | "3-resort/roofcenter_b"
+                | "3-resort/roofcenter_c"
+                | "3-resort/roofcenter_d" => {
+                    map.solids.push(Rect::new(dx - 8.0, dy - 4.0, 16.0, 8.0));
+                }
+                "3-resort/roofedge"
+                | "3-resort/roofedge_b"
+                | "3-resort/roofedge_c"
+                | "3-resort/roofedge_d" => {
+                    map.solids.push(Rect::new(
+                        dx + if scale_x < 0.0 { 0.0 } else { -8.0 },
+                        dy - 4.0,
+                        8.0,
+                        8.0,
+                    ));
+                }
+                "3-resort/bridgecolumntop" => {
+                    map.solids.push(Rect::new(dx - 8.0, dy - 8.0, 16.0, 8.0));
+                    map.solids.push(Rect::new(dx - 5.0, dy, 10.0, 8.0));
+                }
+                "3-resort/bridgecolumn" => {
+                    map.solids.push(Rect::new(dx - 5.0, dy - 8.0, 10.0, 16.0));
+                }
+                "3-resort/brokenelevator" => {
+                    map.solids.push(Rect::new(dx - 16.0, dy - 20.0, 32.0, 48.0));
+                }
+                "4-cliffside/bridge_a" => {
+                    map.solids.push(Rect::new(dx - 24.0, dy, 48.0, 8.0));
+                }
+                _ => {}
+            }
+        }
+    }
+
     if let Some(triggers) = level.children.iter().find(|e| e.name == "triggers") {
         for trigger in &triggers.children {
             if trigger.name == "windAttackTrigger" {
