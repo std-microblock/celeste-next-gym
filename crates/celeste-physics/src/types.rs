@@ -166,6 +166,10 @@ pub struct MoveBlockSnapshot {
     pub start: Vec2,
     pub visible: bool,
     pub static_movers_enabled: bool,
+    /// `MoveBlock.triggered` (`MoveBlock.cs:282`, set by `OnStaticMoverTrigger`
+    /// `:628-631`): a spring bounce on the block starts its controller exactly
+    /// like a rider does (`:368-377`).
+    pub triggered: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

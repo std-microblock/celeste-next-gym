@@ -3073,10 +3073,22 @@ fn advance_floaty_blocks(
         && let Some(group) = groups
             .iter_mut()
             .find(|group| group.members[0].entity_index == hit)
-        && group.dash_ease <= 0.2
     {
-        group.dash_ease = 1.0;
-        group.dash_direction = direction;
+        if direction == Vec2::default() {
+            // `FloatySpaceBlock.OnStaticMoverTrigger` floor-spring arm
+            // (`FloatySpaceBlock.cs:112-114`): `sinkTimer = 0.5f`.
+            group.sink_timer = 0.5;
+        } else if direction.x.abs() > 1.5 {
+            // Spring wall arms (`FloatySpaceBlock.cs:115-123`) overwrite
+            // `dashEase`/`dashDirection` unconditionally; `|x| == 2` is the
+            // sentinel for that path.
+            group.dash_ease = 1.0;
+            group.dash_direction = Vec2::new(direction.x.signum(), 0.0);
+        } else if group.dash_ease <= 0.2 {
+            // `OnDash` (`:211-215`) requires `dashEase <= 0.2f`.
+            group.dash_ease = 1.0;
+            group.dash_direction = direction;
+        }
     }
     for group in groups.iter_mut() {
         let mut ridden = false;
@@ -5379,9 +5391,16 @@ struct MovingPlatformState {
 const MOVING_PLATFORM_TWEEN_DURATION: f32 = 2.0;
 
 /// `Spring.BounceAnimate` -> `staticMover.TriggerPlatform()` -> `StaticMover.TriggerPlatform`
-/// -> `Platform.OnStaticMoverTrigger`; only `MovingPlatform` reacts, setting `sinkTimer = 0.4f`
-/// (`MovingPlatform.cs:68-71`).
+/// -> `Platform.OnStaticMoverTrigger` (`Spring.cs:160`, `StaticMover.cs:83-88`):
+///
+/// * `MovingPlatform`: `sinkTimer = 0.4f` (`MovingPlatform.cs:82-85`);
+/// * `FallingBlock`: `Triggered = true` (`FallingBlock.cs:80-86`);
+/// * `FloatySpaceBlock`: a floor spring re-arms `sinkTimer = 0.5f`, a wall spring sets
+///   `dashEase = 1f` and kicks `dashDirection` away from the wall
+///   (`FloatySpaceBlock.cs:106-125`).
 fn trigger_moving_platform_sink(
+    p: &mut PlayerSnapshot,
+    map: &Map,
     attachments: &[Option<StaticMoverAttachment>],
     moving_platforms: &mut [MovingPlatformState],
     spring_index: usize,
@@ -5389,10 +5408,54 @@ fn trigger_moving_platform_sink(
     let Some(attachment) = attachments.get(spring_index).and_then(|a| *a) else {
         return;
     };
+    let platform_index = attachment.platform_index;
     for state in moving_platforms.iter_mut() {
-        if state.entity_index == attachment.platform_index {
+        if state.entity_index == platform_index {
             state.sink_timer = 0.4;
         }
+    }
+    match map.entities[platform_index].kind {
+        EntityKind::FallingBlock => {
+            if let Some(index) = falling_block_entity_indices(map)
+                .iter()
+                .position(|&candidate| candidate == platform_index)
+                && let Some(block) = p.falling_blocks.get_mut(index)
+            {
+                block.triggered = true;
+            }
+        }
+        EntityKind::MoveBlock => {
+            if let Some(index) = move_block_entity_indices(map)
+                .iter()
+                .position(|&candidate| candidate == platform_index)
+                && let Some(block) = p.move_blocks.get_mut(index)
+                && block.phase == 0
+            {
+                // The Controller clears `triggered` every time it starts an
+                // idle pass (`MoveBlock.cs:372`), so a trigger only has an
+                // effect while the block is Idling.
+                block.triggered = true;
+            }
+        }
+        EntityKind::FloatySpaceBlock => {
+            // Only the group's master runs `Update` and reads `dashEase` /
+            // `sinkTimer` (`FloatySpaceBlock.cs:222`), so a trigger on another
+            // member has no observable effect.
+            let spring = &map.entities[spring_index];
+            let pending = if spring.direction.y < 0.0 {
+                // Floor spring: `sinkTimer = 0.5f`. A zero direction is the
+                // sentinel for the sink branch in `advance_floaty_blocks`.
+                Vec2::default()
+            } else if spring.direction.x > 0.0 {
+                // `Orientations.WallLeft`: `dashDirection = -Vector2.UnitX`.
+                Vec2::new(-2.0, 0.0)
+            } else {
+                // `Orientations.WallRight`: `dashDirection = Vector2.UnitX`.
+                Vec2::new(2.0, 0.0)
+            };
+            p.pending_floaty_dash = Some((platform_index, pending));
+        }
+        _ => {}
     }
 }
 
@@ -7351,7 +7414,8 @@ fn advance_move_blocks(
             0 => {
                 state.visible = true;
                 state.static_movers_enabled = true;
-                if player_riding_solid(p, map.entities[entity_index].bounds) {
+                if state.triggered || player_riding_solid(p, map.entities[entity_index].bounds) {
+                    state.triggered = false;
                     state.phase = 1;
                     state.wait_timer = 0.2;
                 }
@@ -7930,6 +7994,9 @@ fn advance_puffers(p: &mut PlayerSnapshot, map: &mut Map, input: InputState) {
                     {
                         explosion = Some(state.center);
                     }
+                    if explosion.is_none() {
+                        puffer_spring_colliders(state, map);
+                    }
                 }
                 1 => {
                     // `Puffer.Update` `States.Hit` (`Puffer.cs:413-442`):
@@ -7939,36 +8006,8 @@ fn advance_puffers(p: &mut PlayerSnapshot, map: &mut Map, input: InputState) {
                     state.last_speed_position = state.center;
                     let dx = state.hit_speed.x * dt;
                     let dy = state.hit_speed.y * dt;
-                    state.remainder.x += dx;
-                    let mx = state.remainder.x.round_ties_even();
-                    state.remainder.x -= mx;
-                    let sx = mx.signum();
-                    for _ in 0..mx.abs() as i32 {
-                        let next = Vec2::new(state.center.x + sx, state.center.y);
-                        if map.solid_at(Rect::new(next.x - 6.0, next.y - 5.0, 12.0, 10.0)) {
-                            state.hit_speed.x *= -0.8;
-                            state.remainder.x = 0.0;
-                            break;
-                        }
-                        state.center.x += sx;
-                    }
-                    state.remainder.y += dy;
-                    let my = state.remainder.y.round_ties_even();
-                    state.remainder.y -= my;
-                    let sy = my.signum();
-                    for _ in 0..my.abs() as i32 {
-                        let next = Vec2::new(state.center.x, state.center.y + sy);
-                        if map.solid_at(Rect::new(next.x - 6.0, next.y - 5.0, 12.0, 10.0)) {
-                            if sy > 0.0 {
-                                state.hit_speed.y *= -0.2;
-                            } else {
-                                state.hit_speed.y = 0.0;
-                            }
-                            state.remainder.y = 0.0;
-                            break;
-                        }
-                        state.center.y += sy;
-                    }
+                    puffer_hit_move(state, map, true, dx, true);
+                    puffer_hit_move(state, map, false, dy, true);
                     state.anchor = state.center;
                     state.hit_speed.x = approach(state.hit_speed.x, 0.0, 150.0 * dt);
                     state.hit_speed =
@@ -7982,12 +8021,21 @@ fn advance_puffers(p: &mut PlayerSnapshot, map: &mut Map, input: InputState) {
                     } else if state.center.y - 5.0 >= map.bounds.bottom() + 5.0 {
                         state.state = 2;
                         state.gone_timer = 2.5;
-                    } else if state.hit_speed == Vec2::default() {
-                        state.state = 0;
-                        state.last_sine_position = state.center;
-                        state.last_speed_position = state.center;
-                        state.anchor = state.center;
-                        state.idle_sine_counter = 0.0;
+                    } else {
+                        // `Puffer.Update` (`Puffer.cs:431-434`): every `PufferCollider`
+                        // in the scene (the springs' `OnPuffer` -> `HitSpring` hooks)
+                        // is checked at the end of the Hit state, using the Puffer's
+                        // own `Hitbox(12, 10, -6, -5)`. A spring that accepts
+                        // (`Puffer.cs:464-501`) re-launches the Puffer and keeps it
+                        // in Hit.
+                        puffer_spring_colliders(state, map);
+                        if state.hit_speed == Vec2::default() {
+                            state.state = 0;
+                            state.last_sine_position = state.center;
+                            state.last_speed_position = state.center;
+                            state.anchor = state.center;
+                            state.idle_sine_counter = 0.0;
+                        }
                     }
                 }
                 2 => {
@@ -8017,6 +8065,165 @@ fn advance_puffers(p: &mut PlayerSnapshot, map: &mut Map, input: InputState) {
         }
         let entity = &mut map.entities[entity_index];
         entity.bounds = Rect::new(live_center.x - 6.0, live_center.y - 5.0, 12.0, 10.0);
+    }
+}
+
+/// `Spring`'s `PufferCollider` shape (`Spring.cs:76-89`) relative to the decoded
+/// spring collider bounds.
+fn puffer_spring_rect(spring: &crate::Entity) -> Rect {
+    if spring.direction.y < 0.0 {
+        Rect::new(
+            spring.bounds.x,
+            spring.bounds.bottom() - 10.0,
+            spring.bounds.width,
+            10.0,
+        )
+    } else if spring.direction.x > 0.0 {
+        Rect::new(spring.bounds.x, spring.bounds.y, 12.0, spring.bounds.height)
+    } else {
+        Rect::new(
+            spring.bounds.x - 6.0,
+            spring.bounds.y,
+            12.0,
+            spring.bounds.height,
+        )
+    }
+}
+
+/// `Spring.CenterX` / `Spring.CenterY` (`Entity.CenterX/Y` over the spring's own
+/// collider) in terms of the decoded collider bounds.
+fn puffer_spring_center(spring: &crate::Entity) -> Vec2 {
+    if spring.direction.y < 0.0 {
+        Vec2::new(
+            spring.bounds.x + spring.bounds.width * 0.5,
+            spring.bounds.bottom() - 3.0,
+        )
+    } else {
+        Vec2::new(
+            spring.bounds.x + spring.bounds.width * 0.5,
+            spring.bounds.y + spring.bounds.height * 0.5,
+        )
+    }
+}
+
+/// `Actor.MoveH`/`MoveV` with a collision flag and the concrete movement the
+/// Puffer does (no collide callback) - shared by the Hit state movement and the
+/// spring's `MoveTowardsX/Y` (which use `Actor.MoveToX/Y`).
+///
+/// `on_collide` selects the Hit state's callbacks: `OnCollideH` reverses
+/// `hitSpeed.X * -0.8` (`Puffer.cs:135-138`) and `OnCollideV` applies its
+/// ledge-nudge (`:140-159`).
+fn puffer_hit_move(
+    state: &mut crate::PufferSnapshot,
+    map: &Map,
+    horizontal: bool,
+    amount: f32,
+    on_collide: bool,
+) {
+    let remainder = if horizontal {
+        &mut state.remainder.x
+    } else {
+        &mut state.remainder.y
+    };
+    *remainder += amount;
+    let mut steps = remainder.round_ties_even() as i32;
+    *remainder -= steps as f32;
+    let sign = steps.signum();
+    while steps != 0 {
+        let next = Vec2::new(
+            state.center.x + if horizontal { sign as f32 } else { 0.0 },
+            state.center.y + if horizontal { 0.0 } else { sign as f32 },
+        );
+        if map.solid_at(Rect::new(next.x - 6.0, next.y - 5.0, 12.0, 10.0)) {
+            if horizontal {
+                if on_collide {
+                    state.hit_speed.x *= -0.8;
+                }
+                state.remainder.x = 0.0;
+            } else {
+                state.remainder.y = 0.0;
+                if on_collide && sign > 0 && puffer_ledge_nudge(state, map) {
+                    return;
+                }
+                if on_collide && sign > 0 {
+                    state.hit_speed.y *= -0.2;
+                }
+            }
+            return;
+        }
+        state.center = next;
+        steps -= sign;
+    }
+}
+
+/// `Puffer.OnCollideV` (`Puffer.cs:140-158`): when falling onto a solid, try
+/// shifting one or two pixels to either side where the Puffer is neither
+/// blocked nor grounded, and take that pixel instead of bouncing.
+fn puffer_ledge_nudge(state: &mut crate::PufferSnapshot, map: &Map) -> bool {
+    for i in [-1.0_f32, 1.0] {
+        for j in [1.0_f32, 2.0] {
+            let vector = Vec2::new(state.center.x + j * i, state.center.y);
+            let body = Rect::new(vector.x - 6.0, vector.y - 5.0, 12.0, 10.0);
+            let below = Rect::new(vector.x - 6.0, vector.y - 5.0 + 1.0, 12.0, 10.0);
+            if !map.solid_at(body) && !map.solid_at(below) {
+                state.center = vector;
+                state.remainder.y = 0.0;
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `Actor.MoveTowardsX/Y` + `MoveToX/Y`: move an exact (counter-inclusive)
+/// position toward a target by at most `max_amount` on one axis.
+fn puffer_move_towards(
+    state: &mut crate::PufferSnapshot,
+    map: &Map,
+    horizontal: bool,
+    target: f32,
+    max_amount: f32,
+) {
+    let exact = if horizontal {
+        state.center.x + state.remainder.x
+    } else {
+        state.center.y + state.remainder.y
+    };
+    let to = approach(exact, target, max_amount);
+    puffer_hit_move(state, map, horizontal, to - exact, false);
+}
+
+/// `Puffer.Update`'s `foreach (PufferCollider component in ...) component.Check(this)`
+/// (`Puffer.cs:406-409` in Idle, `:431-434` in Hit): `Spring.OnPuffer`
+/// (`Spring.cs:173-179`) calls `Puffer.HitSpring` (`Puffer.cs:464-501`), which
+/// re-launches the Puffer off the spring and pulls it toward the spring centre.
+fn puffer_spring_colliders(state: &mut crate::PufferSnapshot, map: &Map) {
+    for spring in &map.entities {
+        if spring.kind != EntityKind::Spring {
+            continue;
+        }
+        let body = Rect::new(state.center.x - 6.0, state.center.y - 5.0, 12.0, 10.0);
+        if !body.intersects(puffer_spring_rect(spring)) {
+            continue;
+        }
+        let center = puffer_spring_center(spring);
+        if spring.direction.y < 0.0 {
+            if state.hit_speed.y >= 0.0 {
+                state.hit_speed = Vec2::new(0.0, -224.0);
+                state.state = 1;
+                puffer_move_towards(state, map, true, center.x, 4.0);
+            }
+        } else if spring.direction.x > 0.0 {
+            if state.hit_speed.x <= 60.0 {
+                state.hit_speed = Vec2::new(280.0, 0.0);
+                state.state = 1;
+                puffer_move_towards(state, map, false, center.y, 4.0);
+            }
+        } else if state.hit_speed.x >= -60.0 {
+            state.hit_speed = Vec2::new(-280.0, 0.0);
+            state.state = 1;
+            puffer_move_towards(state, map, false, center.y, 4.0);
+        }
     }
 }
 
@@ -9800,6 +10007,14 @@ fn falling_block_entity_indices(map: &Map) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter_map(|(index, entity)| (entity.kind == EntityKind::FallingBlock).then_some(index))
+        .collect()
+}
+
+fn move_block_entity_indices(map: &Map) -> Vec<usize> {
+    map.entities
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entity)| (entity.kind == EntityKind::MoveBlock).then_some(index))
         .collect()
 }
 
@@ -15311,11 +15526,19 @@ fn interact(
                 if entity.direction.y < 0.0 {
                     if p.speed.y >= 0.0 {
                         super_bounce(p, map, entity.bounds.y);
-                        trigger_moving_platform_sink(attachments, moving_platforms, entity_index);
+                        trigger_moving_platform_sink(
+                            p,
+                            map,
+                            attachments,
+                            moving_platforms,
+                            entity_index,
+                        );
                     }
                 } else if entity.direction.x != 0.0 {
                     if side_bounce(p, map, entity.direction.x.signum() as i8, entity.bounds) {
                         trigger_moving_platform_sink(
+                            p,
+                            map,
                             attachments,
                             moving_platforms,
                             entity_index,
