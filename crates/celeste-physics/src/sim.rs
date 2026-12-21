@@ -17525,6 +17525,17 @@ fn swim_rise_check(p: &PlayerSnapshot, map: &Map) -> bool {
 }
 
 fn enter_swim(p: &mut PlayerSnapshot) {
+    // `Player.cs:1821-1824`: `StateMachine.State = 3` from `StNormal` in
+    // `Player.Update`'s water check runs the state setter, which calls
+    // `ends[0]()` (`NormalEnd`, `Player.cs:3536-3541`) before `SwimBegin`.
+    // `NormalEnd` clears the wall-boost / wall-speed-retention windows and
+    // `hopWaitX`; without it a `ClimbJump` executed by `DashUpdate` earlier in
+    // the same frame (grab held, `moveX == 0`, `wallBoostTimer = 0.2`) kept a
+    // stale boost that later paid +27.5 stamina and overwrote `Speed.X`
+    // (`6-Reflection|0|b-02|92983`).
+    if p.state == PlayerState::Normal {
+        normal_end(p);
+    }
     p.state = PlayerState::Swim;
     if p.speed.y > 0.0 {
         p.speed.y *= SWIM_Y_SPEED_MULT;
