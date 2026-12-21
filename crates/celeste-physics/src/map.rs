@@ -123,6 +123,12 @@ pub enum EntityKind {
     /// Vanilla beat-indexed CassetteBlock Solid. `direction.x` stores its
     /// integer index and `direction.y` stores its tempo multiplier.
     CassetteBlock,
+    /// Vanilla `Celeste.FireBarrier` (`FireBarrier.cs`): a Core chapter hazard
+    /// whose `Added` also creates a `Solid` at `Position + (2, 3)` with size
+    /// `(width - 4, height - 5)`; both are collidable only in Hot core mode.
+    /// `bounds` is the full barrier rectangle; `shielded` carries the live
+    /// `Collidable` flag written from `Level.CoreMode`.
+    FireBarrier,
     /// Vanilla CrystalStaticSpinner hazard.
     CrystalStaticSpinner,
     /// Vanilla binocular entity. direction.x/y persist onlyY/summit flags.
@@ -1436,6 +1442,7 @@ pub(crate) fn encode_celeste_rooms(
                 EntityKind::Decoration
                 | EntityKind::SummitGem
                 | EntityKind::Unknown
+                | EntityKind::FireBarrier
                 | EntityKind::TempleCrackedBlock => None,
             };
             if let Some(encoded) = encoded {
@@ -1849,6 +1856,7 @@ fn map_from_binary_inner(
                 // full orbit and gate on `FireBall.iceMode` (`FireBall.cs:99`,
                 // `:181-233`). `single_use` carries `notCoreMode`.
                 "fireBall" => EntityKind::IceBall,
+                "fireBarrier" => EntityKind::FireBarrier,
                 "puffer" => EntityKind::Puffer,
                 "eyebomb" => EntityKind::Puffer,
                 // Vanilla names the Puffer `eyebomb` (`Level.cs:677-679`); every one of the 19
@@ -2677,6 +2685,20 @@ impl Map {
     pub fn non_dream_solid_at(&self, rect: Rect) -> bool {
         self.static_solid_at(rect)
             || self.entities.iter().any(|entity| {
+                if entity.kind == EntityKind::FireBarrier {
+                    // `FireBarrier.Added` (`FireBarrier.cs:50-55`): the scene
+                    // gets `new Solid(Position + (2, 3), Width - 4, Height - 5)`
+                    // whose `Collidable` mirrors `Level.CoreMode == Hot`.
+                    // `shielded` is that live flag, synced from the snapshot.
+                    return entity.shielded
+                        && Rect::new(
+                            entity.bounds.x + 2.0,
+                            entity.bounds.y + 3.0,
+                            (entity.bounds.width - 4.0).max(0.0),
+                            (entity.bounds.height - 5.0).max(0.0),
+                        )
+                        .intersects(rect);
+                }
                 matches!(
                     entity.kind,
                     EntityKind::BounceBlock

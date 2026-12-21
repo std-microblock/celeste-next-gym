@@ -300,6 +300,7 @@ impl Simulator {
         initialize_fireballs(&mut snapshot, &runtime_map);
         initialize_temple_gates(&mut snapshot, &mut runtime_map);
         initialize_core_mode_toggles(&mut snapshot, &runtime_map);
+        sync_fire_barriers(&snapshot, &mut runtime_map);
         initialize_cassette_blocks(&mut snapshot, &mut runtime_map);
         initialize_spinners(&mut snapshot, &mut runtime_map);
         initialize_bumpers(&mut snapshot, &mut runtime_map);
@@ -8310,6 +8311,18 @@ fn initialize_temple_gates(p: &mut PlayerSnapshot, map: &mut Map) {
     }
 }
 
+/// `FireBarrier.Added` (`FireBarrier.cs:50-55`) and `OnChangeMode` (`:59-87`):
+/// the barrier's `Collidable` and its child Solid's `Collidable` are both
+/// `Level.CoreMode == Hot`. `Entity.shielded` is the live collidable flag.
+fn sync_fire_barriers(p: &PlayerSnapshot, map: &mut Map) {
+    let hot = p.core_mode == crate::CoreMode::Hot;
+    for entity in map.entities.iter_mut() {
+        if entity.kind == EntityKind::FireBarrier {
+            entity.shielded = hot;
+        }
+    }
+}
+
 fn initialize_core_mode_toggles(p: &mut PlayerSnapshot, map: &Map) {
     let count = map
         .entities
@@ -10678,6 +10691,16 @@ fn step(
         attachments,
         &mut room.moving_platforms,
     );
+    // A `CoreModeToggle` flipped `Level.CoreMode` inside `interact`
+    // (`CoreModeToggle.cs:103-126`); `Level.CoreMode`'s setter synchronously
+    // calls every `CoreModeListener.OnChange`, which flips FireBarrier and
+    // its child Solid collidable when the mode enters/leaves Hot.
+    sync_fire_barriers(p, map);
+    if p.player_before_bumpers {
+        // A room entered through a transition keeps the persistent Player
+        // ahead of the freshly loaded entities, so `Player.Update` polls the
+        // fireballs at the position they published last frame; their own
+        // `Update` then runs later this frame.
         advance_fireballs(p);
     }
     // Snowball has Depth -12500 (`Snowball.cs:45`), so its own Update (sine bob
@@ -14765,6 +14788,7 @@ fn interact(
                 | EntityKind::Cassette
                 | EntityKind::Puffer
                 | EntityKind::Strawberry
+                | EntityKind::FireBarrier
         ) {
             current_player_hurt_rect(p)
         } else {
@@ -14869,6 +14893,7 @@ fn interact(
                                 .intersects(player_box))
                 }),
             EntityKind::FlingBird => fling_bird_contact(p, fling_birds, entity_index),
+            EntityKind::FireBarrier => entity.shielded && entity.bounds.intersects(player_box),
             _ => entity.bounds.intersects(player_box),
         };
         if !intersects {
@@ -14923,6 +14948,16 @@ fn interact(
             | EntityKind::SandwichLava
             | EntityKind::CrystalStaticSpinner
             | EntityKind::Killbox => {
+                p.dead = true;
+                p.speed = Vec2::default();
+                p.death_freeze_pending = true;
+                p.respawn_frames = 95;
+                return;
+            }
+            EntityKind::FireBarrier => {
+                // `FireBarrier.OnPlayer` (`FireBarrier.cs:89-92`):
+                // `player.Die((player.Center - base.Center).SafeNormalize())`.
+                // Only reachable when the barrier is collidable.
                 p.dead = true;
                 p.speed = Vec2::default();
                 p.death_freeze_pending = true;
@@ -16223,6 +16258,7 @@ fn load_transition_room(
     initialize_fireballs(p, map);
     initialize_temple_gates(p, map);
     initialize_core_mode_toggles(p, map);
+    sync_fire_barriers(p, map);
     initialize_cassette_blocks(p, map);
     initialize_spinners(p, map);
     initialize_bumpers(p, map);
