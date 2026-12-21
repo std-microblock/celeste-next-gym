@@ -3761,6 +3761,8 @@ fn initialize_cassette_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
                 index,
                 activated: false,
                 collidable: false,
+                lift_speed: Vec2::default(),
+                lift_until: 0.0,
             };
             if block_index == p.cassette_blocks.len() {
                 p.cassette_blocks.push(state);
@@ -3828,6 +3830,8 @@ fn initialize_cassette_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
                 index,
                 activated: active,
                 collidable: active,
+                lift_speed: Vec2::default(),
+                lift_until: 0.0,
             });
         }
         let state = &p.cassette_blocks[block_index];
@@ -10142,10 +10146,24 @@ fn advance_move_blocks(
                     target_angle,
                     std::f32::consts::PI * 16.0 * p.frame_delta_time,
                 );
-                let velocity = Vec2::new(
+                let mut velocity = Vec2::new(
                     state.angle.cos() * state.speed,
                     state.angle.sin() * state.speed,
                 );
+                // `MoveBlock.cs:426` builds the lift vector with
+                // `Calc.AngleToVector(angle, speed)`.  The recorded runtime's
+                // cardinal directions come out with an exact zero perpendicular
+                // component (trace `lastLiftSpeed` is `(-59.999996, 0)` for a
+                // left-moving block); Rust's `sin(pi)` leaves `-5.245e-6` on
+                // that axis, which `Player.NormalUpdate`'s `LiftBoost.Y < 0`
+                // test then mistakes for a real upward lift when the rider
+                // leaves the block.  Snap the numerically-zero component.
+                if velocity.x.abs() < 1e-4 {
+                    velocity.x = 0.0;
+                }
+                if velocity.y.abs() < 1e-4 {
+                    velocity.y = 0.0;
+                }
                 state.lift_speed = velocity;
                 state.remainder.x += velocity.x * p.frame_delta_time;
                 state.remainder.y += velocity.y * p.frame_delta_time;
@@ -13247,14 +13265,19 @@ fn shift_cassette_block(
     if state.collidable {
         let env = solid_collision_env(map, entity_index);
         let entity = &mut map.entities[entity_index];
+        let lift = Vec2::new(0.0, amount / p.frame_delta_time);
         move_runtime_solid_exact(
             p,
             &mut entity.bounds,
             &env,
             false,
             amount,
-            Vec2::new(0.0, amount / DT),
+            lift,
         );
+        if amount != 0.0 {
+            state.lift_speed = lift;
+            state.lift_until = p.scene_time_active + 0.16;
+        }
     }
     state.position.y += amount;
 }
@@ -16144,9 +16167,13 @@ fn dash_update(
     if p.dash_dir.y <= 0.0 {
         p.speed.x = p.dash_dir.x * END_DASH_SPEED * p.dash_swap_cancel.x;
         p.speed.y = p.dash_dir.y * END_DASH_SPEED * p.dash_swap_cancel.y;
-        if p.speed.y < 0.0 {
-            p.speed.y *= 0.75;
-        }
+    }
+    // `Player.cs:4560-4563`: the *0.75 slow-down of any upward speed at the
+    // coroutine's end is outside the `DashDir.Y <= 0` reset branch (a
+    // down-dash carrying upward speed, e.g. off a spring/cloud, keeps its
+    // upward component but scaled).
+    if p.speed.y < 0.0 {
+        p.speed.y *= 0.75;
     }
 }
 
@@ -16448,6 +16475,15 @@ fn solid_lift_speed_at(
             .swap_blocks
             .iter()
             .find(|state| state.entity_index == index)
+            .map(|state| state.lift_speed)
+            .unwrap_or_default(),
+        EntityKind::CassetteBlock => cassette_entity_indices(map)
+            .iter()
+            .position(|&entity_index| entity_index == index)
+            .and_then(|block_index| p.cassette_blocks.get(block_index))
+            .filter(|state| {
+                state.lift_speed != Vec2::default() && p.scene_time_active <= state.lift_until
+            })
             .map(|state| state.lift_speed)
             .unwrap_or_default(),
         _ => Vec2::default(),
@@ -31403,6 +31439,7 @@ mod tests {
                     index: 0,
                     activated: true,
                     collidable: false,
+                    ..crate::CassetteBlockSnapshot::default()
                 },
                 crate::CassetteBlockSnapshot {
                     position: Vec2::new(192.0, 103.0),
@@ -31412,6 +31449,7 @@ mod tests {
                     index: 1,
                     activated: false,
                     collidable: false,
+                    ..crate::CassetteBlockSnapshot::default()
                 },
             ],
             ..PlayerSnapshot::default()
@@ -31450,6 +31488,7 @@ mod tests {
                     index: 0,
                     activated: true,
                     collidable: false,
+                    ..crate::CassetteBlockSnapshot::default()
                 },
                 crate::CassetteBlockSnapshot {
                     position: Vec2::new(192.0, 103.0),
@@ -31459,6 +31498,7 @@ mod tests {
                     index: 1,
                     activated: false,
                     collidable: false,
+                    ..crate::CassetteBlockSnapshot::default()
                 },
             ],
             ..PlayerSnapshot::default()

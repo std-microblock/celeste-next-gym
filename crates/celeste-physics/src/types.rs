@@ -632,6 +632,11 @@ pub struct CassetteBlockSnapshot {
     pub index: u8,
     pub activated: bool,
     pub collidable: bool,
+    /// `Platform.LiftSpeed` published by the last `ShiftSize` -> `MoveV(amount)`.
+    /// The actor grace window keeps it readable for `LiftSpeedGraceTime` (0.16 s)
+    /// so a `WallJump`'s side-solid fallback can adopt it (`Player.cs:2570-2576`).
+    pub lift_speed: Vec2,
+    pub lift_until: f32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
