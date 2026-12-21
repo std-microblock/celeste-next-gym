@@ -2685,6 +2685,28 @@ impl Map {
     pub fn non_dream_solid_at(&self, rect: Rect) -> bool {
         self.static_solid_at(rect)
             || self.entities.iter().any(|entity| {
+                if entity.kind == EntityKind::Unknown && entity.name == "heartGemDoor" {
+                    // `HeartGemDoor.Added` (`HeartGemDoor.cs:130-149`): the closed
+                    // door installs two runtime `Solid`s spanning the full level
+                    // height on either side of its own rectangle:
+                    //   TopSolid = (X, Bounds.Top - 32, Width, Y - Bounds.Top + 32)
+                    //   BotSolid = (X, Y, Width, Bounds.Bottom - Y + 32)
+                    // They stay collidable until the open animation shifts them
+                    // by `openDistance`; a closed door is what these room visits
+                    // encounter.
+                    let base_x = entity.bounds.x;
+                    let base_y = entity.bounds.y;
+                    let size = entity.bounds.width;
+                    let top_y = self.bounds.y - 32.0;
+                    let top = Rect::new(base_x, top_y, size, base_y - top_y);
+                    let bot = Rect::new(
+                        base_x,
+                        base_y,
+                        size,
+                        self.bounds.bottom() - base_y + 32.0,
+                    );
+                    return top.intersects(rect) || bot.intersects(rect);
+                }
                 if entity.kind == EntityKind::FireBarrier {
                     // `FireBarrier.Added` (`FireBarrier.cs:50-55`): the scene
                     // gets `new Solid(Position + (2, 3), Width - 4, Height - 5)`
