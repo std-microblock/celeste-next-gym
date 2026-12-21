@@ -2237,12 +2237,13 @@ fn replay(
                     expected.speed.map(|speed| speed[0] as f32),
                 );
             }
-            if frozen_mutation
-                && (trace_state == Some(PlayerState::Dummy)
-                    || (index > 0
-                        && segment.frames[index - 1].state_name.as_deref()
-                            == Some("StDummy")))
-            {
+            // A stalled row whose exported player snapshot changed between
+            // rows was mutated outside `Player.Update` (`Tags.FrozenUpdate`
+            // cutscene scripts, `Player.TransitionTo`, `StartCassetteFly`, ...).
+            // The gate already skips comparing that row; adopt the exported
+            // kinematic fields so the next live frame resumes from the state
+            // the game actually holds.
+            if frozen_mutation {
                 let t = &truth[index];
                 simulator.adopt_cutscene_kinematics(
                     t.position,
