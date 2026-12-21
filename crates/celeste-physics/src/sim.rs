@@ -5167,18 +5167,6 @@ fn camera_target(p: &PlayerSnapshot, map: &Map) -> Vec2 {
         PlayerState::ReflectionFall => vector.y += 32.0,
         _ => {}
     }
-    let lerp = p.camera_anchor_lerp;
-    if lerp.x != 0.0 || lerp.y != 0.0 {
-        let anchor = p.camera_anchor;
-        if p.camera_anchor_ignore_x && !p.camera_anchor_ignore_y {
-            vector.y += (anchor.y - vector.y) * lerp.y;
-        } else if !p.camera_anchor_ignore_x && p.camera_anchor_ignore_y {
-            vector.x += (anchor.x - vector.x) * lerp.x;
-        } else {
-            vector.x += (anchor.x - vector.x) * lerp.x;
-            vector.y += (anchor.y - vector.y) * lerp.y;
-        }
-    }
     Vec2::new(
         vector
             .x
