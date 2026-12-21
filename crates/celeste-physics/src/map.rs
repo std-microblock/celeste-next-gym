@@ -92,6 +92,11 @@ pub enum EntityKind {
     /// non-dash contact point-bounces the player; a dash-attack hit smashes
     /// the gem and runs the freeze/time-rate coroutine.
     SummitGem,
+    /// Vanilla collectable Cassette (`cassette`, `Cassette.cs:6-243`): a
+    /// 16x16 `Hitbox(16, 16, -8, -8)` centred on the entity position with a
+    /// `PlayerCollider(OnPlayer)`. On touch it calls `player.RefillStamina()`
+    /// and `Celeste.Freeze(0.1f)` and starts the frozen `CollectRoutine`.
+    Cassette,
     /// Core chapter camera-following bottom lava hazard.
     RisingLava,
     /// Core chapter persistent top-and-bottom sandwich lava hazard.
@@ -1129,6 +1134,18 @@ pub(crate) fn encode_celeste_rooms(
                     ],
                     vec![],
                 )),
+                // `Cassette`'s 16x16 collider is centred on the entity position.
+                EntityKind::Cassette => Some(element(
+                    "cassette",
+                    [
+                        ("id", BinaryValue::Int(id)),
+                        ("originX", BinaryValue::Int(8)),
+                        ("originY", BinaryValue::Int(8)),
+                        ("x", BinaryValue::Int(x + 8)),
+                        ("y", BinaryValue::Int(y + 8)),
+                    ],
+                    vec![],
+                )),
                 EntityKind::CrushBlock => Some(element(
                     "crushBlock",
                     [
@@ -1799,6 +1816,7 @@ fn map_from_binary_inner(
                 "theoCrystal" => EntityKind::TheoCrystal,
                 "blackGem" | "heartGem" => EntityKind::HeartGem,
                 "summitgem" => EntityKind::SummitGem,
+                "cassette" => EntityKind::Cassette,
                 "sinkingPlatform" => EntityKind::JumpThru,
                 "risingLava" => EntityKind::RisingLava,
                 "sandwichLava" => EntityKind::SandwichLava,
@@ -2032,6 +2050,10 @@ fn map_from_binary_inner(
                     // `SummitGem` constructor: `Collider = new Hitbox(12f, 12f, -6f, -6f)`.
                     "summitgem" => {
                         (Rect::new(ex - 6.0, ey - 6.0, 12.0, 12.0), Vec2::default())
+                    }
+                    // `Cassette`: `Collider = new Hitbox(16f, 16f, -8f, -8f)`.
+                    "cassette" => {
+                        (Rect::new(ex - 8.0, ey - 8.0, 16.0, 16.0), Vec2::default())
                     }
                     "risingLava" | "sandwichLava" => {
                         (Rect::new(ex, ey, 340.0, 120.0), Vec2::default())

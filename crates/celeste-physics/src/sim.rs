@@ -289,6 +289,7 @@ impl Simulator {
         initialize_theo_crystals(&mut snapshot, &mut runtime_map);
         initialize_heart_gems(&mut snapshot, &mut runtime_map);
         initialize_summit_gems(&mut snapshot, &runtime_map);
+        initialize_cassettes(&mut snapshot, &runtime_map);
         initialize_rising_lavas(&mut snapshot, &mut runtime_map);
         initialize_sandwich_lavas(&mut snapshot, &mut runtime_map);
         initialize_gliders(&mut snapshot, &mut runtime_map);
@@ -5835,6 +5836,16 @@ fn initialize_summit_gems(p: &mut PlayerSnapshot, map: &Map) {
     if !p.time_rate.is_finite() || p.time_rate <= 0.0 {
         p.time_rate = 1.0;
     }
+}
+
+fn initialize_cassettes(p: &mut PlayerSnapshot, map: &Map) {
+    let count = map
+        .entities
+        .iter()
+        .filter(|entity| entity.kind == EntityKind::Cassette)
+        .count();
+    p.cassettes.truncate(count);
+    p.cassettes.resize(count, false);
 }
 
 fn initialize_camera(p: &mut PlayerSnapshot, map: &Map) {
@@ -13702,6 +13713,7 @@ fn interact(
     let hitbox = current_player_rect(p, p.pos.x, p.pos.y);
     let mut heart_index = 0usize;
     let mut summit_gem_index = 0usize;
+    let mut cassette_index = 0usize;
     let mut rising_lava_index = 0usize;
     let mut sandwich_lava_index = 0usize;
     let mut bumper_index = 0usize;
@@ -13767,11 +13779,18 @@ fn interact(
         } else {
             None
         };
-        // Seeker PlayerColliders run from the dynamic Seeker update after
-        // Player.Update, using its live StateMachine collider selection.
-        if entity.kind == EntityKind::Seeker {
-            continue;
-        }
+    // Seeker PlayerColliders run from the dynamic Seeker update after
+    // Player.Update, using its live StateMachine collider selection.
+    if entity.kind == EntityKind::Seeker {
+        continue;
+    }
+    let current_cassette = if entity.kind == EntityKind::Cassette {
+        let index = cassette_index;
+        cassette_index += 1;
+        Some(index)
+    } else {
+        None
+    };
         let player_box = if matches!(
             entity.kind,
             // Every `Celeste.PlayerCollider` in the room is polled by
@@ -13811,6 +13830,7 @@ fn interact(
                 | EntityKind::Refill
                 | EntityKind::HeartGem
                 | EntityKind::SummitGem
+                | EntityKind::Cassette
                 | EntityKind::Puffer
                 | EntityKind::Strawberry
         ) {
@@ -14152,6 +14172,27 @@ fn interact(
                     p.time_rate = 0.5 + raw_delta_time * 0.5;
                 } else {
                     point_bounce(p, target);
+                }
+            }
+            EntityKind::Cassette => {
+                let Some(index) = current_cassette else {
+                    continue;
+                };
+                // `Cassette.OnPlayer` (`Cassette.cs:156-166`): the tape calls
+                // `player?.RefillStamina()`, sets `collected = true`,
+                // `Celeste.Freeze(0.1f)` and starts the frozen `CollectRoutine`.
+                // Once `Session.Cassette` is taken the room has no live tape.
+                if p.cassette_manager.tape_taken
+                    || p.cassettes.get(index).copied().unwrap_or(true)
+                {
+                    continue;
+                }
+                if let Some(slot) = p.cassettes.get_mut(index) {
+                    *slot = true;
+                }
+                p.stamina = 110.0;
+                if p.freeze_timer < 0.1 {
+                    p.freeze_timer = 0.1;
                 }
             }
             EntityKind::IceBall => {
@@ -15053,6 +15094,7 @@ fn load_transition_room(
     p.killboxes.clear();
     p.crush_blocks.clear();
     p.dash_blocks.clear();
+    p.cassettes.clear();
     // A held actor is a follower that vanilla LoadLevel omits from the new
     // room's EntityData loop. The portable map-order representation cannot yet
     // carry that persistent actor across rooms, so clear the stale index rather
@@ -15088,6 +15130,7 @@ fn load_transition_room(
     initialize_invisible_barriers(p, map);
     initialize_killboxes(p, map);
     initialize_crush_and_dash_blocks(p, map);
+    initialize_cassettes(p, map);
     // `FloatySpaceBlock`s are per-room state too: their group membership is built from the
     // destination room's own entity list and their phase restarts with the new room's `Awake`
     // (`FloatySpaceBlock.cs:65-105`, `:50-57`). Keeping the source room's groups would index the

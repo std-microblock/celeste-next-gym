@@ -855,6 +855,8 @@ pub struct PlayerSnapshot {
     pub cassette_manager: CassetteManagerSnapshot,
     /// Per-entity CassetteBlock state, in map entity order.
     pub cassette_blocks: Vec<CassetteBlockSnapshot>,
+    /// Per-entity vanilla Cassette collected state, in map entity order.
+    pub cassettes: Vec<bool>,
     /// Per-entity CrystalStaticSpinner state, in map entity order.
     pub spinners: Vec<SpinnerSnapshot>,
     /// Per-entity Bumper position and randomized SineWave phase, in map
@@ -1157,7 +1159,8 @@ impl Default for PlayerSnapshot {
             moving_solid_time: 0.0,
             scene_time_active: 0.0,
             cassette_manager: CassetteManagerSnapshot::default(),
-            cassette_blocks: vec![],
+    cassette_blocks: vec![],
+    cassettes: vec![],
             spinners: vec![],
             bumpers: vec![],
             lookouts: vec![],
