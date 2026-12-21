@@ -717,6 +717,59 @@ pub struct DashBlockSnapshot {
     pub broken: bool,
 }
 
+/// Per-entity `Celeste.LightningBreakerBox : Solid` (map name `lightningBlock`).
+/// A 32x32 Solid that bobs on a `SineWave`, sinks while the player rides it,
+/// and reacts to a dash through `OnDashCollide`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LightningBoxSnapshot {
+    /// `LightningBreakerBox.health` (starts at 2, `:143`).
+    pub health: i8,
+    /// `Break()` ran: the Solid became non-collidable.
+    pub broken: bool,
+    /// `LightningBreakerBox.start` (map position, 32x32 top-left).
+    pub start: Vec2,
+    /// `Actor.movementCounter`.
+    pub remainder: Vec2,
+    /// `sine` counter (`new SineWave(0.5f)`, starts at 0).
+    pub sine_counter: f32,
+    /// `LightningBreakerBox.sink` (0..1 while ridden).
+    pub sink: f32,
+    /// Awake spike probes around the box.
+    pub spikes_up: bool,
+    pub spikes_down: bool,
+    pub spikes_left: bool,
+    pub spikes_right: bool,
+    /// `bounce` Wiggler (`Wiggler.Create(1f, 0.5f)` with `StartZero=false`):
+    /// started on the first `Dashed` hit, moving the Solid by
+    /// `bounce.Value * bounceDir * 12f` (`LightningBreakerBox.cs:236`).
+    pub bounce_active: bool,
+    pub bounce_counter: f32,
+    pub bounce_sine: f32,
+    pub bounce_dir: Vec2,
+}
+
+impl Default for LightningBoxSnapshot {
+    fn default() -> Self {
+        Self {
+            health: 2,
+            broken: false,
+            start: Vec2::default(),
+            remainder: Vec2::default(),
+            sine_counter: 0.0,
+            sink: 0.0,
+            spikes_up: false,
+            spikes_down: false,
+            spikes_left: false,
+            spikes_right: false,
+            bounce_active: false,
+            bounce_counter: 0.0,
+            bounce_sine: 0.0,
+            bounce_dir: Vec2::default(),
+        }
+    }
+}
+
 /// Per-entity Bumper state. `position` is its live Entity.Position (the
 /// centre of the Circle(12) collider), while `sine_counter` is the randomized
 /// SineWave phase which advances at 0.44 radians per second.
@@ -1024,6 +1077,24 @@ pub struct PlayerSnapshot {
     /// Mirrors the active Booster's `BoostingPlayer` flag after
     /// `Player.CallDashEvents` consumes `CurrentBooster`.
     pub booster_boosting: bool,
+    /// The first `Player.CallDashEvents` after a boost dash begins is consumed
+    /// by `CurrentBooster.PlayerBoosted`; `CurrentBooster` is null after it.
+    /// A later dash event (a new dash while still in StDash/StRedDash) fires
+    /// the room's `DashListener`s, which is what flips `BoostingPlayer` off
+    /// (`Booster.OnPlayerDashed`).
+    #[serde(default)]
+    pub booster_dash_event_consumed: bool,
+    /// Per-Booster `max(respawnTimer, cannotUseTimer)` in map order. The
+    /// source keeps both timers on each Booster object: `OnPlayer` requires
+    /// `respawnTimer <= 0 && cannotUseTimer <= 0 && !BoostingPlayer`
+    /// (`Booster.cs:113-120`). A single global timer keyed on the last target
+    /// let a second booster's contact clear the first one's respawn wait.
+    #[serde(default)]
+    pub booster_timers: Vec<f32>,
+    /// Ordinal of the booster whose `CurrentBooster`/`BoostingPlayer` the
+    /// player currently holds, if any.
+    #[serde(default)]
+    pub active_booster_index: Option<usize>,
     /// Current `Level.Wind`, advanced by the source WindController rules.
     pub wind: Vec2,
     /// Persistent WindController target selected by the last entered wind trigger.
@@ -1163,6 +1234,9 @@ pub struct PlayerSnapshot {
     pub crush_blocks: Vec<CrushBlockSnapshot>,
     /// Per-entity vanilla DashBlock break state, in map entity order.
     pub dash_blocks: Vec<DashBlockSnapshot>,
+    /// Per-entity `lightningBlock` (`LightningBreakerBox`) state, in map order.
+    #[serde(default)]
+    pub lightning_boxes: Vec<LightningBoxSnapshot>,
     /// Map-order TheoCrystal index currently held by Player.
     pub holding_theo: Option<u16>,
     /// Map-order Glider index currently held by Player.
@@ -1481,6 +1555,9 @@ impl Default for PlayerSnapshot {
             last_booster_target: Vec2::default(),
             booster_reuse_timer: 0.0,
             booster_boosting: false,
+            booster_dash_event_consumed: false,
+            booster_timers: Vec::new(),
+            active_booster_index: None,
             wind: Vec2::default(),
             wind_target: Vec2::default(),
             no_wind_timer: 0.0,
@@ -1544,6 +1621,7 @@ impl Default for PlayerSnapshot {
             killboxes: vec![],
             crush_blocks: vec![],
             dash_blocks: vec![],
+            lightning_boxes: vec![],
             holding_theo: None,
             holding_glider: None,
             min_hold_timer: 0.0,

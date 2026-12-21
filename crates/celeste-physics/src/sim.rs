@@ -323,6 +323,7 @@ impl Simulator {
         initialize_clouds(&mut snapshot, &mut runtime_map);
         initialize_camera(&mut snapshot, &runtime_map);
         initialize_seekers(&mut snapshot, &mut runtime_map);
+        initialize_boosters(&mut snapshot, &runtime_map);
         initialize_player_seeker(&mut snapshot, &runtime_map);
         initialize_puffers(&mut snapshot, &mut runtime_map);
         initialize_fireballs(&mut snapshot, &runtime_map);
@@ -338,6 +339,7 @@ impl Simulator {
         initialize_invisible_barriers(&mut snapshot, &mut runtime_map);
         initialize_killboxes(&mut snapshot, &mut runtime_map);
         initialize_crush_and_dash_blocks(&mut snapshot, &mut runtime_map);
+        initialize_lightning_boxes(&mut snapshot, &runtime_map);
         let crumble_blocks = initialize_crumble_blocks(&runtime_map);
         let mut room = initialize_room_coroutines(&mut runtime_map);
         if !snapshot.can_dream_dash {
@@ -4462,6 +4464,54 @@ fn on_dash_collide(
             p.pending_floaty_dash = Some((entity_index, direction));
             Some(DashCollision::NormalOverride)
         }
+        EntityKind::LightningBreakerBox => {
+            // `LightningBreakerBox.Dashed` (`LightningBreakerBox.cs:86-157`).
+            let index = kind_state_index(map, entity_index, EntityKind::LightningBreakerBox)?;
+            let state = *p.lightning_boxes.get(index)?;
+            if state.broken {
+                return Some(DashCollision::NormalCollision);
+            }
+            let blocked_by_spikes = if direction.x > 0.0 {
+                state.spikes_left
+            } else if direction.x < 0.0 {
+                state.spikes_right
+            } else if direction.y > 0.0 {
+                state.spikes_up
+            } else {
+                state.spikes_down
+            };
+            if blocked_by_spikes {
+                return Some(DashCollision::NormalCollision);
+            }
+            let new_health = {
+                let state = &mut p.lightning_boxes[index];
+                state.health -= 1;
+                if state.health <= 0 {
+                    state.broken = true;
+                }
+                state.health
+            };
+            if new_health > 0 {
+                // `Celeste.Freeze(0.1f)` then bounce feedback; the dash rebounds.
+                if p.freeze_timer < 0.1 {
+                    p.freeze_timer = 0.1;
+                }
+                if let Some(state) = p.lightning_boxes.get_mut(index) {
+                    state.bounce_active = true;
+                    state.bounce_counter = 1.0;
+                    state.bounce_sine = 0.0;
+                    state.bounce_dir = direction;
+                }
+            } else {
+                // Second hit: `Celeste.Freeze(0.2f); player.RefillDash(); Break();`
+                if p.freeze_timer < 0.2 {
+                    p.freeze_timer = 0.2;
+                }
+                refill_dash(p);
+                park_entity(&mut map.entities[entity_index]);
+            }
+            Some(DashCollision::Rebound)
+        }
         EntityKind::DashSwitch => {
             // `DashSwitch.OnDashed` (`DashSwitch.cs:195-229`): the press only
             // happens for `direction == pressDirection`, and it always reports
@@ -4697,6 +4747,115 @@ fn initialize_crush_and_dash_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
             p.dash_blocks[index].broken = true;
             park_entity(entity);
         }
+    }
+}
+
+/// `LightningBreakerBox.Awake`'s four spike probes (`LightningBreakerBox.cs:75-79`):
+/// `CollideCheck<Spikes>(Position +/- UnitX/UnitY)` against the box's own 32x32
+/// collider.
+fn lightning_box_spike_probe(map: &Map, bounds: Rect, dx: f32, dy: f32) -> bool {
+    let probe = Rect::new(bounds.x + dx, bounds.y + dy, bounds.width, bounds.height);
+    map.entities
+        .iter()
+        .any(|entity| entity.kind == EntityKind::Spikes && entity.bounds.intersects(probe))
+}
+
+fn initialize_lightning_boxes(p: &mut PlayerSnapshot, map: &Map) {
+    let indices: Vec<usize> = map
+        .entities
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entity)| {
+            (entity.kind == EntityKind::LightningBreakerBox).then_some(index)
+        })
+        .collect();
+    p.lightning_boxes.truncate(indices.len());
+    while p.lightning_boxes.len() < indices.len() {
+        let bounds = map.entities[indices[p.lightning_boxes.len()]].bounds;
+        let mut snap = crate::LightningBoxSnapshot::default();
+        snap.start = Vec2::new(bounds.x, bounds.y);
+        snap.spikes_up = lightning_box_spike_probe(map, bounds, 0.0, -1.0);
+        snap.spikes_down = lightning_box_spike_probe(map, bounds, 0.0, 1.0);
+        snap.spikes_left = lightning_box_spike_probe(map, bounds, -1.0, 0.0);
+        snap.spikes_right = lightning_box_spike_probe(map, bounds, 1.0, 0.0);
+        p.lightning_boxes.push(snap);
+    }
+}
+
+/// `LightningBreakerBox.Update` (`LightningBreakerBox.cs:203-245`): the box's
+/// `SineWave(0.5f)` component advances first (using the previous frame's
+/// `Rate = Lerp(1, 0.5, sink)`), then `sink` approaches its rider flag at
+/// `2f * dt`, and `Platform.MoveTo` slides the 32x32 Solid to
+/// `start.Y + sink*6 + sine.Value*Lerp(4,2,sink)`.
+fn advance_lightning_boxes(p: &mut PlayerSnapshot, map: &mut Map) {
+    let indices: Vec<usize> = map
+        .entities
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entity)| {
+            (entity.kind == EntityKind::LightningBreakerBox).then_some(index)
+        })
+        .collect();
+    let dt = p.frame_delta_time;
+    for (box_index, entity_index) in indices.into_iter().enumerate() {
+        if box_index >= p.lightning_boxes.len() {
+            break;
+        }
+        let mut state = p.lightning_boxes[box_index];
+        if state.broken {
+            continue;
+        }
+        let bounds = map.entities[entity_index].bounds;
+        let riding = player_riding_solid(p, bounds);
+        // `bounce` Wiggler is a component, so `base.Update()` advances it
+        // before the box's own `vector` computation.
+        if state.bounce_active {
+            state.bounce_sine += std::f32::consts::TAU * 0.5 * dt;
+            state.bounce_counter -= dt;
+            if state.bounce_counter <= 0.0 {
+                state.bounce_counter = 0.0;
+                state.bounce_active = false;
+            }
+        }
+        let bounce_value = if state.bounce_active {
+            state.bounce_sine.cos() * state.bounce_counter
+        } else {
+            0.0
+        };
+        let rate = 1.0 + (0.5 - 1.0) * state.sink;
+        state.sine_counter = (state.sine_counter
+            + std::f32::consts::TAU * 0.5 * rate * dt)
+            % (std::f32::consts::PI * 8.0);
+        state.sink = approach(state.sink, if riding { 1.0 } else { 0.0 }, 2.0 * dt);
+        let sine_value = state.sine_counter.sin();
+        let amplitude = 4.0 + (2.0 - 4.0) * state.sink;
+        let target_y = state.start.y
+            + state.sink * 6.0
+            + sine_value * amplitude
+            + bounce_value * state.bounce_dir.y * 12.0;
+        let target_x = state.start.x + bounce_value * state.bounce_dir.x * 12.0;
+        let env = solid_collision_env(map, entity_index);
+        let entity = &mut map.entities[entity_index];
+        let mut lift = Vec2::default();
+        let exact_x = entity.bounds.x + state.remainder.x;
+        let move_h = target_x - exact_x;
+        if move_h != 0.0 {
+            lift.x = move_h / dt;
+            state.remainder.x += move_h;
+            let whole_x = state.remainder.x.round_ties_even();
+            state.remainder.x -= whole_x;
+            move_runtime_solid_exact(p, &mut entity.bounds, &env, true, whole_x, lift);
+        }
+        let exact_y = entity.bounds.y + state.remainder.y;
+        let move_v = target_y - exact_y;
+        if move_v != 0.0 {
+            lift.y = move_v / dt;
+            state.remainder.y += move_v;
+            let whole_y = state.remainder.y.round_ties_even();
+            state.remainder.y -= whole_y;
+            move_runtime_solid_exact(p, &mut entity.bounds, &env, false, whole_y, lift);
+        }
+        p.lightning_boxes[box_index] = state;
     }
 }
 
@@ -10856,6 +11015,21 @@ fn puffer_spring_colliders(state: &mut crate::PufferSnapshot, map: &Map) {
     }
 }
 
+/// Per-Booster runtime timers (`respawnTimer` / `cannotUseTimer`). The trace
+/// carries no booster state, so a fresh anchor starts every booster ready.
+fn initialize_boosters(p: &mut PlayerSnapshot, map: &Map) {
+    let count = map
+        .entities
+        .iter()
+        .filter(|entity| matches!(entity.kind, EntityKind::Booster | EntityKind::RedBooster))
+        .count();
+    p.booster_timers.resize(count, 0.0);
+    p.booster_timers.truncate(count);
+    if p.active_booster_index.is_some_and(|index| index >= count) {
+        p.active_booster_index = None;
+    }
+}
+
 fn initialize_puffers(p: &mut PlayerSnapshot, map: &mut Map) {
     let puffer_indices: Vec<usize> = map
         .entities
@@ -13038,8 +13212,31 @@ fn call_dash_events(p: &mut PlayerSnapshot, room: &mut RoomCoroutineState) {
         return;
     }
     p.dash_events_called = true;
-    if p.booster_boosting {
+    if p.booster_boosting && !p.booster_dash_event_consumed {
+        // `CurrentBooster != null`: `CallDashEvents` calls
+        // `CurrentBooster.PlayerBoosted(this, DashDir)` and clears
+        // `CurrentBooster` (`Player.cs:4263-4266`). The booster starts its
+        // `BoostRoutine` with `BoostingPlayer = true`.
+        p.booster_dash_event_consumed = true;
         return;
+    }
+    if p.booster_boosting {
+        // `CurrentBooster == null`: this is a fresh dash, so the room's
+        // `DashListener`s fire. `Booster.OnPlayerDashed` clears
+        // `BoostingPlayer` (`Booster.cs:202-208`); the booster's coroutine
+        // then runs `PlayerReleased` later in this same frame (`:190-215`),
+        // starting the one second `respawnTimer`. The simulator stores it at
+        // 1.0 here and ticks it at the start of the next frame, which is the
+        // same end-of-frame value as `Booster.Update`'s own decrement.
+        p.booster_boosting = false;
+        p.booster_dash_event_consumed = false;
+        p.booster_reuse_timer = p.booster_reuse_timer.max(1.0);
+        if let Some(index) = p.active_booster_index {
+            if index < p.booster_timers.len() {
+                p.booster_timers[index] = p.booster_timers[index].max(1.0);
+            }
+        }
+        p.active_booster_index = None;
     }
     notify_swap_blocks_dash(room);
 }
@@ -13227,7 +13424,14 @@ fn advance_post_player_entities(
     // starts the one-second respawn timer on the first later state.
     if p.booster_boosting && !matches!(p.state, PlayerState::Dash | PlayerState::RedDash) {
         p.booster_boosting = false;
+        p.booster_dash_event_consumed = false;
         p.booster_reuse_timer = p.booster_reuse_timer.max(1.0);
+        if let Some(index) = p.active_booster_index {
+            if index < p.booster_timers.len() {
+                p.booster_timers[index] = p.booster_timers[index].max(1.0);
+            }
+        }
+        p.active_booster_index = None;
     }
     advance_moving_platforms(p, map, attachments, &mut room.moving_platforms);
     advance_dash_switches(p, map);
@@ -13245,6 +13449,7 @@ fn advance_post_player_entities(
     // timer) later in that same frame.
     advance_crush_and_dash_blocks(p, map);
     advance_move_blocks(p, map, input, attachments);
+    advance_lightning_boxes(p, map);
     // In a room whose `WindController` ticks after the persistent Player, it was
     // added by `Level.LoadLevel` before the freshly loaded room entities
     // (`Level.cs:440` vs `:468`), so same-depth map entities such as
@@ -14593,6 +14798,9 @@ fn tick_timers(p: &mut PlayerSnapshot) {
         &mut p.climb_no_move_timer,
         &mut p.dream_dash_can_end_timer,
     ] {
+        *timer = (*timer - p.frame_delta_time).max(0.0);
+    }
+    for timer in &mut p.booster_timers {
         *timer = (*timer - p.frame_delta_time).max(0.0);
     }
 }
@@ -16193,6 +16401,7 @@ fn boost_update(p: &mut PlayerSnapshot, input: InputState, map: &mut Map) {
     // hands over to Dash. The Booster coroutine then keeps its
     // `BoostingPlayer` guard until that dash has ended.
     p.booster_boosting = true;
+    p.booster_dash_event_consumed = false;
     if p.boost_red {
         begin_red_dash(p, manual.then_some(input), !manual, map);
     } else {
@@ -18777,6 +18986,7 @@ fn is_solid_entity(kind: EntityKind) -> bool {
             | EntityKind::TempleCrackedBlock
             | EntityKind::TempleGate
             | EntityKind::DashSwitch
+            | EntityKind::LightningBreakerBox
     )
 }
 
@@ -18877,6 +19087,7 @@ fn interact(
     let mut refill_index = 0usize;
     let mut core_toggle_index = 0usize;
     let mut seeker_index = 0usize;
+    let mut booster_index = 0usize;
     for (entity_index, entity) in map.entities.iter().enumerate() {
         // `TempleBigEyeball` (`TempleBigEyeball.cs:9`) is not decoded into its
         // own EntityKind: the raw map rectangle is the 8x8 data position while
@@ -18947,13 +19158,23 @@ fn interact(
         } else {
             None
         };
-    let current_seeker = if entity.kind == EntityKind::Seeker {
+        let current_seeker = if entity.kind == EntityKind::Seeker {
         let index = seeker_index;
         seeker_index += 1;
         Some(index)
-    } else {
-        None
-    };
+        } else {
+            None
+        };
+        let current_booster = if matches!(
+            entity.kind,
+            EntityKind::Booster | EntityKind::RedBooster
+        ) {
+            let index = booster_index;
+            booster_index += 1;
+            Some(index)
+        } else {
+            None
+        };
     let current_cassette = if entity.kind == EntityKind::Cassette {
         let index = cassette_index;
         cassette_index += 1;
@@ -19227,13 +19448,31 @@ fn interact(
                         entity.bounds.x + entity.bounds.width * 0.5,
                         entity.bounds.y + entity.bounds.height * 0.5 + 2.0,
                     );
+                    let index = current_booster.expect("booster has runtime index");
+                    // `Booster.OnPlayer` (`Booster.cs:113-120`): per-Booster
+                    // `respawnTimer <= 0 && cannotUseTimer <= 0 && !BoostingPlayer`.
                     // A regular Dash can enter a Booster, but not the same
                     // Booster whose BoostRoutine is still awaiting the end
                     // of this dash.
-                    !(p.booster_boosting && p.last_booster_target == target)
-                        && (p.booster_reuse_timer <= 0.0 || p.last_booster_target != target)
+                    !(p.booster_boosting && p.active_booster_index == Some(index))
+                        && p.booster_timers.get(index).copied().unwrap_or(0.0) <= 0.0
                 } =>
             {
+                let index = current_booster.expect("booster has runtime index");
+                // Entering a new Booster while still in StDash/StRedDash from
+                // another one leaves the old Booster's BoostRoutine: the state
+                // setter switches to StBoost, so the old routine's
+                // `(State == 2 || State == 5)` loop exits in this frame's
+                // `Booster.Update` and calls `PlayerReleased` (respawnTimer=1).
+                if p.booster_boosting {
+                    if let Some(old) = p.active_booster_index {
+                        if old < p.booster_timers.len() {
+                            p.booster_timers[old] = p.booster_timers[old].max(1.0);
+                        }
+                    }
+                    p.booster_boosting = false;
+                    p.booster_dash_event_consumed = false;
+                }
                 p.state = PlayerState::Boost;
                 p.speed = Vec2::default();
                 p.boost_target = Vec2::new(
@@ -19243,6 +19482,10 @@ fn interact(
                 p.boost_red = entity.kind == EntityKind::RedBooster;
                 p.last_booster_target = p.boost_target;
                 p.booster_reuse_timer = 0.45;
+                p.active_booster_index = Some(index);
+                if index < p.booster_timers.len() {
+                    p.booster_timers[index] = p.booster_timers[index].max(0.45);
+                }
                 p.state_timer = 0.25 + p.frame_delta_time * 2.0;
                 // Player.BoostBegin (`Player.cs:4698-4706`): `RefillDash();
                 // RefillStamina(); if (Holding != null) Drop();`.

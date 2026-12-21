@@ -121,6 +121,9 @@ pub enum EntityKind {
     /// `Collidable = false` and `Added` makes it collidable unless the player already
     /// overlaps it (`:53-68`).
     TempleCrackedBlock,
+    /// Vanilla Farewell `LightningBreakerBox : Solid` (map name
+    /// `lightningBlock`): a 32x32 Solid whose OnDashCollide damages it.
+    LightningBreakerBox,
     /// Vanilla steerable MoveBlock ("moon block") Solid.
     MoveBlock,
     /// Vanilla `Celeste.SwapBlock : Solid` (`SwapBlock.cs:12`, map name
@@ -1530,6 +1533,7 @@ pub(crate) fn encode_celeste_rooms(
                 | EntityKind::TempleCrackedBlock
                 | EntityKind::SeekerBarrier
                 | EntityKind::PlayerSeeker
+                | EntityKind::LightningBreakerBox
                 | EntityKind::Bridge => None,
             };
             if let Some(encoded) = encoded {
@@ -2027,6 +2031,10 @@ fn map_from_binary_inner(
                 // The Farewell final-run bird. Kept out of `Unknown` so `sim.rs` can model its
                 // contact and the `StFlingBird` carry instead of the entity being invisible.
                 "flingBird" => EntityKind::FlingBird,
+                // `Level.LoadLevel` (`Level.cs:689-691`): `case "lightningBlock":
+                // Add(new LightningBreakerBox(entity3, vector));` - a 32x32 Solid
+                // (`LightningBreakerBox.cs:41`).
+                "lightningBlock" => EntityKind::LightningBreakerBox,
                 // `Level.LoadLevel` (`Level.cs:899-901`): `case "bridge": Add(new Bridge(entity3, vector));`
                 "bridge" => EntityKind::Bridge,
                 _ => registered.map_or(EntityKind::Unknown, |entry| entry.kind),
@@ -2371,6 +2379,12 @@ fn map_from_binary_inner(
                     // default; the real collider is 32x32 anchored at the entity position.
                     "lockBlock" => (Rect::new(ex, ey, 32.0, 32.0), Vec2::default()),
                     "bridgeFixed" => (Rect::new(ex, ey, raw_width, 8.0), Vec2::default()),
+                    // `LightningBreakerBox(Vector2 position, bool flipX) :
+                    // base(position, 32f, 32f, safe: true)` (`LightningBreakerBox.cs:41`).
+                    "lightningBlock" => (
+                        Rect::new(ex, ey, 32.0, 32.0),
+                        Vec2::default(),
+                    ),
                     // `CrumblePlatform(EntityData, offset) : base(position, width, 8f, safe: false)`
                     // (`CrumblePlatform.cs:8`): the raw rectangle is the collider, eight pixels high.
                     "crumbleBlock" => (Rect::new(ex, ey, raw_width, 8.0), Vec2::default()),
@@ -3104,6 +3118,7 @@ impl Map {
                         | EntityKind::LockBlock
                         | EntityKind::SwitchGate
                         | EntityKind::DashSwitch
+                        | EntityKind::LightningBreakerBox
                 ) && entity.bounds.intersects(rect)
             })
     }

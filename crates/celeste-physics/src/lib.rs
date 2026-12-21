@@ -47,7 +47,7 @@ pub use types::{
     CloudSnapshot, CoreMode, CrushBlockSnapshot, CrushReturnPoint, DashBlockSnapshot,
     ExitBlockSnapshot,
     FallingBlockSnapshot, GliderSnapshot, HeartGemSnapshot, InputState, InvisibleBarrierSnapshot,
-    KillboxSnapshot, LookoutSnapshot, MoveBlockSnapshot, PlayerSnapshot, PlayerState,
+    KillboxSnapshot, LightningBoxSnapshot, LookoutSnapshot, MoveBlockSnapshot, PlayerSnapshot, PlayerState,
     PlayerSeekerSnapshot, RefillSnapshot, RisingLavaSnapshot, SandwichLavaSnapshot, SeekerSnapshot, SpinnerSnapshot,
     TempleGateSnapshot, TheoCrystalSnapshot, Vec2, ZipMoverSnapshot,
 
