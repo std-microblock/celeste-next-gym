@@ -16886,7 +16886,12 @@ fn star_fly_update(p: &mut PlayerSnapshot, input: InputState, map: &Map) {
     // feather vector, so a diagonal keyboard aim has length sqrt(2).
     } else if current_dir != Vec2::default() && dot(current_dir, aim) >= 0.45 {
         p.star_fly_speed_lerp = approach(p.star_fly_speed_lerp, 1.0, p.frame_delta_time);
-        STAR_FLY_TARGET_SPEED + (STAR_FLY_MAX_SPEED - STAR_FLY_TARGET_SPEED) * p.star_fly_speed_lerp
+        // `MathHelper.Lerp(140f, 190f, starFlySpeedLerp)` is JIT-compiled
+        // with a fused multiply-add on x64, rounding once (`50 * lerp + 140`).
+        // Unfused f32 mul+add is 1 ulp low at lerp ~0.7833 and drifts the
+        // StarFly speed into a later `MoveV` tie (Reflection 16a).
+        (STAR_FLY_MAX_SPEED - STAR_FLY_TARGET_SPEED)
+            .mul_add(p.star_fly_speed_lerp, STAR_FLY_TARGET_SPEED)
     } else {
         p.star_fly_speed_lerp = 0.0;
         STAR_FLY_TARGET_SPEED
