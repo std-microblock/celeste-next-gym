@@ -377,6 +377,11 @@ impl Simulator {
         self.cassette_order = order;
     }
 
+    /// Select whether this room's `HeartGem` entities update before `Player.Update`.
+    pub fn set_heart_gems_before_player(&mut self, before: bool) {
+        self.snapshot.heart_gems_before_player = before;
+    }
+
     /// The three `oshiro_clutter_cleared_<color>` session flags
     /// (`ClutterSwitch.cs:138`, read back by `ClutterBlockGenerator.Init`,
     /// `ClutterBlockGenerator.cs:78-81`), indexed by `ClutterBlock.Colors`
@@ -456,6 +461,7 @@ impl Simulator {
         fresh.dash_blocks = old.dash_blocks;
         fresh.player_before_bumpers = old.player_before_bumpers;
         fresh.wind_after_player = old.wind_after_player;
+        fresh.heart_gems_before_player = old.heart_gems_before_player;
         // The cutscene's last frame is a frozen one (`frozen_mutation`): the
         // game does not run `Player.Update` on the next row either until the
         // start-of-level hand-off completes, so the fresh Player must not
@@ -13952,7 +13958,9 @@ fn advance_post_player_entities(
     advance_falling_blocks(p, map, attachments);
     advance_exit_blocks(p, map);
     advance_theo_crystals(p, map);
-    advance_heart_gems(p);
+    if !p.heart_gems_before_player {
+        advance_heart_gems(p);
+    }
     advance_summit_gems(p);
     advance_rising_lavas(p, map);
     advance_sandwich_lavas(p, map);
@@ -14583,6 +14591,14 @@ fn step(
         intro_resume(p, map);
     }
 
+    if p.heart_gems_before_player {
+        // `HeartGem.Update` sits ahead of `Player.Update` in this room's equal-depth
+        // tie order: its coroutine advances here (the `HeartGem` entity slot), so a
+        // routine added by this frame's `PlayerCollider` pass starts its first
+        // `MoveNext` on the next live frame, and `Celeste.Freeze(0.2f)` lands one
+        // frame later than when the gem updates after the Player.
+        advance_heart_gems(p);
+    }
     let was_pickup = p.state == PlayerState::Pickup;
     let was_dream_dash = p.state == PlayerState::DreamDash;
     let was_normal = p.state == PlayerState::Normal;
@@ -25365,6 +25381,42 @@ mod tests {
                 .windows(2)
                 .all(|states| states[0].pos == states[1].pos)
         );
+    }
+
+    #[test]
+    fn heart_gem_before_player_tie_order_delays_the_freeze_one_frame() {
+        let mut map = Map {
+            bounds: Rect::new(0.0, 0.0, 320.0, 180.0),
+            entities: vec![crate::Entity {
+                kind: EntityKind::HeartGem,
+                bounds: Rect::new(92.0, 82.0, 16.0, 16.0),
+                direction: Vec2::default(),
+                shielded: false,
+                single_use: false,
+                nodes: vec![],
+                name: "blackGem".to_owned(),
+            }],
+            ..Map::default()
+        };
+        let initial = PlayerSnapshot {
+            pos: Vec2::new(100.0, 93.0),
+            dash_attack_timer: 0.1,
+            heart_gems_before_player: true,
+            ..PlayerSnapshot::default()
+        };
+        let inputs = [InputState::default(); 20];
+        let trace = simulate_trace(initial, &inputs, &map, inputs.len() as u32).unwrap();
+        let collected = trace
+            .states
+            .iter()
+            .position(|state| state.heart_gems[0].collected)
+            .unwrap();
+        let frozen = trace
+            .states
+            .iter()
+            .position(|state| state.freeze_timer >= 0.19)
+            .unwrap();
+        assert_eq!(frozen, collected + 2);
     }
 
     #[test]

@@ -1376,6 +1376,14 @@ pub struct PlayerSnapshot {
     /// can only come from a wind update that ran after `Player.Update`.
     /// `tas_fidelity` seeds this from that evidence.
     pub wind_after_player: bool,
+    /// Whether the room's `HeartGem` entities update before `Player.Update` in the
+    /// equal-depth entity list. `HeartGem` (`Depth = 0`, like the Player) adds the
+    /// collection `Coroutine` from `PlayerCollider.OnPlayer`; the unstable
+    /// `List<T>.Sort(CompareDepth)` tie order decides whether the routine's first
+    /// `MoveNext` (the plain `yield return null`) runs later in that same frame or
+    /// on the next live frame, shifting `Celeste.Freeze(0.2f)` by one frame.
+    /// `tas_fidelity` seeds this from the room table that the trace pins.
+    pub heart_gems_before_player: bool,
     /// Bitset of ordinary strawberries already attached to the player's
     /// follower train. The bit index is the map entity index.
     pub strawberry_picked_mask: u64,
@@ -1707,6 +1715,7 @@ impl Default for PlayerSnapshot {
             bumper_reuse_timer: 0.0,
             player_before_bumpers: false,
             wind_after_player: false,
+            heart_gems_before_player: false,
             strawberry_picked_mask: 0,
             carried_strawberries: 0,
             strawberry_follow_delay_timer: 0.0,

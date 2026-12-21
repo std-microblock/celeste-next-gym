@@ -1334,6 +1334,15 @@ fn cassette_order_for(sid: &str, mode: i64, room: &str) -> u8 {
     }
 }
 
+/// Whether `HeartGem.Update` precedes `Player.Update` in this room's equal-depth
+/// (both `Depth = 0`) entity order. The trace pins the tie permutation for the rooms
+/// where the default (gem after the Player) does not reproduce the recorded frame:
+/// `2-OldSite|2|02` shows the collection freeze landing one live frame later, which
+/// only happens when the gem's coroutine slot runs before the Player.
+fn heart_gems_before_player_for(sid: &str, mode: i64, room: &str) -> bool {
+    matches!((sid, mode, room), ("2-OldSite", 2, "02"))
+}
+
 // ---------------------------------------------------------------------------
 // Simulation
 // ---------------------------------------------------------------------------
@@ -2138,6 +2147,11 @@ fn replay(
         }
     };
     simulator.set_cassette_order(cassette_order_for(
+        segment.sid.trim_start_matches("Celeste/"),
+        segment.mode,
+        &segment.room,
+    ));
+    simulator.set_heart_gems_before_player(heart_gems_before_player_for(
         segment.sid.trim_start_matches("Celeste/"),
         segment.mode,
         &segment.room,
