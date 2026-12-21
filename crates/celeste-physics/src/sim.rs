@@ -15892,6 +15892,7 @@ fn swim_update(p: &mut PlayerSnapshot, input: InputState, map: &Map) {
         p.wall_boost_timer = 0.0;
         p.speed.x += input.move_x as f32 * JUMP_H_BOOST;
         p.speed.y = JUMP_SPEED;
+        add_lift_boost(p); // Player.cs:2468 Jump(): Speed += LiftBoost
         p.var_jump_speed = p.speed.y;
     }
 }
@@ -16017,6 +16018,7 @@ fn try_end_dream_dash(p: &mut PlayerSnapshot, map: &Map, input: InputState) {
         p.jump_buffer_timer = 0.0;
         p.speed.y = JUMP_SPEED;
         p.speed.x += input.move_x as f32 * JUMP_H_BOOST;
+        add_lift_boost(p); // Player.cs:2468 Jump(): Speed += LiftBoost
         p.auto_jump = false;
         p.dash_attack_timer = 0.0;
         p.glider_boost_timer = 0.0; // Player.cs:2443 (DreamDashUpdate's Jump)
@@ -17573,8 +17575,9 @@ fn star_fly_update(p: &mut PlayerSnapshot, input: InputState, map: &Map) {
             if p.state != PlayerState::Normal {
                 p.max_fall = MAX_FALL;
             }
-            p.state = PlayerState::Normal;
+        p.state = PlayerState::Normal;
         p.speed = Vec2::new(-(wall as f32) * WALL_JUMP_H, JUMP_SPEED);
+        add_lift_boost(p); // Player.cs:2580 WallJump(): Speed += LiftBoost
         p.auto_jump = false;
         p.dash_attack_timer = 0.0;
         p.glider_boost_timer = 0.0; // Player.cs:2556 (StarFly wall jump)
