@@ -704,6 +704,7 @@ fn unrestored_fields() -> Vec<(&'static str, &'static str)> {
             "booster_timers",
             "active_booster_index",
             "lightning_boxes",
+            "oshiros",
             "last_booster_target",
             "booster_reuse_timer",
             "star_fly_transform_frames",
@@ -2290,6 +2291,8 @@ fn replay(
     // `Seeker` (`Depth -200`) and `PlayerSeeker` (depth 0) run on the same live
     // frames as the Bumpers; their state is not exported either.
     simulator.prime_seekers(seeker_updates_before_anchor, anchor_frame_dt);
+    simulator.prime_oshiros(bumper_updates_before_anchor, anchor_frame_dt);
+    simulator.prime_puffers(bumper_updates_before_anchor, anchor_frame_dt);
 
     let mut exact_prefix = 0u64;
     let mut replayed = 0u64;
