@@ -29654,7 +29654,7 @@ mod tests {
         let mut map = typed_temple_gate_map("HoldingTheo");
         map.entities.push(crate::Entity {
             kind: EntityKind::TheoCrystal,
-            bounds: Rect::new(16.0, 130.0, 8.0, 10.0),
+            bounds: Rect::new(296.0, 130.0, 8.0, 10.0),
             direction: Vec2::default(),
             shielded: false,
             single_use: false,
@@ -29670,8 +29670,8 @@ mod tests {
         initialize_theo_crystals(&mut p, &mut map);
         initialize_temple_gates(&mut p, &mut map);
         assert!(
-            !p.temple_gates[0].open,
-            "Theo starts left of the gate and outside its 64 px holding radius"
+            p.temple_gates[0].open,
+            "a crystal past gate.X + 10 skips the distance test and counts as nearby (`TempleGate.cs:214-222`)"
         );
         assert_eq!(
             map.entities[0].bounds.width, 16.0,
@@ -29688,10 +29688,11 @@ mod tests {
         advance_temple_gate_alarms(&mut p, &mut map, &mut room);
         assert!(p.temple_gates[0].open);
 
-        // Theo leaves: the wait has to expire *and* the 200 px/s draw animation has to release
-        // `lockState` before the toggle may close the gate again.
-        p.theo_crystals[0].position = Vec2::new(20.0, 140.0);
-        for _ in 0..12 {
+        // Theo is thrown past the gate: `TheoIsNearby` returns true for
+        // `entity.X > base.X + 10` (the throw-the-crystal-through trick), so
+        // the gate stays open.
+        p.theo_crystals[0].position = Vec2::new(300.0, 140.0);
+        for _ in 0..40 {
             advance_temple_gate_alarms(&mut p, &mut map, &mut room);
         }
         assert!(
