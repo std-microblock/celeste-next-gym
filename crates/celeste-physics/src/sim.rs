@@ -4307,33 +4307,11 @@ fn crush_block_move_h(
         remaining -= sign;
     }
     if moved != 0 {
-        // `Solid.MoveHExact` (`Solid.cs:156-202`) before moving: a non-rider
-        // Player who is pressing and moving in the same direction as the
-        // solid and overlaps the solid's next-position rectangle shifted one
-        // pixel up gets `player.MoveV(1f)`.
-        let moving_sign = moved.signum() as f32;
-        let riding = player_riding_solid(p, start);
-        if !riding
-            && p.move_x != 0
-            && p.move_x.signum() as f32 == moving_sign
-            && p.speed.x != 0.0
-            && p.speed.x.signum() == moving_sign
-            && current_player_rect(p, p.pos.x, p.pos.y).intersects(Rect::new(
-                start.x + moved as f32,
-                start.y - 1.0,
-                start.width,
-                start.height,
-            ))
-        {
-            // `Actor.MoveV(float)` (`Actor.cs:151-205`): fractional
-            // `movementCounter` step followed by whole-pixel `MoveVExact`.
-            p.movement_remainder.y += 1.0;
-            let num = p.movement_remainder.y.round_ties_even() as i32;
-            if num != 0 {
-                p.movement_remainder.y -= num as f32;
-                move_v_exact(p, map, num);
-            }
-        }
+        // The `Solid.MoveHExact` one-pixel nudge (`Solid.cs:163-166`) is
+        // modelled once, inside `move_runtime_solid_exact` below. It used to
+        // be duplicated here (with `p.move_x` instead of the raw
+        // `Input.MoveX.Value`); keeping both applied `player.MoveV(1f)` twice
+        // on the landing frame in CrushBlock rooms.
         let entity = &mut map.entities[entity_index];
         move_runtime_solid_exact(p, &mut entity.bounds, &env, true, moved as f32, lift);
         state.position.x += moved as f32;
