@@ -81,6 +81,21 @@ pub struct InputState {
     /// leave this false and never enter the pause menu.
     #[serde(default)]
     pub start_pressed: bool,
+    /// `Session.Deaths` (`Celeste/Session.cs`, exported as the trace row's `deaths`)
+    /// incremented on this row. The pause menu's `Retry` button calls
+    /// `player.Die(Vector2.Zero, evenIfInvincible: true)` (`Level.cs:2188`) which
+    /// registers a death; the cutscene-skip / Resume buttons do not. The replay uses
+    /// the exported counter as the evidence that the confirmed menu item was Retry
+    /// instead of guessing the pause menu's item layout (`InCutscene`, AssistMode,
+    /// VariantMode, ... are not trace fields). Portable scenarios leave it false.
+    #[serde(default)]
+    pub session_death_registered: bool,
+    /// `Input.MenuConfirm.Pressed` from the TAS `Confirm` action (`StudioCommunication.Actions`
+    /// bit 14, the text-file `O` key). The TAS feeds `J` to both `Jump` and `Confirm`
+    /// (`InputHelper.cs`: `BindingHelper.JumpAndConfirm`) and `O` only to the Confirm binding, so
+    /// a pause-menu confirm can arrive through either `jump_pressed` or this edge.
+    #[serde(default)]
+    pub menu_confirm_pressed: bool,
     /// Exact `Engine.DeltaTime` bits captured from a real Everest frame. This
     /// is diagnostic replay data only, so portable scenario inputs omit it.
     #[serde(skip)]

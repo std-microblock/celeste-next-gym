@@ -13050,9 +13050,10 @@ fn step(
         p.freeze_timer = 0.0;
         // `TextMenu.Update` (`TextMenu.cs:936-961`): `Input.MenuDown.Pressed` moves the
         // selection before `Input.MenuConfirm.Pressed` activates the new current item.
-        // The TAS `Down` action feeds `MoveY` (`in.my`) and `Jump` feeds
-        // `Input.MenuConfirm.Pressed` (`in.jumpP`), which is why a single row carrying
-        // both already selects and confirms `Retry`.
+        // The TAS `Down` action feeds `MoveY` (`in.my`); `Jump` feeds both `Jump` and
+        // `MenuConfirm` (`InputHelper.cs`: `BindingHelper.JumpAndConfirm`) and the `O`
+        // / `Actions.Confirm` edge feeds `MenuConfirm` alone, which is why a single row
+        // carrying Down+Jump (or Down+O) already selects and confirms the next item.
         let down = input.move_y > 0 && p.pause_menu_move_y <= 0;
         let up = input.move_y < 0 && p.pause_menu_move_y >= 0;
         p.pause_menu_move_y = input.move_y;
@@ -13062,8 +13063,8 @@ fn step(
         if up && p.pause_menu_selection > 0 {
             p.pause_menu_selection -= 1;
         }
-        if input.jump_pressed {
-            if p.pause_menu_selection == 1 {
+        if input.jump_pressed || input.menu_confirm_pressed {
+            if p.pause_menu_selection == 1 && input.session_death_registered {
                 // Retry button (`Level.cs:2178-2199`): `Engine.TimeRate = 1f`,
                 // `RetryPlayerCorpse = player.Die(Vector2.Zero, evenIfInvincible: true)`,
                 // `Paused = false`. The removed Player's death/reload gap follows.
@@ -13073,9 +13074,22 @@ fn step(
                 p.retry_timer = RETRY_RELOAD_FRAMES;
                 return Ok(());
             }
-            // Resume: the focused button calls `menu.OnCancel()` which clears `Paused`,
-            // but `Level.Update` already chose the `FrozenOrPaused` branch for this
-            // frame, so `Player.Update` still did not run.
+            // Any other confirmed item (Resume, or a cutscene's Skip Cutscene entry when
+            // `Level.InCutscene` added it ahead of Retry): the menu clears `Paused` (or
+            // starts the skip coroutine), but `Level.Update` already chose the
+            // `FrozenOrPaused` branch for this frame, so `Player.Update` still did not run.
+            // The following frames fall back to the trace-stalled freeze handling.
+            p.pause_menu_open = false;
+            p.pause_menu_selection = 0;
+            p.pause_menu_move_y = 0;
+            return Ok(());
+        }
+        if input.start_pressed {
+            // `TextMenu.Update` (`TextMenu.cs:970-978`): `Input.Pause.Pressed` while the
+            // menu is open runs `menu.OnPause` (`Level.cs:2376-2387`): remove the menu,
+            // `Paused = false`, `unpauseTimer = 0.15f`. The next frames return at the top
+            // of `Level.Update` until the timer runs out (no `Player.Update`), which the
+            // trace-stalled freeze handling covers.
             p.pause_menu_open = false;
             p.pause_menu_selection = 0;
             p.pause_menu_move_y = 0;

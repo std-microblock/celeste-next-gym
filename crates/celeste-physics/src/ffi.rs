@@ -73,6 +73,8 @@ impl CelesteInputPod {
             grab_held: self.flags & (1 << 4) != 0,
             talk_pressed: self.flags & (1 << 5) != 0,
             start_pressed: false,
+            session_death_registered: false,
+            menu_confirm_pressed: false,
             glider_move_y: None,
             frame_delta_time_bits: None,
             // The FFI pod carries raw press edges, so the simulator keeps its own

@@ -136,6 +136,8 @@ impl InputRec {
                 .or(self.talk_pressed)
                 .unwrap_or(self.talk),
             start_pressed: false,
+            session_death_registered: false,
+            menu_confirm_pressed: false,
             glider_move_y: Some(self.gly.clamp(-1, 1) as i8),
             frame_delta_time_bits: Some(frame_delta_time_bits),
             // `*P0` is `Monocle.VirtualButton.Pressed`, i.e. the buffered level the
@@ -2348,6 +2350,22 @@ fn replay(
             .map_or(0, |previous| segment.frames[previous].actions);
         input.start_pressed =
             (frame.actions & start_bit) != 0 && (previous_actions & start_bit) == 0;
+        // `Session.Deaths` (top-level `deaths`): an increment on the confirm row is the
+        // observable signature of the pause menu's Retry button (`Level.Retry` ->
+        // `player.Die(..., evenIfInvincible: true)`), as opposed to Skip Cutscene/Resume.
+        let previous_deaths = index
+            .checked_sub(1)
+            .and_then(|previous| segment.frames[previous].deaths);
+        input.session_death_registered = matches!(
+            (frame.deaths, previous_deaths),
+            (Some(current), Some(previous)) if current > previous
+        );
+        // TAS `Confirm` (`Actions` bit 14, the `O` key): the other way `Input.MenuConfirm`
+        // is pressed (the `J` key feeds `Jump` and `Confirm` together, so `jump_pressed`
+        // already covers it).
+        let confirm_bit = 1i64 << 14;
+        input.menu_confirm_pressed =
+            (frame.actions & confirm_bit) != 0 && (previous_actions & confirm_bit) == 0;
         // The exporter's `shake` tail key: the `Calc.Random.ShakeVector()` draws of this
         // engine frame. `AscendManager.Routine`'s ascent loop is the only physics reader
         // and runs after every other shake caller of the frame, so the last draw is its.
