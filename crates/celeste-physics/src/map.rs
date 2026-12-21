@@ -1862,6 +1862,10 @@ fn map_from_binary_inner(
                 "summitgem" => EntityKind::SummitGem,
                 "cassette" => EntityKind::Cassette,
                 "sinkingPlatform" => EntityKind::JumpThru,
+                // `MovingPlatform : JumpThru` (`MovingPlatform.cs:8`): a one-way wood platform
+                // that tweens between its position and its first node. Decoded as JumpThru
+                // (runtime hitbox `Hitbox(width, 5f)` from `JumpThru(position, width, safe)`).
+                "movingPlatform" => EntityKind::JumpThru,
                 "risingLava" => EntityKind::RisingLava,
                 "sandwichLava" => EntityKind::SandwichLava,
                 "glider" => EntityKind::Glider,
@@ -2028,7 +2032,7 @@ fn map_from_binary_inner(
                     // the collider 3 px too tall, which fired the `Player.Update` JumpThru Assist
                     // (`Player.cs:1787-1790`) on frames where the real game skips it and stole
                     // `40 * Engine.DeltaTime` of sub-pixel budget.
-                    "jumpThru" | "sinkingPlatform" => (
+                    "jumpThru" | "sinkingPlatform" | "movingPlatform" => (
                         Rect::new(
                             ex,
                             ey,

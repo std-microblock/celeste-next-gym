@@ -498,6 +498,39 @@ impl Simulator {
         self.snapshot.frame_delta_time = saved;
     }
 
+    /// The trace does not export a `MovingPlatform`'s `Tween` progress. Its tween starts at
+    /// construction (`tween.Start(reverse: false)` in `MovingPlatform`'s constructor) and
+    /// advances once for every live `Level.Update` row that elapsed between the room build and
+    /// the anchor snapshot - the same count the harness derives for `Bumper.Update`
+    /// (`bumper_updates_before_anchor`). Run those frames on the tween (and move the platform and
+    /// its static movers) so the anchor's platform position is right. No rider existed on those
+    /// frames in a transition-entry segment, so the player-dependent sink branch is skipped.
+    pub fn prime_moving_platforms(&mut self, updates: u32, delta: f32) {
+        if updates == 0 || delta <= 0.0 {
+            return;
+        }
+        let saved = self.snapshot.frame_delta_time;
+        self.snapshot.frame_delta_time = delta;
+        let mut far = PlayerSnapshot::default();
+        far.pos = Vec2::new(-1_000_000.0, -1_000_000.0);
+        far.frame_delta_time = delta;
+        for _ in 0..updates {
+            for index in 0..self.room.moving_platforms.len() {
+                let state = &mut self.room.moving_platforms[index];
+                if state.entity_index >= self.runtime_map.entities.len() {
+                    continue;
+                }
+                advance_moving_platform_tween(
+                    &mut far,
+                    &mut self.runtime_map,
+                    &self.static_mover_attachments,
+                    state,
+                );
+            }
+        }
+        self.snapshot.frame_delta_time = saved;
+    }
+
     /// The room's `switches_<room>` session flag, as `Switch.SetLevelFlag`/`CheckLevelFlag` read and
     /// write it (`Switch.cs`). Per *room*, so the gate threads it keyed by room.
     pub fn switches_on(&self) -> bool {
@@ -2162,6 +2195,8 @@ struct RoomCoroutineState {
     swap_blocks: Vec<SwapBlockState>,
     /// Per-`SinkingPlatform` (`sinkingPlatform`) runtime state, in map entity order.
     sinking_platforms: Vec<SinkingPlatformState>,
+    /// Per-`MovingPlatform` (`movingPlatform`) tween/sink state, in map entity order.
+    moving_platforms: Vec<MovingPlatformState>,
 }
 
 /// `FloatySpaceBlock.sinkTimer = 0.3f` (`FloatySpaceBlock.cs:247`): a rider re-arms the sink each
@@ -2376,6 +2411,7 @@ fn initialize_room_coroutines(map: &mut Map) -> RoomCoroutineState {
             remainder_y: 0.0,
         })
         .collect();
+    let moving_platforms = initialize_moving_platforms(map);
     RoomCoroutineState {
         crumble_blocks,
         floaty_blocks,
@@ -2385,6 +2421,7 @@ fn initialize_room_coroutines(map: &mut Map) -> RoomCoroutineState {
         switches_on: false,
         fling_birds: Vec::new(),
         sinking_platforms,
+        moving_platforms,
     }
 }
 
@@ -2895,7 +2932,12 @@ fn pre_roll_floaty_group(map: &mut Map, group: &mut FloatyBlockGroup) {
 ///   (`Calc.cs:19`, `Level.cs:386-1386`), and the draw index depends on every `Calc.Random` call
 ///   the room's earlier entities made, so a replay cannot recover the phase. The bob term is
 ///   therefore left at its mean of zero rather than guessed.
-fn advance_floaty_blocks(p: &mut PlayerSnapshot, map: &mut Map, groups: &mut [FloatyBlockGroup]) {
+fn advance_floaty_blocks(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    groups: &mut [FloatyBlockGroup],
+    attachments: &[Option<StaticMoverAttachment>],
+) {
     let dt = p.frame_delta_time;
     // `OnDash` fired earlier in this same frame, inside `Player.Update`. Its
     // `MasterOfGroup && dashEase <= 0.2f` guard (`FloatySpaceBlock.cs:212`) is
@@ -2935,6 +2977,11 @@ fn advance_floaty_blocks(p: &mut PlayerSnapshot, map: &mut Map, groups: &mut [Fl
         group.sine_wave += dt;
         group.dash_ease = approach(group.dash_ease, 0.0, dt * FLOATY_DASH_EASE_RATE);
         move_floaty_group_to_target(p, map, group);
+        // `Solid.MoveHExact`/`MoveVExact` -> `MoveStaticMovers`: the spring
+        // mounted on a floaty block follows its whole-pixel movement.
+        for member in &group.members {
+            sync_platform_static_movers(map, attachments, member.entity_index, true);
+        }
     }
 }
 
@@ -4605,6 +4652,11 @@ fn supports_static_mover_platform(kind: EntityKind) -> bool {
             // entities - spike walls and `attachToSolid` spinners - therefore
             // travel with it.
             | EntityKind::SwitchGate
+            // `FloatySpaceBlock : Solid` (`FloatySpaceBlock.cs`) inherits
+            // `Solid.Awake`'s StaticMover claim and moves through
+            // `Platform.MoveV`/`MoveH` -> `MoveStaticMovers`, so a spring
+            // mounted on a bobbing/sinking Farewell block travels with it.
+            | EntityKind::FloatySpaceBlock
     )
 }
 
@@ -4647,7 +4699,10 @@ fn initialize_static_mover_attachments(map: &Map) -> Vec<Option<StaticMoverAttac
         }
         let Some((platform_index, platform)) =
             map.entities.iter().enumerate().find(|(_, platform)| {
-                if !supports_static_mover_platform(platform.kind) {
+                if !(supports_static_mover_platform(platform.kind)
+                    || (platform.kind == EntityKind::JumpThru
+                        && platform.name == "movingPlatform"))
+                {
                     return false;
                 }
                 if entity.kind == EntityKind::CrystalStaticSpinner {
@@ -4730,7 +4785,7 @@ fn sync_all_platform_static_movers(
                 cassette_block_index += 1;
                 enabled
             }
-            EntityKind::MovingSolid | EntityKind::ZipMover => true,
+            EntityKind::MovingSolid | EntityKind::ZipMover | EntityKind::FloatySpaceBlock => true,
             _ => continue,
         };
         sync_platform_static_movers(map, attachments, platform_index, enabled);
@@ -5143,6 +5198,255 @@ fn advance_sinking_platforms(
             let amount = approach(exact_y, state.start_y, (-state.speed) * dt) - exact_y;
             let lift_y = if dt != 0.0 { amount / dt } else { 0.0 };
             move_sinking_platform_v(p, entity, state, amount, lift_y);
+        }
+    }
+}
+
+/// `MovingPlatform` (`MovingPlatform.cs`), the wood platform that travels between its map
+/// position and its first node on a 2 s `Tween.TweenMode.YoyoLooping` with `Ease.SineInOut`,
+/// and sinks 3 px under a rider (`addY`). Decoded as `EntityKind::JumpThru` with `name ==
+/// "movingPlatform"` because it extends `JumpThru`, so it is a one-way platform and also
+/// claims `StaticMover`s (the spring mounted on top follows the platform).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MovingPlatformState {
+    entity_index: usize,
+    start: Vec2,
+    end: Vec2,
+    /// `Platform.movementCounter` (`Platform.cs:11`), per axis.
+    remainder: Vec2,
+    /// `Tween.Reverse` (`Tween.cs`): started with `tween.Start(reverse: false)`.
+    reverse: bool,
+    time_left: f32,
+    eased: f32,
+    /// `MovingPlatform.addY`: 0 normally, approaches 3 while ridden / sinkTimer > 0.
+    add_y: f32,
+    sink_timer: f32,
+}
+
+const MOVING_PLATFORM_TWEEN_DURATION: f32 = 2.0;
+
+/// `Spring.BounceAnimate` -> `staticMover.TriggerPlatform()` -> `StaticMover.TriggerPlatform`
+/// -> `Platform.OnStaticMoverTrigger`; only `MovingPlatform` reacts, setting `sinkTimer = 0.4f`
+/// (`MovingPlatform.cs:68-71`).
+fn trigger_moving_platform_sink(
+    attachments: &[Option<StaticMoverAttachment>],
+    moving_platforms: &mut [MovingPlatformState],
+    spring_index: usize,
+) {
+    let Some(attachment) = attachments.get(spring_index).and_then(|a| *a) else {
+        return;
+    };
+    for state in moving_platforms.iter_mut() {
+        if state.entity_index == attachment.platform_index {
+            state.sink_timer = 0.4;
+        }
+    }
+}
+
+fn initialize_moving_platforms(map: &Map) -> Vec<MovingPlatformState> {
+    map.entities
+        .iter()
+        .enumerate()
+        .filter(|(_, entity)| {
+            entity.kind == EntityKind::JumpThru && entity.name == "movingPlatform"
+        })
+        .filter_map(|(entity_index, entity)| {
+            let end = *entity.nodes.first()?;
+            Some(MovingPlatformState {
+                entity_index,
+                start: Vec2::new(entity.bounds.x, entity.bounds.y),
+                end,
+                remainder: Vec2::default(),
+                reverse: false,
+                // `Tween.Start(reverse: false)` sets `TimeLeft = Duration` (`Tween.cs:190-199`)
+                // and `Eased = Percent = 0`.
+                time_left: MOVING_PLATFORM_TWEEN_DURATION,
+                eased: 0.0,
+                add_y: 0.0,
+                sink_timer: 0.0,
+            })
+        })
+        .collect()
+}
+
+/// `Player.MoveHExact`/`MoveVExact` (inherited `Actor.cs:210-289`) as called from
+/// `JumpThru.MoveHExact`/`MoveVExact` on a rider: each pixel tests `Solid`s with the player's
+/// normal hitbox (and, moving down, `JumpThru`s the player was not already riding), stops at the
+/// first blocker and zeroes that axis of the player's `movementCounter`.
+fn move_player_actor_exact(
+    p: &mut PlayerSnapshot,
+    env: &SolidCollisionEnv,
+    horizontal: bool,
+    move_by: i32,
+) {
+    let sign = move_by.signum() as f32;
+    for _ in 0..move_by.unsigned_abs() {
+        let previous = current_player_rect(p, p.pos.x, p.pos.y);
+        let candidate = if horizontal {
+            current_player_rect(p, p.pos.x + sign, p.pos.y)
+        } else {
+            current_player_rect(p, p.pos.x, p.pos.y + sign)
+        };
+        let blocked = env_solid_at(env, candidate, None)
+            || (!horizontal && sign > 0.0 && env_jump_thru_at(env, candidate, previous.bottom()));
+        if blocked {
+            if horizontal {
+                p.movement_remainder.x = 0.0;
+            } else {
+                p.movement_remainder.y = 0.0;
+            }
+            return;
+        }
+        if horizontal {
+            p.pos.x += sign;
+        } else {
+            p.pos.y += sign;
+        }
+    }
+}
+
+/// `JumpThru.MoveHExact` / `MoveVExact` (`JumpThru.cs:85-148`) for the `MovingPlatform`
+/// (`Collidable` is always true for it). `lift` is the platform's `LiftSpeed` after the
+/// `Platform.MoveH`/`MoveV` that computes it (`(move / dt)` per axis).
+fn jump_thru_move_exact(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    attachments: &[Option<StaticMoverAttachment>],
+    entity_index: usize,
+    horizontal: bool,
+    move_by: i32,
+    lift: Vec2,
+) {
+    let env = solid_collision_env(map, entity_index);
+    let bounds = map.entities[entity_index].bounds;
+    if horizontal {
+        if player_is_riding_jump_thru(p, bounds) {
+            move_player_actor_exact(p, &env, true, move_by);
+        }
+        map.entities[entity_index].bounds.x += move_by as f32;
+    } else if move_by < 0 {
+        let riding = player_is_riding_jump_thru(p, bounds);
+        if riding {
+            move_player_actor_exact(p, &env, false, move_by);
+            set_lift_speed(p, lift);
+        } else {
+            let player = current_player_rect(p, p.pos.x, p.pos.y);
+            let destination = Rect::new(
+                bounds.x,
+                bounds.y + move_by as f32,
+                bounds.width,
+                bounds.height,
+            );
+            if destination.intersects(player) && !bounds.intersects(player) {
+                let amount = (bounds.y + move_by as f32 - player.bottom()) as i32;
+                move_player_actor_exact(p, &env, false, amount);
+                set_lift_speed(p, lift);
+            }
+        }
+        map.entities[entity_index].bounds.y += move_by as f32;
+    } else {
+        if player_is_riding_jump_thru(p, bounds) {
+            move_player_actor_exact(p, &env, false, move_by);
+            set_lift_speed(p, lift);
+        }
+        map.entities[entity_index].bounds.y += move_by as f32;
+    }
+    sync_platform_static_movers(map, attachments, entity_index, true);
+}
+
+/// `MovingPlatform.Update` (`MovingPlatform.cs:73-91`): `base.Update()` runs the
+/// `Tween` component (`Tween.Update`, `Tween.cs:122-170`) which calls `MoveTo(Lerp(start, end,
+/// Eased) + Vector2.UnitY * addY)` -> `MoveToX`/`MoveToY` -> `Platform.MoveH`/`MoveV` (remainder
+/// + `JumpThru.MoveHExact`/`MoveVExact`). Afterwards the rider check updates `sinkTimer`/`addY`
+/// for the *next* frame's move.
+/// One `Tween.Update` + `OnUpdate -> MoveTo(Lerp(start, end, Eased) + UnitY * addY)` for a
+/// `MovingPlatform`, without the post-`base.Update` rider/sink bookkeeping.
+fn advance_moving_platform_tween(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    attachments: &[Option<StaticMoverAttachment>],
+    state: &mut MovingPlatformState,
+) {
+    let dt = p.frame_delta_time;
+    state.time_left -= dt;
+    let mut percent = state.time_left.max(0.0) / MOVING_PLATFORM_TWEEN_DURATION;
+    if !state.reverse {
+        percent = 1.0 - percent;
+    }
+    state.eased = ease_sine_in_out(percent);
+    let target_x = state.start.x + (state.end.x - state.start.x) * state.eased;
+    let target_y = state.start.y + (state.end.y - state.start.y) * state.eased + state.add_y;
+    let bounds = map.entities[state.entity_index].bounds;
+    let mut lift = Vec2::default();
+    // MoveToX -> Platform.MoveH(x - ExactPosition.X)
+    let exact_x = bounds.x + state.remainder.x;
+    let move_h = target_x - exact_x;
+    lift.x = if dt == 0.0 { 0.0 } else { move_h / dt };
+    state.remainder.x += move_h;
+    let step_x = state.remainder.x.round_ties_even();
+    if step_x != 0.0 {
+        state.remainder.x -= step_x;
+        jump_thru_move_exact(
+            p,
+            map,
+            attachments,
+            state.entity_index,
+            true,
+            step_x as i32,
+            lift,
+        );
+    }
+    // MoveToY -> Platform.MoveV(y - ExactPosition.Y)
+    let bounds = map.entities[state.entity_index].bounds;
+    let exact_y = bounds.y + state.remainder.y;
+    let move_v = target_y - exact_y;
+    lift.y = if dt == 0.0 { 0.0 } else { move_v / dt };
+    state.remainder.y += move_v;
+    let step_y = state.remainder.y.round_ties_even();
+    if step_y != 0.0 {
+        state.remainder.y -= step_y;
+        jump_thru_move_exact(
+            p,
+            map,
+            attachments,
+            state.entity_index,
+            false,
+            step_y as i32,
+            lift,
+        );
+    }
+    // Tween.Update tail: YoyoLooping -> Start(!Reverse).
+    if state.time_left <= 0.0 {
+        state.time_left = 0.0;
+        state.reverse = !state.reverse;
+        state.time_left = MOVING_PLATFORM_TWEEN_DURATION;
+        percent = if state.reverse { 1.0 } else { 0.0 };
+        state.eased = percent;
+    }
+}
+
+fn advance_moving_platforms(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    attachments: &[Option<StaticMoverAttachment>],
+    states: &mut [MovingPlatformState],
+) {
+    let dt = p.frame_delta_time;
+    for state in states.iter_mut() {
+        if state.entity_index >= map.entities.len() {
+            continue;
+        }
+        advance_moving_platform_tween(p, map, attachments, state);
+        // MovingPlatform.Update after base.Update(): the rider / sinkTimer branch.
+        let bounds = map.entities[state.entity_index].bounds;
+        if player_is_riding_jump_thru(p, bounds) {
+            state.sink_timer = 0.2;
+            state.add_y = approach(state.add_y, 3.0, 50.0 * dt);
+        } else if state.sink_timer > 0.0 {
+            state.sink_timer -= dt;
+            state.add_y = approach(state.add_y, 3.0, 50.0 * dt);
+        } else {
+            state.add_y = approach(state.add_y, 0.0, 20.0 * dt);
         }
     }
 }
@@ -9514,6 +9818,7 @@ fn advance_post_player_entities(
         p.booster_boosting = false;
         p.booster_reuse_timer = p.booster_reuse_timer.max(1.0);
     }
+    advance_moving_platforms(p, map, attachments, &mut room.moving_platforms);
     advance_zip_movers(p, map, attachments);
     advance_swap_blocks(p, map, attachments, room);
     // `CoreModeToggle` has depth 2000 (`CoreModeToggle.cs:50`), so its own `Update` - the only
@@ -9958,7 +10263,7 @@ fn step(
             // Player.cs:6121-6146. `Player.Update` still runs its ordinary
             // tail for this state; only the tween drives it.
             intro_respawn_update(p);
-            advance_floaty_blocks(p, map, &mut room.floaty_blocks);
+            advance_floaty_blocks(p, map, &mut room.floaty_blocks, attachments);
             advance_crumble_blocks(p, map, crumble_blocks);
         advance_switch_gates(p, map, room, attachments);
     advance_post_player_entities(p, map, input, attachments, room);
@@ -10090,7 +10395,15 @@ fn step(
         advance_bumpers(p, map);
     }
     advance_refills(p, map);
-    interact(p, map, input, lookout_booster_box, &mut room.fling_birds);
+    interact(
+        p,
+        map,
+        input,
+        lookout_booster_box,
+        &mut room.fling_birds,
+        attachments,
+        &mut room.moving_platforms,
+    );
     // Snowball has Depth -12500 (`Snowball.cs:45`), so its own Update (sine bob
     // plus the 200 px/s leftward drift) runs after `Player.Update` in the same
     // frame. Its collision therefore uses the position left over from the
@@ -10119,8 +10432,8 @@ fn step(
     // coroutine and Solid carry/push run after Player.Update. A lift speed
     // written by the previous ZipMover update is therefore visible to the
     // player's next action before the platform advances again.
-    advance_floaty_blocks(p, map, &mut room.floaty_blocks);
-    advance_crumble_blocks(p, map, crumble_blocks);
+        advance_floaty_blocks(p, map, &mut room.floaty_blocks, attachments);
+        advance_crumble_blocks(p, map, crumble_blocks);
     advance_switch_gates(p, map, room, attachments);
     advance_post_player_entities(p, map, input, attachments, room);
     p.on_ground = grounded(p, map);
@@ -13773,6 +14086,8 @@ fn interact(
     input: InputState,
     lookout_booster_box: Option<Rect>,
     fling_birds: &mut [FlingBirdState],
+    attachments: &[Option<StaticMoverAttachment>],
+    moving_platforms: &mut [MovingPlatformState],
 ) {
     if let Some(from_y) = p.pending_bounce_from_y.take() {
         // Backward compatibility for portable snapshots produced before
@@ -14191,9 +14506,16 @@ fn interact(
                 if entity.direction.y < 0.0 {
                     if p.speed.y >= 0.0 {
                         super_bounce(p, map, entity.bounds.y);
+                        trigger_moving_platform_sink(attachments, moving_platforms, entity_index);
                     }
                 } else if entity.direction.x != 0.0 {
-                    side_bounce(p, map, entity.direction.x.signum() as i8, entity.bounds);
+                    if side_bounce(p, map, entity.direction.x.signum() as i8, entity.bounds) {
+                        trigger_moving_platform_sink(
+                            attachments,
+                            moving_platforms,
+                            entity_index,
+                        );
+                    }
                 }
             }
             EntityKind::Strawberry if entity_index < u64::BITS as usize => {
@@ -14727,11 +15049,11 @@ fn super_bounce(p: &mut PlayerSnapshot, map: &Map, from_y: f32) {
     p.var_jump_speed = p.speed.y;
 }
 
-fn side_bounce(p: &mut PlayerSnapshot, map: &Map, dir: i8, spring: Rect) {
+fn side_bounce(p: &mut PlayerSnapshot, map: &Map, dir: i8, spring: Rect) -> bool {
     // `Player.SideBounce` (`Player.cs:2743-2746`): `if (Math.Abs(Speed.X) > 240f && Math.Sign(Speed.X) == dir)
     // return false;` - the spring refuses to bounce a player already moving that way quickly.
     if p.speed.x.abs() > 240.0 && p.speed.x.signum() as i8 == dir {
-        return;
+        return false;
     }
     // SideBounce aligns the normal collider to the spring face and only
     // corrects vertically by at most four pixels.
@@ -14749,6 +15071,7 @@ fn side_bounce(p: &mut PlayerSnapshot, map: &Map, dir: i8, spring: Rect) {
     p.speed.x = SIDE_BOUNCE_SPEED * dir as f32;
     p.speed.y = BOUNCE_SPEED;
     p.var_jump_speed = p.speed.y;
+    true
 }
 
 fn explode_launch(
@@ -20910,6 +21233,7 @@ mod tests {
                 fling_birds: Vec::new(),
                 swap_blocks: Vec::new(),
                 sinking_platforms: Vec::new(),
+                moving_platforms: Vec::new(),
             },
         );
         assert!(!player.invisible_barriers[0].initialized);
@@ -20930,6 +21254,7 @@ mod tests {
                 fling_birds: Vec::new(),
                 swap_blocks: Vec::new(),
                 sinking_platforms: Vec::new(),
+                moving_platforms: Vec::new(),
             },
         )
         .unwrap();
@@ -20972,7 +21297,7 @@ mod tests {
         assert_eq!(map.entities[0].bounds, source.entities[0].bounds);
 
         player.pos.y = 170.0;
-        interact(&mut player, &map, InputState::default(), None, &mut []);
+        interact(&mut player, &map, InputState::default(), None, &mut [], &[], &mut []);
         assert!(player.dead);
     }
 
@@ -21035,24 +21360,24 @@ mod tests {
         };
 
         let mut ordinary = into.clone();
-        interact(&mut ordinary, &map, InputState::default(), None, &mut []);
+        interact(&mut ordinary, &map, InputState::default(), None, &mut [], &[], &mut []);
         assert!(ordinary.dead);
 
         let mut dash = into.clone();
         dash.state = PlayerState::Dash;
         dash.dash_dir = Vec2::new(1.0, 0.0);
-        interact(&mut dash, &map, InputState::default(), None, &mut []);
+        interact(&mut dash, &map, InputState::default(), None, &mut [], &[], &mut []);
         assert!(!dash.dead);
 
         let mut lingering = into.clone();
         lingering.dash_dir = Vec2::new(1.0, 0.0);
         lingering.dash_attack_timer = 0.02;
-        interact(&mut lingering, &map, InputState::default(), None, &mut []);
+        interact(&mut lingering, &map, InputState::default(), None, &mut [], &[], &mut []);
         assert!(!lingering.dead);
 
         let mut zero_direction = into;
         zero_direction.state = PlayerState::Dash;
-        interact(&mut zero_direction, &map, InputState::default(), None, &mut []);
+        interact(&mut zero_direction, &map, InputState::default(), None, &mut [], &[], &mut []);
         assert!(zero_direction.dead);
     }
     #[test]
@@ -21746,6 +22071,7 @@ mod tests {
                 fling_birds: Vec::new(),
                 swap_blocks: Vec::new(),
                 sinking_platforms: Vec::new(),
+                moving_platforms: Vec::new(),
             },
         )
         .unwrap();
@@ -21779,6 +22105,7 @@ mod tests {
                 fling_birds: Vec::new(),
                 swap_blocks: Vec::new(),
                 sinking_platforms: Vec::new(),
+                moving_platforms: Vec::new(),
             },
         )
         .unwrap();
@@ -25204,6 +25531,7 @@ mod tests {
                 fling_birds: Vec::new(),
                 swap_blocks: Vec::new(),
                 sinking_platforms: Vec::new(),
+                moving_platforms: Vec::new(),
             },
         );
 
@@ -25232,6 +25560,7 @@ mod tests {
                 fling_birds: Vec::new(),
                 swap_blocks: Vec::new(),
                 sinking_platforms: Vec::new(),
+                moving_platforms: Vec::new(),
             },
         )
         .unwrap();
@@ -25526,6 +25855,7 @@ mod tests {
         fling_birds: Vec::new(),
         swap_blocks: Vec::new(),
         sinking_platforms: Vec::new(),
+        moving_platforms: Vec::new(),
     };
         begin_transition(
             &mut p,
@@ -26048,7 +26378,7 @@ mod tests {
             ..PlayerSnapshot::default()
         };
         let mut map = ice_ball_map();
-        interact(&mut bounced, &map, InputState::default(), None, &mut []);
+        interact(&mut bounced, &map, InputState::default(), None, &mut [], &[], &mut []);
         assert_eq!(bounced.state, PlayerState::Normal);
         assert_eq!(bounced.pending_bounce_from_y, None);
         assert_eq!(bounced.pos, Vec2::new(96.0, 98.0));
@@ -26123,7 +26453,7 @@ mod tests {
                 ..PlayerSnapshot::default()
             };
             let mut map = bounce_actor_map(kind.clone());
-            interact(&mut p, &map, InputState::default(), None, &mut []);
+            interact(&mut p, &map, InputState::default(), None, &mut [], &[], &mut []);
             assert_eq!(p.state, PlayerState::Normal, "kind={kind:?}");
             assert_eq!(p.speed, Vec2::new(240.0, BOUNCE_SPEED), "kind={kind:?}");
             assert_eq!(p.dashes, 1, "kind={kind:?}");
@@ -26956,7 +27286,7 @@ mod tests {
             ..PlayerSnapshot::default()
         };
         let mut map = ice_ball_map();
-        interact(&mut bounced, &map, InputState::default(), None, &mut []);
+        interact(&mut bounced, &map, InputState::default(), None, &mut [], &[], &mut []);
         assert_eq!(bounced.state, PlayerState::Normal);
         assert!(bounced.star_fly_hitbox_preserved);
         assert!(!bounced.ducking);
@@ -28451,7 +28781,7 @@ mod tests {
             reset_timer: 0.0,
             sine_counter: 0.0,
         });
-        interact(&mut p, &map, InputState::default(), None, &mut []);
+        interact(&mut p, &map, InputState::default(), None, &mut [], &[], &mut []);
         assert_eq!(p.state, PlayerState::Normal);
         // Bounce(base.Top - 2f) = (85 - 2) - 2 = 81: MoveVExact((int)(81 - 80)) moves one
         // pixel down, and `Destroy()` clears only Collidable.

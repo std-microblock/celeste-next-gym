@@ -2016,6 +2016,10 @@ fn replay(
     // constructor phase (and node tween) from the map's LoadSeed and advance
     // it for the live frames that elapsed before the anchor row.
     simulator.prime_bumpers(bumper_updates_before_anchor, anchor_frame_dt);
+    // `MovingPlatform` runs a 2 s YoyoLooping `Tween` started in its constructor; like the
+    // Bumper above, the live frames that elapsed between the room build and the anchor already
+    // advanced it.
+    simulator.prime_moving_platforms(bumper_updates_before_anchor, anchor_frame_dt);
 
     let mut exact_prefix = 0u64;
     let mut replayed = 0u64;
