@@ -3049,8 +3049,126 @@ impl Map {
     }
 
     pub fn non_dream_solid_at(&self, rect: Rect) -> bool {
-        self.static_solid_at(rect)
-            || self.entities.iter().any(|entity| {
+        self.static_solid_at(rect) || self.entity_solid_at(rect)
+    }
+
+    /// `CollideCheck<Solid>` from a `Hitbox` collider: the tile `Grid` receives
+    /// `Collider.Bounds` (`new Rectangle((int)AbsoluteLeft, (int)AbsoluteTop,
+    /// (int)Width, (int)Height)`, `Monocle/Collider.cs:253`), i.e. the hitbox
+    /// origin is truncated toward zero before the cell range is computed
+    /// (`Monocle/Grid.cs:163-174`). Every other `Solid` is an entity whose
+    /// `Hitbox` collider is tested against this hitbox with float bounds
+    /// (`Monocle/Hitbox.cs:Intersects`). For whole-pixel positions both forms
+    /// coincide; only a fractional `Player.Position` (the `StCassetteFly` tween)
+    /// separates them.
+    pub fn solid_at_hitbox(&self, rect: Rect) -> bool {
+        self.grid_solid_at_hitbox(rect)
+            || self.non_grid_static_solid_at(rect)
+            || self.entity_solid_at(rect)
+            || self.dream_block_at(rect)
+    }
+
+    fn extra_grid_cells(&self) -> Vec<(i32, i32)> {
+        let mut cells = Vec::new();
+        // `solids` carries the whole map's Filler cells (tens of thousands of
+        // unrelated 8x8 rectangles); only the cells around this room can be
+        // reached by a collider in the room, so keep a small padded window.
+        let cols = (self.bounds.width / 8.0).ceil() as i32;
+        let rows = (self.bounds.height / 8.0).ceil() as i32;
+        for s in &self.solids {
+            if s.width == 8.0 && s.height == 8.0 {
+                let fx = (s.x - self.bounds.x) / 8.0;
+                let fy = (s.y - self.bounds.y) / 8.0;
+                if fx.fract() == 0.0 && fy.fract() == 0.0 {
+                    let (i, j) = (fx as i32, fy as i32);
+                    if i >= -8 && j >= -8 && i <= cols + 8 && j <= rows + 8 {
+                        cells.push((i, j));
+                    }
+                }
+            }
+        }
+        cells
+    }
+
+    fn grid_cell_occupied(&self, i: i32, j: i32, extra: &[(i32, i32)]) -> bool {
+        if i >= 0 && j >= 0 {
+            if let Some(row) = self.tile_grid.get(j as usize) {
+                if let Some(c) = row.chars().nth(i as usize) {
+                    if c != '0' && c != ' ' {
+                        return true;
+                    }
+                }
+            }
+        }
+        extra.contains(&(i, j))
+    }
+
+    /// `Grid.Collide(Rectangle)` (`Monocle/Grid.cs:163-174`) with the
+    /// `Collider.Bounds` integer rectangle, over the room's tile text plus the
+    /// 8x8 bleed/Filler cells stored in `solids`.
+    fn grid_solid_at_hitbox(&self, rect: Rect) -> bool {
+        let left = rect.x as i32;
+        let top = rect.y as i32;
+        let right = left + rect.width as i32;
+        let bottom = top + rect.height as i32;
+        let bx = self.bounds.x;
+        let by = self.bounds.y;
+        let num = ((left as f32 - bx) / 8.0) as i32;
+        let num2 = ((top as f32 - by) / 8.0) as i32;
+        let width = ((right as f32 - bx - 1.0) / 8.0) as i32 - num + 1;
+        let height = ((bottom as f32 - by - 1.0) / 8.0) as i32 - num2 + 1;
+        let extra = self.extra_grid_cells();
+        for j in num2..num2 + height {
+            for i in num..num + width {
+                if self.grid_cell_occupied(i, j, &extra) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Static `Solid` rectangles that are not covered by the tile cell grid
+    /// (decal solids), tested as their own `Hitbox` entities with float bounds.
+    fn non_grid_static_solid_at(&self, rect: Rect) -> bool {
+        let extra = self.extra_grid_cells();
+        self.solids.iter().any(|solid| {
+            if solid.x + solid.width < rect.x
+                || solid.x > rect.x + rect.width
+                || solid.y + solid.height < rect.y
+                || solid.y > rect.y + rect.height
+            {
+                return false;
+            }
+            let aligned = |value: f32, origin: f32| ((value - origin) / 8.0).fract() == 0.0;
+            if aligned(solid.x, self.bounds.x)
+                && aligned(solid.y, self.bounds.y)
+                && aligned(solid.width, 0.0)
+                && aligned(solid.height, 0.0)
+            {
+                let i0 = ((solid.x - self.bounds.x) / 8.0) as i32;
+                let j0 = ((solid.y - self.bounds.y) / 8.0) as i32;
+                let ni = (solid.width / 8.0) as i32;
+                let nj = (solid.height / 8.0) as i32;
+                let mut all = true;
+                'cells: for j in j0..j0 + nj {
+                    for i in i0..i0 + ni {
+                        if !self.grid_cell_occupied(i, j, &extra) {
+                            all = false;
+                            break 'cells;
+                        }
+                    }
+                }
+                if all {
+                    return false;
+                }
+            }
+            solid.intersects(rect)
+        })
+    }
+
+    fn entity_solid_at(&self, rect: Rect) -> bool {
+        self.entities.iter().any(|entity| {
                 if entity.kind == EntityKind::Unknown && entity.name == "heartGemDoor" {
                     // `HeartGemDoor.Added` (`HeartGemDoor.cs:126-157`): the door
                     // installs two runtime `Solid`s spanning the full level

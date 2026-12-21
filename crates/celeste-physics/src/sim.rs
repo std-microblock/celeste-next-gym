@@ -868,6 +868,32 @@ impl Simulator {
         self.snapshot.frame_delta_time = saved_delta;
     }
 
+    /// `FloatySpaceBlock.Update` (`FloatySpaceBlock.cs:220-266`) ran on every
+    /// live (non-stalled, non-transition) engine frame between the room build
+    /// and the trace anchor row: `sineWave += Engine.DeltaTime` and
+    /// `MoveToTarget` (`:261-263`) already moved the platform before the anchor
+    /// snapshot was captured. The trace does not export that phase, so replay
+    /// those head updates before the first replayed frame. Like the existing
+    /// pre-roll this assumes no rider/dash had started before the anchor (the
+    /// sink and dash terms are zero), which is the only state the trace's
+    /// constructor-derived phase can justify.
+    pub fn prime_floaty_blocks(&mut self, updates: u32, delta: f32) {
+        if updates == 0 {
+            return;
+        }
+        for _ in 0..updates {
+            for group in self.room.floaty_blocks.iter_mut() {
+                group.sine_wave += delta;
+                pre_roll_floaty_group(&mut self.runtime_map, group);
+            }
+        }
+        sync_all_platform_static_movers(
+            &self.snapshot,
+            &mut self.runtime_map,
+            &self.static_mover_attachments,
+        );
+    }
+
     /// Restore the one piece of `Player.Holding` a trace row does not carry.
     ///
     /// `Holding` is a reference property, not a declared field of
@@ -6786,25 +6812,223 @@ fn seeker_segment_intersects_rect(from: Vec2, to: Vec2, rect: Rect) -> bool {
     t0 <= t1
 }
 
-fn seeker_line_hits_solid(map: &Map, from: Vec2, to: Vec2) -> bool {
-    if map
-        .solids
-        .iter()
-        .any(|solid| seeker_segment_intersects_rect(from, to, *solid))
+/// Monocle `Collide.LineCheck(a1, a2, b1, b2)` (`Monocle/Collide.cs`): segment
+/// intersection with the source's cross-product parameter tests.
+fn line_check(a1: Vec2, a2: Vec2, b1: Vec2, b2: Vec2) -> bool {
+    let vx = a2.x - a1.x;
+    let vy = a2.y - a1.y;
+    let v2x = b2.x - b1.x;
+    let v2y = b2.y - b1.y;
+    let num = vx * v2y - vy * v2x;
+    if num == 0.0 {
+        return false;
+    }
+    let v3x = b1.x - a1.x;
+    let v3y = b1.y - a1.y;
+    let num2 = (v3x * v2y - v3y * v2x) / num;
+    if num2 < 0.0 || num2 > 1.0 {
+        return false;
+    }
+    let num3 = (v3x * vy - v3y * vx) / num;
+    if num3 < 0.0 || num3 > 1.0 {
+        return false;
+    }
+    true
+}
+
+fn line_sector(rx: f32, ry: f32, rw: f32, rh: f32, point: Vec2) -> u8 {
+    let mut sectors = 0u8;
+    if point.x < rx {
+        sectors |= 4;
+    } else if point.x >= rx + rw {
+        sectors |= 8;
+    }
+    if point.y < ry {
+        sectors |= 1;
+    } else if point.y >= ry + rh {
+        sectors |= 2;
+    }
+    sectors
+}
+
+/// Monocle `Collide.RectToLine` (`Monocle/Collide.cs:276-326`), the line test
+/// of an `Entity.Collider` `Hitbox`.
+fn rect_to_line(rect: Rect, from: Vec2, to: Vec2) -> bool {
+    let (rx, ry, rw, rh) = (rect.x, rect.y, rect.width, rect.height);
+    let sector = line_sector(rx, ry, rw, rh, from);
+    let sector2 = line_sector(rx, ry, rw, rh, to);
+    if sector == 0 || sector2 == 0 {
+        return true;
+    }
+    if sector & sector2 != 0 {
+        return false;
+    }
+    let both = sector | sector2;
+    if both & 1 != 0
+        && line_check(
+            Vec2::new(rx, ry),
+            Vec2::new(rx + rw, ry),
+            from,
+            to,
+        )
     {
         return true;
     }
+    if both & 2 != 0
+        && line_check(
+            Vec2::new(rx, ry + rh),
+            Vec2::new(rx + rw, ry + rh),
+            from,
+            to,
+        )
+    {
+        return true;
+    }
+    if both & 4 != 0
+        && line_check(
+            Vec2::new(rx, ry),
+            Vec2::new(rx, ry + rh),
+            from,
+            to,
+        )
+    {
+        return true;
+    }
+    if both & 8 != 0
+        && line_check(
+            Vec2::new(rx + rw, ry),
+            Vec2::new(rx + rw, ry + rh),
+            from,
+            to,
+        )
+    {
+        return true;
+    }
+    false
+}
+
+/// `Scene.CollideCheck<Solid>(from, to)` (`Monocle/Collide.cs:637-666`):
+/// every `Solid`'s collider is asked to collide with the segment. `SolidTiles`
+/// is a `Grid`, whose line test is a per-cell DDA (`Monocle/Grid.cs:431-479`)
+/// that samples cells along the dominant axis with a half-cell step; it is
+/// *not* a geometric segment-vs-rectangle test, so a line grazing a tile
+/// corner can miss the solid in the game even though the rectangle
+/// intersection is non-empty. Other `Solid`s carry `Hitbox` colliders tested
+/// with `rect_to_line`.
+///
+/// The grid occupancy is the room's tile text plus the 8x8 bleed/Filler cells
+/// that the decoder placed in `map.solids`; those 8x8 cells (and row-run tile
+/// rectangles fully covered by them) are consumed by the DDA instead of being
+/// re-tested as free rectangles.
+fn seeker_line_hits_solid(map: &Map, from: Vec2, to: Vec2) -> bool {
+    let mut extra_cells: Vec<(i32, i32)> = Vec::new();
+    let cols = (map.bounds.width / 8.0).ceil() as i32;
+    let rows = (map.bounds.height / 8.0).ceil() as i32;
+    for s in &map.solids {
+        if s.width == 8.0 && s.height == 8.0 {
+            let fx = (s.x - map.bounds.x) / 8.0;
+            let fy = (s.y - map.bounds.y) / 8.0;
+            if fx.fract() == 0.0 && fy.fract() == 0.0 {
+                let (i, j) = (fx as i32, fy as i32);
+                if i >= -8 && j >= -8 && i <= cols + 8 && j <= rows + 8 {
+                    extra_cells.push((i, j));
+                }
+            }
+        }
+    }
+    let occupied = |i: i32, j: i32| -> bool {
+        if i >= 0 && j >= 0 {
+            if let Some(row) = map.tile_grid.get(j as usize) {
+                if let Some(c) = row.chars().nth(i as usize) {
+                    if c != '0' && c != ' ' {
+                        return true;
+                    }
+                }
+            }
+        }
+        extra_cells.contains(&(i, j))
+    };
+    // Monocle `Grid.Collide(Vector2 from, Vector2 to)` (`Monocle/Grid.cs:431-479`).
+    let mut fx = (from.x - map.bounds.x) / 8.0;
+    let mut fy = (from.y - map.bounds.y) / 8.0;
+    let mut tx = (to.x - map.bounds.x) / 8.0;
+    let mut ty = (to.y - map.bounds.y) / 8.0;
+    let flag = (ty - fy).abs() > (tx - fx).abs();
+    if flag {
+        std::mem::swap(&mut fx, &mut fy);
+        std::mem::swap(&mut tx, &mut ty);
+    }
+    if fx > tx {
+        std::mem::swap(&mut fx, &mut tx);
+        std::mem::swap(&mut fy, &mut ty);
+    }
+    let mut num = 0.0f32;
+    let num2 = (ty - fy).abs() / (tx - fx);
+    let num3: i32 = if fy < ty { 1 } else { -1 };
+    let mut num4 = fy as i32;
+    let num5 = tx as i32;
+    let mut i = fx as i32;
+    while i <= num5 {
+        let hit = if flag {
+            occupied(num4, i)
+        } else {
+            occupied(i, num4)
+        };
+        if hit {
+            return true;
+        }
+        num += num2;
+        if num >= 0.5 {
+            num4 += num3;
+            num -= 1.0;
+        }
+        i += 1;
+    }
+    let aligned = |value: f32, origin: f32| ((value - origin) / 8.0).fract() == 0.0;
+    let (min_x, max_x) = if from.x < to.x { (from.x, to.x) } else { (to.x, from.x) };
+    let (min_y, max_y) = if from.y < to.y { (from.y, to.y) } else { (to.y, from.y) };
+    for solid in &map.solids {
+        if solid.x + solid.width < min_x
+            || solid.x > max_x
+            || solid.y + solid.height < min_y
+            || solid.y > max_y
+        {
+            continue;
+        }
+        if aligned(solid.x, map.bounds.x)
+            && aligned(solid.y, map.bounds.y)
+            && aligned(solid.width, 0.0)
+            && aligned(solid.height, 0.0)
+        {
+            let i0 = ((solid.x - map.bounds.x) / 8.0) as i32;
+            let j0 = ((solid.y - map.bounds.y) / 8.0) as i32;
+            let ni = (solid.width / 8.0) as i32;
+            let nj = (solid.height / 8.0) as i32;
+            let mut all = true;
+            'cells: for j in j0..j0 + nj {
+                for i in i0..i0 + ni {
+                    if !occupied(i, j) {
+                        all = false;
+                        break 'cells;
+                    }
+                }
+            }
+            if all {
+                continue;
+            }
+        }
+        if rect_to_line(*solid, from, to) {
+            return true;
+        }
+    }
     for entity in &map.entities {
         if entity.kind == EntityKind::SeekerBarrier || is_seeker_solid_kind(entity.kind) {
-            if seeker_segment_intersects_rect(from, to, entity.bounds) {
+            if rect_to_line(entity.bounds, from, to) {
                 return true;
             }
         }
     }
-    map.entities.iter().any(|entity| {
-        entity.kind == EntityKind::DreamBlock
-            && seeker_segment_intersects_rect(from, to, entity.bounds)
-    })
+    false
 }
 
 fn seeker_can_see_player(p: &PlayerSnapshot, map: &Map, s: &crate::SeekerSnapshot) -> bool {
@@ -14603,7 +14827,13 @@ fn step(
     // own movement and before `EnforceBounds` and the post-player entities. The colliders'
     // callbacks (e.g. `BadelineBoost.OnPlayer`) only attach coroutines to their entity; the
     // coroutines run later, in that entity's own `Update` (modeled at the end of `step`).
-    let boost_trigger = detect_badeline_boost_trigger(p, map);
+    // `BadelineBoost.OnPlayer` is a `PlayerCollider` too, so the StCassetteFly
+    // collider-pass exclusion applies to it as well.
+    let boost_trigger = if p.state == PlayerState::CassetteFly {
+        None
+    } else {
+        detect_badeline_boost_trigger(p, map)
+    };
     enforce_level_bounds(p, map, attachments, room);
     // The map loader adds Player before vanilla room entities, so ZipMover's
     // coroutine and Solid carry/push run after Player.Update. A lift speed
@@ -18429,7 +18659,20 @@ fn grounded(p: &PlayerSnapshot, map: &Map) -> bool {
 
 fn grounded_at_offset(p: &PlayerSnapshot, map: &Map, offset: f32) -> bool {
     let at = current_player_rect(p, p.pos.x, p.pos.y + offset);
-    map.solid_at(at) || map.jump_thru_at(at, current_player_rect(p, p.pos.x, p.pos.y).bottom())
+    // `CollideFirst<Solid>(Position + UnitY)` tests the player's `Hitbox`
+    // against `SolidTiles`' `Grid`, which truncates the collider bounds to an
+    // integer `Rectangle` (`Collider.cs:253`, `Grid.cs:163-174`); entity
+    // `Hitbox` solids stay float. Only matters for fractional `Position`
+    // (`StCassetteFly`).
+    let on_solid = if p.state == PlayerState::CassetteFly
+        || p.pos.x.fract() != 0.0
+        || p.pos.y.fract() != 0.0
+    {
+        map.solid_at_hitbox(at)
+    } else {
+        map.solid_at(at)
+    };
+    on_solid || map.jump_thru_at(at, current_player_rect(p, p.pos.x, p.pos.y).bottom())
 }
 
 fn grounded_at_position(p: &PlayerSnapshot, map: &Map, position: Vec2) -> bool {
@@ -19336,6 +19579,11 @@ fn interact(
         }
     }
     let hitbox = current_player_rect(p, p.pos.x, p.pos.y);
+    // `Player.Update` only polls the room's `PlayerCollider`s when
+    // `!Dead && StateMachine.State != 21` (`Player.cs:1898-1914`). During
+    // `StCassetteFly` the tween moves `Position` directly through blocks and
+    // spikes without any collider callback; the trigger pass above still runs.
+    let player_colliders_active = p.state != PlayerState::CassetteFly;
     let mut heart_index = 0usize;
     let mut summit_gem_index = 0usize;
     let mut cassette_index = 0usize;
@@ -19354,7 +19602,10 @@ fn interact(
         // `player.ExplodeLaunch(player.Center + Vector2.UnitX * 20f)` with the
         // default snapUp/sidesOnly. `triggered` is only ever set by a fast
         // unheld TheoCrystal in `OnHoldable`, so every player contact bounces.
-        if entity.kind == EntityKind::Unknown && entity.name == "templeBigEyeball" {
+        if player_colliders_active
+            && entity.kind == EntityKind::Unknown
+            && entity.name == "templeBigEyeball"
+        {
             let rect = Rect::new(entity.bounds.x - 24.0, entity.bounds.y - 32.0, 48.0, 64.0);
             let hurt = current_player_hurt_rect(p);
             if rect.intersects(hurt) {
@@ -19593,6 +19844,12 @@ fn interact(
             _ => entity.bounds.intersects(player_box),
         };
         if !intersects {
+            continue;
+        }
+        if !player_colliders_active {
+            if entity.kind == EntityKind::Wind {
+                p.wind_target = entity.direction;
+            }
             continue;
         }
         match entity.kind {
@@ -20168,6 +20425,9 @@ fn interact(
             }
             _ => {}
         }
+    }
+    if !player_colliders_active {
+        return;
     }
     // Dynamic `Snowball` actors spawned by the room's `windAttackTrigger`s. Their two
     // `PlayerCollider`s were added after the room entities, so they poll in that order.

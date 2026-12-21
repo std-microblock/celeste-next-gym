@@ -2280,6 +2280,11 @@ fn replay(
     // Bumper above, the live frames that elapsed between the room build and the anchor already
     // advanced it.
     simulator.prime_moving_platforms(bumper_updates_before_anchor, anchor_frame_dt);
+    // `FloatySpaceBlock.Update` advances `sineWave` and moves the group by its
+    // bob/sink/dash target on the same live frames as `Bumper.Update`; its
+    // phase is derived from the map seed, so it must be advanced the same
+    // number of times to reach the anchor row's state.
+    simulator.prime_floaty_blocks(bumper_updates_before_anchor, anchor_frame_dt);
     // `DreamBlock.Added`'s node yoyo tween (when the inventory owns DreamDash)
     // is a component of the block, so it also advanced on every live frame
     // before the anchor.
