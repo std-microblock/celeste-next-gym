@@ -2051,6 +2051,19 @@ fn replay(
     // A trace without the key falls back to `false` (the manager exists), which is the pre-v7
     // behaviour.
     simulator.set_cassette_taken(anchor.cassette.unwrap_or(false));
+    // `HeartGemDoor.Added` (`HeartGemDoor.cs:144-152`) reads the per-door
+    // `opened_heartgem_door_<requires>` session flag; the anchor's `Session.Flags`
+    // decide whether the door's two runtime Solids start shifted open.
+    let opened_heart_gem_doors: Vec<i32> = trace_flags
+        .map(|flags| {
+            flags
+                .iter()
+                .filter_map(|flag| flag.strip_prefix("opened_heartgem_door_"))
+                .filter_map(|value| value.parse::<i32>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    simulator.set_opened_heart_gem_doors(&opened_heart_gem_doors);
     simulator.set_player_before_bumpers(transition_entry);
     simulator.set_wind_after_player(wind_after_player);
     // The trace does not export Bumper runtime state: rebuild each Bumper's

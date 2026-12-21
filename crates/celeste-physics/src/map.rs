@@ -2005,6 +2005,24 @@ fn map_from_binary_inner(
                         Vec2::new(-1.0, 0.0),
                     ),
                     "spikesRight" => (Rect::new(ex, ey, 3.0, raw_height), Vec2::new(1.0, 0.0)),
+                    // `HeartGemDoor.Added` (`HeartGemDoor.cs:126-157`): the closed
+                    // door installs two runtime `Solid`s spanning the full level
+                    // height on either side of its own rectangle. `direction`
+                    // carries `(startHidden, requires)`: a `startHidden` door
+                    // starts with those Solids 240 px away and only raises them
+                    // when the player comes near, and `requires` names the
+                    // `opened_heartgem_door_<requires>` session flag.
+                    "heartGemDoor" => (
+                        Rect::new(ex, ey, raw_width, raw_height),
+                        Vec2::new(
+                            if attr_bool(el, "startHidden", false) {
+                                1.0
+                            } else {
+                                0.0
+                            },
+                            attr_f32(el, "requires", 0.0),
+                        ),
+                    ),
                     // `FireBall` constructor (`FireBall.cs:52-89`): `data.Float("offset")`
                     // and `data.Float("speed", 1f)` are the only tunables besides
                     // the node polyline; `direction` carries `(offset, speed)`.
@@ -2793,6 +2811,43 @@ impl Map {
     pub fn non_dream_solid_at(&self, rect: Rect) -> bool {
         self.static_solid_at(rect)
             || self.entities.iter().any(|entity| {
+                if entity.kind == EntityKind::Unknown && entity.name == "heartGemDoor" {
+                    // `HeartGemDoor.Added` (`HeartGemDoor.cs:126-157`): the door
+                    // installs two runtime `Solid`s spanning the full level
+                    // height on either side of its rectangle:
+                    //   TopSolid = (X, Bounds.Top - 32, Width, Y - Bounds.Top + 32)
+                    //   BotSolid = (X, Y, Width, Bounds.Bottom - Y + 32)
+                    // A `startHidden` door begins with both Solids 240 px away
+                    // and only raises them while the player approaches
+                    // (`Routine`, `:188-234`); that animation is not modelled,
+                    // so the hidden door contributes no wall here. Once the
+                    // `opened_heartgem_door_<requires>` session flag is set (the
+                    // simulator stores it in `shielded`) `Added` has shifted
+                    // TopSolid up and BotSolid down by `openDistance`.
+                    if entity.direction.x != 0.0 && !entity.shielded {
+                        return false;
+                    }
+                    let base_x = entity.bounds.x;
+                    let base_y = entity.bounds.y;
+                    let size = entity.bounds.width;
+                    let top_y = self.bounds.y - 32.0;
+                    let mut top = Rect::new(base_x, top_y, size, base_y - top_y);
+                    let mut bot = Rect::new(
+                        base_x,
+                        base_y,
+                        size,
+                        self.bounds.bottom() - base_y + 32.0,
+                    );
+                    if entity.shielded {
+                        let open_distance = entity
+                            .nodes
+                            .first()
+                            .map_or(32.0, |node| (node.y - base_y).abs());
+                        top.y -= open_distance;
+                        bot.y += open_distance;
+                    }
+                    return top.intersects(rect) || bot.intersects(rect);
+                }
                 if entity.kind == EntityKind::FireBarrier {
                     // `FireBarrier.Added` (`FireBarrier.cs:50-55`): the scene
                     // gets `new Solid(Position + (2, 3), Width - 4, Height - 5)`

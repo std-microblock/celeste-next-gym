@@ -662,6 +662,19 @@ impl Simulator {
     ///
     /// A trace without the key leaves this false, which reproduces the older behaviour exactly:
     /// the manager is created and the blocks at the current index are collidable.
+    /// Mark the `heartGemDoor` runtime Solids open from the trace's
+    /// `Session.Flags`: `HeartGemDoor.Added` (`HeartGemDoor.cs:144-152`) checks
+    /// `opened_heartgem_door_<requires>` and, when set, has already shifted
+    /// TopSolid up and BotSolid down by `openDistance`. `requires` rides the
+    /// entity's `direction.y`; `shielded` carries the opened flag.
+    pub fn set_opened_heart_gem_doors(&mut self, requires: &[i32]) {
+        for entity in &mut self.runtime_map.entities {
+            if entity.kind == EntityKind::Unknown && entity.name == "heartGemDoor" {
+                entity.shielded = requires.contains(&(entity.direction.y as i32));
+            }
+        }
+    }
+
     pub fn set_cassette_taken(&mut self, taken: bool) {
         self.snapshot.cassette_manager.tape_taken = taken;
         if !taken {
@@ -16695,8 +16708,31 @@ fn load_transition_room(
     // yielding the camera transition. CassetteBlockManager is Global, so the
     // destination blocks must be silently initialized from its existing index
     // in this same scene frame, before its subsequent Update can WillToggle.
+    // `HeartGemDoor`'s opened flag was stamped on the source room's entities;
+    // the destination room is rebuilt from the same decoded map, so carry the
+    // `opened_heartgem_door_<requires>` state over by `requires`.
+    let opened_heart_gem_doors: Vec<i32> = map
+        .entities
+        .iter()
+        .filter(|entity| {
+            entity.kind == EntityKind::Unknown
+                && entity.name == "heartGemDoor"
+                && entity.shielded
+        })
+        .map(|entity| entity.direction.y as i32)
+        .collect();
     map.solids = room.solids;
     map.entities = room.entities;
+    if !opened_heart_gem_doors.is_empty() {
+        for entity in &mut map.entities {
+            if entity.kind == EntityKind::Unknown
+                && entity.name == "heartGemDoor"
+                && opened_heart_gem_doors.contains(&(entity.direction.y as i32))
+            {
+                entity.shielded = true;
+            }
+        }
+    }
     map.room_spawns = room.spawns;
     // The destination room's own `LoadSeed`: `Level.LoadLevel` re-pushes `Calc.Random` from it
     // (`Level.cs:386`), so `FloatySpaceBlock`'s constructor draws differ from the source room's.
