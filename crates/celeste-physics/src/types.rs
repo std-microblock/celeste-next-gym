@@ -990,6 +990,11 @@ pub struct PlayerSnapshot {
     /// and the coroutine's `CallDashEvents` (`:4221-4274`), cleared by
     /// `DashBegin`/`RedDashBegin`. The trace exports it as `calledDashEvents`.
     pub dash_events_called: bool,
+    /// `Player.DashCoroutine`'s local `swapCancel` (`Player.cs:4530-4546`): zeroed per axis
+    /// when a swapping `SwapBlock` moving in the dash direction overlaps the player's collider
+    /// (one pixel below the dash position). The saved axes multiply the end-of-dash
+    /// `DashDir * 160f` launch (`Player.cs:4556-4563`).
+    pub dash_swap_cancel: Vec2,
     pub dash_attack_timer: f32,
     pub dash_cooldown_timer: f32,
     pub dash_refill_cooldown_timer: f32,
@@ -1458,6 +1463,7 @@ impl Default for PlayerSnapshot {
             dash_started_on_ground: false,
             dash_end_pending: false,
             dash_events_called: false,
+            dash_swap_cancel: Vec2::new(1.0, 1.0),
             dash_attack_timer: 0.0,
             dash_cooldown_timer: 0.0,
             dash_refill_cooldown_timer: 0.0,

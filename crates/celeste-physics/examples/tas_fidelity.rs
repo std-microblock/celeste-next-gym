@@ -2144,6 +2144,22 @@ fn replay(
     // v6 traces carry `Session.Flags`, which settles both of these directly; the per-chapter and
     // per-room carries above are only the fallback for v5 traces, which have no such key.
     let trace_flags = anchor.flags.as_deref();
+    // `CS06_Campfire.OnEnd` adds the first Reflection FlyFeather once the campfire cutscene has
+    // finished (`CS06_Campfire.cs:476-493`). The cutscene's opening is in the same segment (its
+    // StDummy rows are skipped as stalled), and the feather sits far above the cutscene walk, so
+    // the campfire room gets it seeded from the start; the anchor's flags do not carry
+    // `campfire_chat` yet at window_start.
+    let campfire_room = map.entities.iter().enumerate().any(|(index, entity)| {
+        entity.name == "npc"
+            && map
+                .entity_visuals
+                .get(index)
+                .and_then(|visual| visual.variant.as_deref())
+                == Some("theo_06_plateau")
+    });
+    if campfire_room {
+        simulator.seed_campfire_feather();
+    }
     let trace_clutter = trace_flags.map(|flags| {
         [0usize, 1, 2].map(|color| flags.iter().any(|flag| *flag == format!("oshiro_clutter_cleared_{color}")))
     });

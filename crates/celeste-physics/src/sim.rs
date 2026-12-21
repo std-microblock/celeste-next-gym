@@ -791,6 +791,7 @@ impl Simulator {
             advance_seekers(
                 &mut self.snapshot,
                 &mut self.runtime_map,
+                &mut [],
                 InputState::default(),
             );
             advance_player_seeker(
@@ -844,6 +845,31 @@ impl Simulator {
             entity.bounds.y = held_position.y - 10.0;
         }
         true
+    }
+
+    /// `CS06_Campfire.OnEnd` (`CS06_Campfire.cs:476-482`): the campfire cutscene ending adds
+    /// `new FlyFeather(level.LevelOffset + new Vector2(272f, 2616f), shielded: false,
+    /// singleUse: false)`. `Level.LevelOffset` is `new Vector2(Bounds.Left, Bounds.Top)`
+    /// (`Level.cs:215`), which is the decoded room bounds origin. Without this the Reflection
+    /// opening replays with no feather at the first up-dash (`6-Reflection|0|start`).
+    /// `FlyFeather` constructs `base(position)` with a `Hitbox(20, 20, -10, -10)` centred on it.
+    pub fn seed_campfire_feather(&mut self) {
+        let center = Vec2::new(
+            self.runtime_map.bounds.x + 272.0,
+            self.runtime_map.bounds.y + 2616.0,
+        );
+        self.runtime_map.entities.push(crate::Entity {
+            kind: EntityKind::FlyFeather,
+            bounds: Rect::new(center.x - 10.0, center.y - 10.0, 20.0, 20.0),
+            direction: Vec2::default(),
+            shielded: false,
+            single_use: false,
+            nodes: Vec::new(),
+            name: "flyFeather".to_owned(),
+        });
+        self.runtime_map
+            .entity_visuals
+            .push(crate::map::EntityVisual::default());
     }
 
     /// Restore a hidden `Player.Holding` that points at a Glider: the trace's
@@ -7025,6 +7051,7 @@ fn seeker_state_machine_update(
     s: &mut crate::SeekerSnapshot,
     p: &mut PlayerSnapshot,
     map: &mut Map,
+    touch_switches: &mut [TouchSwitchState],
     patrol_points: &[Vec2],
     dt: f32,
 ) {
@@ -7058,7 +7085,7 @@ fn seeker_state_machine_update(
         if s.state_timer > 0.0 {
             s.state_timer -= dt;
         } else {
-            seeker_coroutine_step(s, p, map, patrol_points, dt);
+            seeker_coroutine_step(s, p, map, touch_switches, patrol_points, dt);
         }
     }
 }
@@ -7067,6 +7094,7 @@ fn seeker_coroutine_step(
     s: &mut crate::SeekerSnapshot,
     p: &mut PlayerSnapshot,
     map: &mut Map,
+    touch_switches: &mut [TouchSwitchState],
     patrol_points: &[Vec2],
     dt: f32,
 ) {
@@ -7205,6 +7233,29 @@ fn seeker_coroutine_step(
                     .collect();
                 for index in broken {
                     park_entity(&mut map.entities[index]);
+                }
+                // `TouchSwitch` loop (`Seeker.cs:1049-1055`): with
+                // `base.Collider = pushRadius` (Circle(40) at Position) every
+                // TouchSwitch whose own 16x16 collider overlaps gets `TurnOn()`,
+                // without the `InsideCamera` test `TouchSwitch.OnSeeker` has.
+                for switch in touch_switches.iter_mut() {
+                    if switch.activated {
+                        continue;
+                    }
+                    let Some(entity) = map.entities.get(switch.entity_index) else {
+                        continue;
+                    };
+                    let center = Vec2::new(
+                        entity.bounds.x + entity.bounds.width * 0.5,
+                        entity.bounds.y + entity.bounds.height * 0.5,
+                    );
+                    if circle_rect_intersects(
+                        s.position,
+                        40.0,
+                        Rect::new(center.x - 8.0, center.y - 8.0, 16.0, 16.0),
+                    ) {
+                        switch.activated = true;
+                    }
                 }
                 s.locked = false;
                 seeker_set_state(s, 7, p, map, patrol_points);
@@ -7379,6 +7430,7 @@ fn seeker_update_instance(
     s: &mut crate::SeekerSnapshot,
     p: &mut PlayerSnapshot,
     map: &mut Map,
+    touch_switches: &mut [TouchSwitchState],
     patrol_points: &[Vec2],
     dt: f32,
 ) {
@@ -7403,7 +7455,7 @@ fn seeker_update_instance(
     }
     // `base.Update()`: StateMachine.Update runs before the SineWave components
     // (`Seeker.cs:281-296`).
-    seeker_state_machine_update(s, p, map, patrol_points, dt);
+    seeker_state_machine_update(s, p, map, touch_switches, patrol_points, dt);
     seeker_sine_step(&mut s.idle_sine_x_counter, &mut s.idle_sine_x_value, 0.5, dt);
     seeker_sine_step(&mut s.idle_sine_y_counter, &mut s.idle_sine_y_value, 0.7, dt);
     let dx = s.speed.x * dt;
@@ -7428,7 +7480,12 @@ fn seeker_update_instance(
     }
 }
 
-fn advance_seekers(p: &mut PlayerSnapshot, map: &mut Map, _input: InputState) {
+fn advance_seekers(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    touch_switches: &mut [TouchSwitchState],
+    _input: InputState,
+) {
     let entity_indices: Vec<usize> = map
         .entities
         .iter()
@@ -7442,9 +7499,47 @@ fn advance_seekers(p: &mut PlayerSnapshot, map: &mut Map, _input: InputState) {
         let dt = p.frame_delta_time;
         let patrol_points = map.entities[entity_index].nodes.clone();
         let mut seeker = p.seekers[seeker_index].clone();
-        seeker_update_instance(&mut seeker, p, map, &patrol_points, dt);
+        seeker_update_instance(&mut seeker, p, map, touch_switches, &patrol_points, dt);
         map.entities[entity_index].bounds =
             Rect::new(seeker.position.x - 6.0, seeker.position.y - 6.0, 12.0, 12.0);
+        // `Seeker.Update` ends its collision pass with
+        // `foreach (SeekerCollider component in Scene.Tracker.GetComponents<SeekerCollider>())
+        //      component.Check(this);` (`Seeker.cs:485-488`). The only vanilla `SeekerCollider`
+        // belongs to `TouchSwitch`: a `Hitbox(24, 24, -12, -12)` centred on the switch position
+        // (`TouchSwitch.cs:56`). `SeekerCollider.Check` swaps it in as the switch's collider and
+        // tests `seeker.CollideCheck(entity)` (`SeekerCollider.cs:20-33`), i.e. the seeker's
+        // physics hitbox (`Hitbox(6, 6, -3, -3)` restored after every wall slam / regenerate,
+        // `Seeker.cs:261,613,1063`) against that 24x24 box. `OnSeeker` then only requires
+        // `Level.InsideCamera(Position, 10f)` before `TurnOn()` (`TouchSwitch.cs:112-119`), and
+        // `Switch.Activate()` finishes every switch when the last one arrives (`Switch.cs:71-83,
+        // 104-118`).
+        // `Collide.Check(Entity a, Entity b)` (`Monocle/Collide.cs:15-24`) only tests
+        // `b.Collidable`; the seeker being non-collidable (RegenerateBegin sets
+        // `Collidable = false`, `Seeker.cs:1007`) does not disable the check.
+        {
+            let seeker_rect = seeker_physics_rect(seeker.position);
+            let cam = p.camera;
+            for switch in touch_switches.iter_mut() {
+                if switch.activated {
+                    continue;
+                }
+                let Some(entity) = map.entities.get(switch.entity_index) else {
+                    continue;
+                };
+                let center = Vec2::new(
+                    entity.bounds.x + entity.bounds.width * 0.5,
+                    entity.bounds.y + entity.bounds.height * 0.5,
+                );
+                let inside_camera = center.x >= cam.x - 10.0
+                    && center.x < cam.x + 320.0 + 10.0
+                    && center.y >= cam.y - 10.0
+                    && center.y < cam.y + 180.0 + 10.0;
+                let switch_rect = Rect::new(center.x - 12.0, center.y - 12.0, 24.0, 24.0);
+                if inside_camera && seeker_rect.intersects(switch_rect) {
+                    switch.activated = true;
+                }
+            }
+        }
         p.seekers[seeker_index] = seeker;
     }
 }
@@ -12916,7 +13011,7 @@ fn advance_post_player_entities(
     if !clouds_already_advanced {
         advance_clouds(p, map);
     }
-    advance_seekers(p, map, input);
+    advance_seekers(p, map, &mut room.touch_switches, input);
     if p.player_before_bumpers {
         advance_player_seeker(p, map, input);
     }
@@ -14714,6 +14809,7 @@ fn begin_dash(
     p.dash_started_on_ground = p.on_ground;
     p.dash_end_pending = false;
     p.dash_events_called = false; // Player.cs:4278 DashBegin
+    p.dash_swap_cancel = Vec2::new(1.0, 1.0);
     p.speed = Vec2::default();
     p.state = PlayerState::Dash;
     // Player.cs DashCoroutine yields once before applying dash speed.
@@ -14922,6 +15018,31 @@ fn dash_update(
         // function. W1 `8aa41da` duplicated the SuperJump/SuperWallJump checks at
         // this point; those are removed because they fired a frame early.
         call_dash_events(p, room); // Player.cs:4495 in DashCoroutine
+        // `Player.DashCoroutine` (`Player.cs:4530-4546`): every `SwapBlock` that
+        // `CollideCheck(entity, Position + Vector2.UnitY)` finds under the player while it is
+        // still `Swapping` cancels the dash speed along the axis the block travels on. The
+        // cancelled axes are kept in `swapCancel` and multiplied into the `DashDir * 160f`
+        // launch after the 0.15 s wait (`Player.cs:4556-4563`).
+        let mut swap_cancel = Vec2::new(1.0, 1.0);
+        let below = current_player_rect(p, p.pos.x, p.pos.y + 1.0);
+        for block in &room.swap_blocks {
+            if !block.swapping || !map.entities[block.entity_index].bounds.intersects(below) {
+                continue;
+            }
+            let direction = Vec2::new(
+                (block.end.x - block.start.x).signum(),
+                (block.end.y - block.start.y).signum(),
+            );
+            if p.dash_dir.x != 0.0 && direction.x == p.dash_dir.x.signum() {
+                p.speed.x = 0.0;
+                swap_cancel.x = 0.0;
+            }
+            if p.dash_dir.y != 0.0 && direction.y == p.dash_dir.y.signum() {
+                p.speed.y = 0.0;
+                swap_cancel.y = 0.0;
+            }
+        }
+        p.dash_swap_cancel = swap_cancel;
         // `Player.DashCoroutine` (`Player.cs:4520-4529`): a Grab held while the
         // dash direction is published, with a SwapBlock directly in front of the
         // player that is travelling the same way, switches straight to Climb,
@@ -14983,8 +15104,8 @@ fn dash_update(
     enter_normal(p);
     p.auto_jump = true;
     if p.dash_dir.y <= 0.0 {
-        p.speed.x = p.dash_dir.x * END_DASH_SPEED;
-        p.speed.y = p.dash_dir.y * END_DASH_SPEED;
+        p.speed.x = p.dash_dir.x * END_DASH_SPEED * p.dash_swap_cancel.x;
+        p.speed.y = p.dash_dir.y * END_DASH_SPEED * p.dash_swap_cancel.y;
         if p.speed.y < 0.0 {
             p.speed.y *= 0.75;
         }
@@ -31354,7 +31475,7 @@ mod tests {
         assert_eq!(p.seekers[0].state, 4);
 
         p.frame_delta_time = DT;
-        advance_seekers(&mut p, &mut map, InputState::default());
+        advance_seekers(&mut p, &mut map, &mut [], InputState::default());
         // StunnedUpdate: Speed = Calc.Approach(Speed, Zero, 150f * dt).
         assert_eq!(
             p.seekers[0].speed,
@@ -31400,7 +31521,7 @@ mod tests {
         // still `attackHitbox` whose Top is Position.Y - 2 (`Seeker.cs:382-398`).
         assert_eq!(top.pos, Vec2::new(100.0, 100.0));
         top.frame_delta_time = DT;
-        advance_seekers(&mut top, &mut top_map, InputState::default());
+        advance_seekers(&mut top, &mut top_map, &mut [], InputState::default());
         assert!(!top.dead);
         assert_eq!(top.state, PlayerState::Normal);
         assert_eq!(top.speed, Vec2::new(50.0, BOUNCE_SPEED));
