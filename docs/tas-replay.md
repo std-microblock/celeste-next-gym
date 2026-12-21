@@ -5302,3 +5302,18 @@ Leads: Seeker Stunned PointBounce (c-08/c-10 x2/d-20 x2), StPickup thrown Theo p
 rebound (GR a-08), FallingBlock (Reflection a-06 x2), Floaty lift float residuals, RumbleTrigger/CrumbleWall
 (j-00b/j-04/j-08), Puffer boundary (LL b-03), TalkComponent dash suppression (intro-01-future), CrushBlock
 (h-09), 3X|02 refill freeze timing, j-06/j-16 1px, cassette lift/pickup residuals.
+
+### Round 7b (master `d57efc6` docs): Puffer.Explode turns on TouchSwitches
+
+posnormal7 `0db622d` (cherry-picked `d57efc6`): Puffer.Explode temporarily sets Collider=Circle(40) and
+TurnOns every overlapped TouchSwitch (Puffer.cs:224-253); `advance_puffers` now takes room.touch_switches and
+is called in `step` before `advance_floaty_blocks` (Puffer depth 0 before SwitchGate -9000 so the gate's
+Switch.Check sees the activation in the same frame). Newly ok: LostLevels|0|b-02|240853, LostLevels|0|b-02|454511,
+LostLevels|0|e-00|244853 (the last also from the same frame ordering).
+Full gate on d57efc6 vs r7a `ca89756`: **202 v8 ok 1325 -> 1328 (+3), mismatch 139 (52 StAttract + 87
+actionable), improved 3 / identical 1465 / regressed 0, frames +63 exact +66**; **100pct ok 810 -> 812 (+2),
+mismatch 106, improved 2 / identical 916 / regressed 0, frames +32 exact +34**; 1a 20/20; tests 385.
+Reports `r7b-202.json` / `r7b-100pct.json` / `r7b-1a.json` / `segdiff-r7b-*.json`.
+Note: posnormal7's branch also has `eb1855a` (TheoCrystal left/top bounds clips in addition to the right-bound
+RemoveSelf already in master via misc7 8d3b6f1/723a9fe) - not merged. Still pending: posspeed7 `76793de`,
+dashcount7 `6769a95`.
