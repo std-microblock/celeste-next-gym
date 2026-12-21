@@ -2040,6 +2040,33 @@ fn replay(
         let expected = &truth[index];
         let offset = (index - window_start - 1) as u64;
         replayed += 1;
+        // `CS05_SaveTheo.OnEnd` (`CS05_SaveTheo.cs:84-115`): the cutscene's
+        // last blocked row sets `foundTheoInCrystal` and swaps the Player for
+        // a freshly constructed body at the walked end position. The row
+        // itself is a frozen mutation (skipped below); the next row's anchor
+        // is the new Player, so adopt its constructor state before stepping.
+        if index >= 2 {
+            let has_flag = |i: usize| {
+                segment.frames[i]
+                    .flags
+                    .as_ref()
+                    .is_some_and(|flags| flags.iter().any(|flag| flag == "foundTheoInCrystal"))
+            };
+            if has_flag(index - 1) && !has_flag(index - 2) {
+                if let Some(position) = segment.frames[index - 1]
+                    .fields
+                    .as_ref()
+                    .and_then(|fields| fields.get("Position"))
+                    .and_then(|value| value.as_array())
+                    .filter(|pair| pair.len() >= 2)
+                {
+                    if let (Some(x), Some(y)) = (position[0].as_f64(), position[1].as_f64()) {
+                        simulator
+                            .reset_player_after_save_theo_cutscene(Vec2::new(x as f32, y as f32));
+                    }
+                }
+            }
+        }
         // Which engine mechanism skipped `Player.Update` on this row, read from
         // the v3 exporter tail: `Level.Transitioning` (`Level.cs:221`), a
         // positive `Engine.FreezeTimer` (`Engine.cs:266-269`), or neither - the

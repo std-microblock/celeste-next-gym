@@ -340,6 +340,75 @@ impl Simulator {
     }
 
     /// Hand the anchor row's `Session.DoNotLoad` keys to the room build; the v7 trace carries them.
+    /// `CS05_SaveTheo.OnEnd` (`CS05_SaveTheo.cs:84-115`): the Mirror Temple
+    /// cutscene's last blocked frame replaces the Player with
+    /// `new Player(player.Position, player.DefaultSpriteMode)` after walking
+    /// the old body to `theo.Position + (-24, 0)`. The trace exports that
+    /// frame's Position but not the constructor reset; adopt the fresh
+    /// `Player` state at the exported spot so the frames after the cutscene
+    /// replay from the new body. The harness calls this once when
+    /// `Session.Flags` first contains `foundTheoInCrystal`.
+    pub fn reset_player_after_save_theo_cutscene(&mut self, position: Vec2) {
+        let old = std::mem::take(&mut self.snapshot);
+        let mut fresh = PlayerSnapshot::default();
+        fresh.pos = position;
+        fresh.max_dashes = old.max_dashes;
+        fresh.no_refills = old.no_refills;
+        fresh.can_dream_dash = old.can_dream_dash;
+        fresh.dashes = old.max_dashes;
+        fresh.stamina = 110.0;
+        fresh.state = PlayerState::Normal;
+        fresh.facing = true;
+        fresh.max_fall = 160.0;
+        fresh.wall_slide_timer = 1.2;
+        fresh.player_on_ground_initialized = true;
+        fresh.current_room_bounds = old.current_room_bounds;
+        fresh.transition_room_bounds = old.transition_room_bounds;
+        fresh.transition_direction = old.transition_direction;
+        fresh.transition_target = old.transition_target;
+        fresh.camera = old.camera;
+        fresh.camera_initialized = old.camera_initialized;
+        fresh.core_mode = old.core_mode;
+        fresh.time_rate = old.time_rate;
+        fresh.moving_solid_time = old.moving_solid_time;
+        fresh.scene_time_active = old.scene_time_active;
+        fresh.cassette_manager = old.cassette_manager;
+        fresh.cassette_blocks = old.cassette_blocks;
+        fresh.cassettes = old.cassettes;
+        fresh.spinners = old.spinners;
+        fresh.bumpers = old.bumpers;
+        fresh.lookouts = old.lookouts;
+        fresh.zip_movers = old.zip_movers;
+        fresh.bounce_blocks = old.bounce_blocks;
+        fresh.move_blocks = old.move_blocks;
+        fresh.theo_crystals = old.theo_crystals;
+        fresh.heart_gems = old.heart_gems;
+        fresh.summit_gems = old.summit_gems;
+        fresh.rising_lavas = old.rising_lavas;
+        fresh.sandwich_lavas = old.sandwich_lavas;
+        fresh.gliders = old.gliders;
+        fresh.clouds = old.clouds;
+        fresh.seekers = old.seekers;
+        fresh.puffers = old.puffers;
+        fresh.temple_gates = old.temple_gates;
+        fresh.core_mode_toggle_cooldowns = old.core_mode_toggle_cooldowns;
+        fresh.refills = old.refills;
+        fresh.falling_blocks = old.falling_blocks;
+        fresh.exit_blocks = old.exit_blocks;
+        fresh.invisible_barriers = old.invisible_barriers;
+        fresh.killboxes = old.killboxes;
+        fresh.crush_blocks = old.crush_blocks;
+        fresh.dash_blocks = old.dash_blocks;
+        fresh.player_before_bumpers = old.player_before_bumpers;
+        fresh.wind_after_player = old.wind_after_player;
+        // The cutscene's last frame is a frozen one (`frozen_mutation`): the
+        // game does not run `Player.Update` on the next row either until the
+        // start-of-level hand-off completes, so the fresh Player must not
+        // advance on the immediately following replayed frame.
+        fresh.freeze_timer = 1.5 * DT;
+        self.snapshot = fresh;
+    }
+
     pub fn set_do_not_load(&mut self, keys: Vec<i32>) {
         // The game never constructed those entities (`Level.cs:472`, `:1188`), so park them - do NOT
         // filter the vector: every room-coroutine index and `entity_ids` entry is positional.
