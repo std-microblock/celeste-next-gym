@@ -829,6 +829,11 @@ pub struct PlayerSnapshot {
     /// Player.cs cached moveX. Wallboost reads the previous frame's value
     /// before Update refreshes it from input or forceMoveX.
     pub move_x: i8,
+    /// `Input.MoveX.Value` (`Celeste/Input.cs`) as fed for the current frame.
+    /// `Solid.MoveHExact` (`Solid.cs:163`) reads the raw move input, not the
+    /// force-move override cached in `Player.moveX`.
+    #[serde(default)]
+    pub raw_input_move_x: i8,
     pub force_move_x: i8,
     pub force_move_x_timer: f32,
     /// A neutral wall jump performed on the first NormalUpdate after a room
@@ -1149,6 +1154,7 @@ impl Default for PlayerSnapshot {
             var_jump_speed: 0.0,
             max_fall: 160.0,
             move_x: 0,
+            raw_input_move_x: 0,
             force_move_x: 0,
             force_move_x_timer: 0.0,
             neutral_wall_jump_friction_delay: 0,

@@ -6586,6 +6586,52 @@ fn move_runtime_solid_exact(
     }
 
     let player = current_player_rect(p, p.pos.x, p.pos.y);
+    if horizontal {
+        // `Solid.MoveHExact` (`Solid.cs:156-166`): a player running in the same
+        // direction as the advancing solid, not one of its riders, whose
+        // collider meets the solid's destination shifted one pixel up is first
+        // nudged down one pixel (`player.MoveV(1f)`) - before the solid itself
+        // commits the move. The check reads `Input.MoveX.Value`, not the
+        // force-move override in `Player.moveX`, and `Math.Sign` maps zero
+        // speed to zero.
+        let sign = amount.signum() as i8;
+        let speed_sign = if p.speed.x > 0.0 {
+            1
+        } else if p.speed.x < 0.0 {
+            -1
+        } else {
+            0
+        };
+        if p.raw_input_move_x == sign
+            && speed_sign == sign
+            && !riding
+            && Rect::new(bounds.x, bounds.y - 1.0, bounds.width, bounds.height)
+                .intersects(player)
+        {
+            // `Player.MoveV(1f)` -> `Actor.MoveV(1f, null, null)`:
+            // `movementCounter.Y += 1; round; MoveVExact(num, null, null)`.
+            p.movement_remainder.y += 1.0;
+            let move_y = p.movement_remainder.y.round_ties_even();
+            p.movement_remainder.y -= move_y;
+            let mut remaining = move_y as i32;
+            while remaining != 0 {
+                let dir = remaining.signum();
+                let previous = current_player_rect(p, p.pos.x, p.pos.y);
+                let candidate = current_player_rect(p, p.pos.x, p.pos.y + dir as f32);
+                // The solid itself is still at its old Position at this point.
+                let blocked = env_solid_at(env, candidate, None)
+                    || candidate.intersects(old)
+                    || (dir > 0
+                        && env_jump_thru_at(env, candidate, previous.bottom()));
+                if blocked {
+                    p.movement_remainder.y = 0.0;
+                    break;
+                }
+                remaining -= dir;
+                p.pos.y += dir as f32;
+            }
+        }
+    }
     if bounds.intersects(player) {
         let push = if horizontal {
             if amount > 0.0 {
@@ -9870,6 +9916,7 @@ fn step(
         .filter(|delta| delta.is_finite() && *delta > 0.0)
         .unwrap_or(DT);
     p.frame_delta_time = raw_delta_time * p.time_rate;
+    p.raw_input_move_x = input.move_x;
     // Collector installs the portable jump edge as Input.MenuCancel.Pressed
     // as well as Input.Jump. Preserve the former before Player state code can
     // consume the latter's VirtualButton buffer.
