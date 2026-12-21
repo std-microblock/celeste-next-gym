@@ -5036,3 +5036,67 @@ Remaining 202 mismatches: 575 + 1 `no_live_window` (`LostLevels|0|end-granny`, n
 40 StAttract segments (excluded by AGENTS.md). See the workstream reports in the transcript for the
 ranked remaining leads (dead-cluster mechanism, PlayerSeeker, moving platforms/DreamBlock tween,
 CrushBlock travel, seeker slow-mo TimeRate, CassetteBlockManager beat phase, ZipMover state, FireBall...).
+
+## Round 2 (2026-12-21 morning): master `ea41244` - 202 ok 892 -> 1033, 0 regressions
+
+Round 2 ran 10 workstreams in parallel (`w3-<name>` worktrees, branches `fix3-<name>`), all based on `1d65f1a`.
+Everything below was merged and the final `ea41244` was full-gated against the round-1 `r2b` master `2488921`
+(same binary family, fast release profile):
+
+| trace | ok | mismatch | unsupported | no_live_window | frames | exact | improved / identical / regressed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 202 | **1033** (was 892, +141) | 432 | 2 | 1 | **281,860** (+21,365) | **281,381** (+21,441) | **152 / 1316 / 0** |
+| 100pct | **649** (was 568, +81) | 267 | 2 | 0 | **167,449** (+12,106) | **167,155** (+12,150) | **90 / 828 / 0** |
+| 1a | **19** (was 18) | 1 | 0 | 0 | 2,379 | 2,378 | unchanged |
+
+`cargo test -p celeste-physics --release --lib` on `ea41244`: **373 passed, 0 failed**.
+Reports: `r2b-202.json` / `r2b-100pct.json` (intermediate master 2488921), `r2d-202.json` / `r2d-100pct.json`
+(= `master-ea41244-*.json`), `segdiff-r2d-*.json`, `worklist-r2d-202.md`. Round-2 brief:
+`SUBAGENT_BRIEF_ROUND2.md`.
+
+### What landed (commit -> mechanism)
+
+- `4b97801`, `3a53f3c`, `fdcd66f` (posnormal2): fragile Cloud loses Collidable before launch / respawn 2.5 s;
+  WindController-vs-Player order is per-frame evidence from `windTimeout` (entity list re-sorts mid-room);
+  `WindController.targetSpeed` restored per after-player frame (RightOnOff / Alternating / LeftGemsOnly).
+- `fe38964`, `4f0b012`, `948cab7` (posnormal2 + lead): SwitchGate slide via Platform `movementCounter` +
+  `move_runtime_solid_exact` (rider carry/push, LiftSpeed); room-transition re-init of gate/touch-switch state;
+  get_mut guard for a stale mid-transition gate index.
+- `2488921` (death2): StaticMover for SwitchGate-carried spikes/spinners; decode `attachToSolid` spinners.
+  The dead-spinner mystery is explained: the sim's spinner was collidable one frame early - the game's
+  spinner `Collidable` toggles via `Scene.OnInterval` with a random constructor offset and `Scene.TimeActive`
+  phase the v7 trace does not export. (Still unmodelled: real spinner phase; PlayerSeeker for the 2 void segs.)
+- `7994335` / `12b3ca2` / `36f3863` / `a40206b` / `a1b23f6` (misc2, dashstate2, dashcount2, dashpos2, lead):
+  edge tile bleed width from `TileBounds` (NOT trimmed row text; the neighbour-room occupancy variant regressed
+  6 intro-room onGround probes and was replaced); `Session.DoNotLoad` per row, with LockBlock parking deferred
+  until the recorded collider overlaps the block (DoNotLoad is added before the collider clears); DashSwitch
+  `OnDashed` MoveTo carries the rider; OnCollideV tail clears `dashAttackTimer` for the falling branch too;
+  WindAttackTrigger -> Snowball actor + `Level.CameraOffset` in CameraTarget; SinkingPlatform sink/rise model.
+- `caa5287`, `25a6db2`, `8ef075d` (dummy2): BadelineBoost still runs Player.Update (DummyUpdate varJump/move tail),
+  BadelineBoost.Update last, collider latched at the Player.Update poll point; Lookout after WindController
+  (depth -8500); (fragile Cloud already from posnormal2).
+- `727c1cf` (lead, interim workaround): `CameraAnchor` lerp held back in camera_target - it regressed
+  `LostLevels|0|h-04|254488` (ok 186 -> 179: camera -> spinner schedule -> extra +1.58211 y at row 254708).
+  Needs the rest of Player.CameraTarget (CameraLockMode / CameraLocker / Killbox clamps) to be modelled.
+- `5a39699`, `b7770cc`, `d645fda`, `46c34ae` (statemix2): HitSquash input exits; TheoCrystal `noGravityTimer`
+  + air friction; RedDash -> StBoost (booster no longer excludes RedDash); cutscene state takeovers
+  (`force_cutscene_state`, dummy-walk sync, TempleFall/DreamDash takeovers, bubble gliders,
+  `Sprite.CarryYOffset` anchor variable, hidden Glider holding seed); adopt exported kinematics on frozen-script
+  mutation rows. 30 of its 64-segment slice became ok.
+- `4f30dc8`, `c6b4ab7`, `ea41244` (stamina2): CrushBlock AttackSequence (wind-up, Approach(speed,240,500dt) travel,
+  MoveHCheck/MoveVCheck, return stack, post-Player coroutine timing; crush/dash blocks re-init in room transition);
+  Cassette OnPlayer RefillStamina + Freeze(0.1) + per-room collected state; CS05_SaveTheo cutscene end swaps in a
+  fresh Player. (`0aee4f8` was a duplicate of the Snowball/CameraOffset commit and was not merged.)
+
+### Remaining after round 2
+
+432 mismatch on 202 = **50 StAttract** (excluded by AGENTS.md) + **382 actionable**, plus 2 `unsupported`
+(`1-ForsakenCity|0|11z|11498`, `6-Reflection|0|04e|87037` now reach StCassetteFly, which is unsupported),
+plus 1 `no_live_window` (`LostLevels|0|end-granny`, a granny cutscene window with 19 identical rows: zero live
+Player.Update frames - nothing to replay). Top actionable classes (`worklist-r2d-202.md`):
+`pos+speed|StNormal` 74, `pos|StNormal` 53, `pos|StDummy` 26 (22 are AscendManager Calc.Random shake -
+needs a recorded shake offset), `pos|StDash` 25, `pos+speed+stamina|StNormal` 18, `dead+speed|StNormal` 18
+(spinner Collidable phase, spikes, PlayerSeeker), `pos+speed+state|StDash` 15, `dashes+pos+speed|StNormal` 13,
+`on_ground+pos+speed|StNormal` 11, plus long tails. Other round-2 leads: MovingPlatform (Unknown), CrushBlock in
+other rooms, FireBall orbit (non-notCoreMode), Seeker AI, unmodelled "extra solid" family (roof02/03, 3H19,
+a-00b phantom floor), Bridge/BridgeTile, carried Glider across rooms.
