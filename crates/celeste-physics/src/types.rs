@@ -1016,6 +1016,26 @@ pub struct PlayerSnapshot {
     pub star_fly_coroutine_wait: f32,
     pub star_fly_speed_lerp: f32,
     pub star_fly_last_dir: Vec2,
+    /// `Player.StCassetteFly` (`Player.cs:5590-5638`): the tape's
+    /// `Cassette.CollectRoutine` hands the player back through
+    /// `StartCassetteFly(nodes[1], nodes[0])`. The curve is
+    /// `new SimpleCurve(Position, targetPosition, control)` evaluated through
+    /// `Ease.SineInOut`; the trace exports `cassetteFlyLerp` but not the
+    /// `SimpleCurve`, so Begin/End/Control are rebuilt from the room's
+    /// `cassette` entity `nodes[0]` (control) and `nodes[1]` (target),
+    /// `Cassette.cs:231`.
+    pub cassette_fly_lerp: f32,
+    /// `Monocle.Coroutine.waitTimer` of `CassetteFlyCoroutine`
+    /// (`Player.cs:5617-5638`): 0.4 s before the tween loop and 0.2 s after
+    /// the loop reaches `cassetteFlyCurve.End`.
+    pub cassette_fly_wait: f32,
+    /// `CassetteFlyCoroutine` phase: 0 = `Replace`d, first `MoveNext` pending
+    /// (the prologue sets Depth and yields 0.4); 1 = 0.4 s wait then the tween
+    /// loop; 2 = trailing 0.2 s wait; 3 = finished (`StateMachine.State = 0`).
+    pub cassette_fly_stage: u8,
+    pub cassette_fly_begin: Vec2,
+    pub cassette_fly_end: Vec2,
+    pub cassette_fly_control: Vec2,
     pub last_feather_target: Vec2,
     pub feather_reuse_timer: f32,
     pub last_bumper_target: Vec2,
@@ -1299,6 +1319,12 @@ impl Default for PlayerSnapshot {
             star_fly_coroutine_wait: 0.0,
             star_fly_speed_lerp: 0.0,
             star_fly_last_dir: Vec2::default(),
+            cassette_fly_lerp: 0.0,
+            cassette_fly_wait: 0.0,
+            cassette_fly_stage: 0,
+            cassette_fly_begin: Vec2::default(),
+            cassette_fly_end: Vec2::default(),
+            cassette_fly_control: Vec2::default(),
             last_feather_target: Vec2::default(),
             feather_reuse_timer: 0.0,
             last_bumper_target: Vec2::default(),

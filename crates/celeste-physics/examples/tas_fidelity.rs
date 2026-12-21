@@ -554,6 +554,7 @@ restored_fields! {
     star_fly_transforming: bool = "starFlyTransforming",
     star_fly_speed_lerp: f32 = "starFlySpeedLerp",
     star_fly_last_dir: Vec2 = "starFlyLastDir",
+    cassette_fly_lerp: f32 = "cassetteFlyLerp",
     strawberry_collect_index: u16 = "StrawberryCollectIndex",
     strawberry_collect_reset_timer: f32 = "StrawberryCollectResetTimer",
     explode_launch_boost_timer: f32 = "explodeLaunchBoostTimer",

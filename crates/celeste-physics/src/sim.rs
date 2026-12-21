@@ -901,6 +901,14 @@ impl Simulator {
                 self.snapshot.dummy_moving = false;
                 self.snapshot.dummy_gravity = true;
             }
+            PlayerState::CassetteFly => {
+                // `Cassette.CollectRoutine` (`Cassette.cs:228-231`) calls
+                // `player.StartCassetteFly(nodes[1], nodes[0])` from a frozen
+                // coroutine; the trace row witnesses the resulting state and
+                // the room's cassette entity still carries the two nodes.
+                self.snapshot.previous_state = self.snapshot.state;
+                start_cassette_fly(&mut self.snapshot, &self.runtime_map);
+            }
             other => self.snapshot.state = other,
         }
     }
@@ -1258,6 +1266,14 @@ fn validate_snapshot(s: &PlayerSnapshot) -> Result<(), SimulationError> {
         s.star_fly_speed_lerp,
         s.star_fly_last_dir.x,
         s.star_fly_last_dir.y,
+        s.cassette_fly_lerp,
+        s.cassette_fly_wait,
+        s.cassette_fly_begin.x,
+        s.cassette_fly_begin.y,
+        s.cassette_fly_end.x,
+        s.cassette_fly_end.y,
+        s.cassette_fly_control.x,
+        s.cassette_fly_control.y,
         s.last_feather_target.x,
         s.last_feather_target.y,
         s.feather_reuse_timer,
@@ -10647,6 +10663,10 @@ fn step(
         PlayerState::SummitLaunch => summit_launch_update(p, map),
         PlayerState::StarFly => star_fly_update(p, input, map),
         PlayerState::Dummy => dummy_update(p, input, map),
+        // `Player.CassetteFlyUpdate` (`Player.cs:5612-5615`): `return 21;`.
+        // The motion is the trailing `CassetteFlyCoroutine` (`:5617-5638`),
+        // which StateMachine.Update runs after this callback.
+        PlayerState::CassetteFly => {}
         PlayerState::Frozen => {}
         PlayerState::FlingBird => fling_bird_update(p, map, &room.fling_birds),
         PlayerState::TempleFall => temple_fall_update(p, map),
@@ -10718,6 +10738,11 @@ fn step(
     // from its `TimeLeft` here (`Tween.cs:122-125`).
     if was_pickup && p.state == PlayerState::Pickup {
         p.pickup_timer -= p.frame_delta_time;
+    }
+    // `StateMachine.Update` runs `CassetteFlyCoroutine` (`Player.cs:5617-5638`)
+    // through `base.Update()` after `CassetteFlyUpdate` returned 21.
+    if p.state == PlayerState::CassetteFly {
+        advance_cassette_fly_coroutine(p);
     }
 
     // Actor.Update runs after the StateMachine component callback. Moving
@@ -11927,6 +11952,102 @@ fn super_wall_jump(p: &mut PlayerSnapshot, dir: i8) {
     add_lift_boost(p);
     p.var_jump_speed = p.speed.y;
     p.launched = true;
+}
+
+/// `Player.StartCassetteFly(targetPosition, control)` (`Player.cs:5590-5600`):
+/// the A-side tape collection ends with
+/// `player.StartCassetteFly(nodes[1], nodes[0])` (`Cassette.cs:231`). The
+/// state setter enters `StCassetteFly` and replaces the state machine
+/// coroutine, sets `cassetteFlyCurve = new SimpleCurve(Position,
+/// targetPosition, control)`, clears `cassetteFlyLerp` and zeroes `Speed`.
+/// The cassette entity's `EntityData` nodes are absolute (`NodesOffset(offset)`)
+/// and the decoded `Entity.nodes` already carry that offset, so
+/// `nodes[0]` is the control point and `nodes[1]` the destination.
+fn start_cassette_fly(p: &mut PlayerSnapshot, map: &Map) {
+    p.previous_state = p.state;
+    p.state = PlayerState::CassetteFly;
+    p.cassette_fly_begin = p.pos;
+    if let Some(cassette) = map
+        .entities
+        .iter()
+        .find(|entity| entity.kind == EntityKind::Cassette && entity.nodes.len() >= 2)
+    {
+        p.cassette_fly_control = cassette.nodes[0];
+        p.cassette_fly_end = cassette.nodes[1];
+    } else {
+        p.cassette_fly_control = p.pos;
+        p.cassette_fly_end = p.pos;
+    }
+    p.cassette_fly_lerp = 0.0;
+    p.cassette_fly_wait = 0.0;
+    // `Coroutine.Replace` arms the enumerator; its first `MoveNext` runs on
+    // the next `StateMachine.Update` (stage 0).
+    p.cassette_fly_stage = 0;
+    p.speed = Vec2::default();
+}
+
+/// `Player.CassetteFlyCoroutine` (`Player.cs:5617-5638`), driven by
+/// `Monocle.Coroutine.Update` (`Coroutine.cs:40-79`):
+///
+/// ```csharp
+/// yield return 0.4f;
+/// while (cassetteFlyLerp < 1f) {
+///     if (level.OnInterval(0.03f)) level.Particles.Emit(...);
+///     cassetteFlyLerp = Calc.Approach(cassetteFlyLerp, 1f, 1.6f * Engine.DeltaTime);
+///     Position = cassetteFlyCurve.GetPoint(Ease.SineInOut(cassetteFlyLerp));
+///     ...
+///     yield return null;
+/// }
+/// Position = cassetteFlyCurve.End;
+/// ...
+/// yield return 0.2f;
+/// ...
+/// StateMachine.State = 0;
+/// ```
+///
+/// `Coroutine.Update` subtracts `Engine.DeltaTime` from `waitTimer` while it
+/// is positive and only resumes the enumerator on the following update once
+/// it has reached zero; the loop's `yield return null` leaves the timer at
+/// zero so one iteration runs per frame. `Position` is the direct entity
+/// assignment, not an `Actor.MoveH`/`MoveV`: `movementCounter` is untouched.
+fn advance_cassette_fly_coroutine(p: &mut PlayerSnapshot) {
+    match p.cassette_fly_stage {
+        0 => {
+            // Prologue through `yield return 0.4f`; Depth = -2000000 and the
+            // particle/backdrop/sprite writes are visual only.
+            p.cassette_fly_stage = 1;
+            p.cassette_fly_wait = 0.4;
+        }
+        1 => {
+            if p.cassette_fly_wait > 0.0 {
+                p.cassette_fly_wait -= p.frame_delta_time;
+            } else if p.cassette_fly_lerp < 1.0 {
+                p.cassette_fly_lerp =
+                    approach(p.cassette_fly_lerp, 1.0, 1.6 * p.frame_delta_time);
+                p.pos = fling_bird_curve_point(
+                    p.cassette_fly_begin,
+                    p.cassette_fly_control,
+                    p.cassette_fly_end,
+                    ease_sine_in_out(p.cassette_fly_lerp),
+                );
+            } else {
+                // Loop exited: `Position = cassetteFlyCurve.End; ... yield return 0.2f;`
+                p.pos = p.cassette_fly_end;
+                p.cassette_fly_stage = 2;
+                p.cassette_fly_wait = 0.2;
+            }
+        }
+        2 => {
+            if p.cassette_fly_wait > 0.0 {
+                p.cassette_fly_wait -= p.frame_delta_time;
+            } else {
+                p.cassette_fly_stage = 3;
+                // `StateMachine.State = 0` -> `NormalBegin` (`Player.cs:3531-3534`).
+                enter_normal(p);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The state machine's transition into `StNormal`, i.e. `StateMachine.State = 0`
@@ -25318,15 +25439,70 @@ mod tests {
         assert_eq!(p.speed, Vec2::new(180.0, 0.0));
     }
     #[test]
-    fn unsupported_state_is_explicit() {
-        let p = PlayerSnapshot {
-            state: PlayerState::CassetteFly,
+    fn cassette_fly_waits_then_follows_tape_curve_and_returns_to_normal() {
+        // `Player.StartCassetteFly` + `CassetteFlyCoroutine`
+        // (`Player.cs:5590-5638`), driven by `Cassette.cs:228-231`'s
+        // `player.StartCassetteFly(nodes[1], nodes[0])`.
+        let map = Map {
+            bounds: Rect::new(0.0, 0.0, 640.0, 360.0),
+            entities: vec![crate::Entity {
+                kind: EntityKind::Cassette,
+                bounds: Rect::new(304.0, 184.0, 16.0, 16.0),
+                direction: Vec2::default(),
+                shielded: false,
+                single_use: false,
+                nodes: vec![Vec2::new(292.0, 168.0), Vec2::new(448.0, 160.0)],
+                name: "cassette".to_owned(),
+            }],
+            ..Map::default()
+        };
+        let player = PlayerSnapshot {
+            pos: Vec2::new(304.0, 200.0),
+            state: PlayerState::Normal,
+            cassette_manager: crate::CassetteManagerSnapshot {
+                tape_taken: true,
+                ..Default::default()
+            },
             ..PlayerSnapshot::default()
         };
-        assert_eq!(
-            simulate(p, &[InputState::default()], &Map::default(), 1),
-            Err(SimulationError::UnsupportedState(PlayerState::CassetteFly))
-        );
+        let mut simulator = Simulator::new(player, &map).unwrap();
+        simulator.force_cutscene_state(PlayerState::CassetteFly);
+        let entered = simulator.snapshot().clone();
+        assert_eq!(entered.state, PlayerState::CassetteFly);
+        assert_eq!(entered.speed, Vec2::default());
+        assert_eq!(entered.pos, Vec2::new(304.0, 200.0));
+        assert_eq!(entered.cassette_fly_begin, entered.pos);
+        assert_eq!(entered.cassette_fly_control, Vec2::new(292.0, 168.0));
+        assert_eq!(entered.cassette_fly_end, Vec2::new(448.0, 160.0));
+        assert_eq!(entered.cassette_fly_lerp, 0.0);
+        // The first update runs the prologue through `yield return 0.4f`;
+        // the next 24 only subtract `Engine.DeltaTime` from `waitTimer`.
+        for _ in 0..25 {
+            simulator.step(InputState::default()).unwrap();
+            let s = simulator.snapshot();
+            assert_eq!(s.state, PlayerState::CassetteFly);
+            assert_eq!(s.pos, Vec2::new(304.0, 200.0));
+            assert_eq!(s.cassette_fly_lerp, 0.0);
+        }
+        simulator.step(InputState::default()).unwrap();
+        let first_move = simulator.snapshot();
+        assert_eq!(first_move.cassette_fly_lerp, 1.6 * DT);
+        assert_ne!(first_move.pos, Vec2::new(304.0, 200.0));
+        // After the 38 tween iterations reach lerp 1 the coroutine snaps to
+        // the end, then waits `yield return 0.2f` (12 subtractions) before
+        // `StateMachine.State = 0` (NormalBegin resets maxFall).
+        for _ in 0..(76 - 26) {
+            simulator.step(InputState::default()).unwrap();
+        }
+        let waiting = simulator.snapshot();
+        assert_eq!(waiting.state, PlayerState::CassetteFly);
+        assert_eq!(waiting.pos, Vec2::new(448.0, 160.0));
+        assert_eq!(waiting.cassette_fly_lerp, 1.0);
+        simulator.step(InputState::default()).unwrap();
+        let done = simulator.snapshot();
+        assert_eq!(done.state, PlayerState::Normal);
+        assert_eq!(done.pos, Vec2::new(448.0, 160.0));
+        assert_eq!(done.speed, Vec2::default());
     }
 
     #[test]
