@@ -13660,6 +13660,19 @@ fn swap_block_on_dash(state: &mut SwapBlockState) {
     }
 }
 
+/// C# `Math.Sign(float)`: 0 for both signed zeros. Rust's `f32::signum` returns
+/// 1.0 for `+0.0`, so `SwapBlock.Direction` (`SwapBlock.cs:118-119`) must use
+/// this: a vertical block has `Direction.X == 0`, not 1.
+fn cs_sign(value: f32) -> f32 {
+    if value > 0.0 {
+        1.0
+    } else if value < 0.0 {
+        -1.0
+    } else {
+        0.0
+    }
+}
+
 fn notify_swap_blocks_dash(room: &mut RoomCoroutineState) {
     for state in &mut room.swap_blocks {
         swap_block_on_dash(state);
@@ -15969,18 +15982,14 @@ fn dash_update(
         // launch after the 0.15 s wait (`Player.cs:4556-4563`).
         let mut swap_cancel = Vec2::new(1.0, 1.0);
         let below = current_player_rect(p, p.pos.x, p.pos.y + 1.0);
-        // Round-6 bisect: This swapCancel emulation regressed 5-MirrorTemple|2|00 x2
-        // (5X room 00 has 6 swapBlocks; StDash+dead mismatch at offset 172) while fixing
-        // 5-MirrorTemple|0|a-06. The sim's SwapBlock `swapping`/direction state evidently
-        // differs from the game's at the cancel frame, so the cancel is disabled (empty
-        // range) until that state is aligned; dash_swap_cancel then stays (1,1).
-        for block in &room.swap_blocks[..0] {
+        for block in &room.swap_blocks {
             if !block.swapping || !map.entities[block.entity_index].bounds.intersects(below) {
                 continue;
             }
+            // `SwapBlock.Direction` (`SwapBlock.cs:118-119`, `Math.Sign(end - start)`).
             let direction = Vec2::new(
-                (block.end.x - block.start.x).signum(),
-                (block.end.y - block.start.y).signum(),
+                cs_sign(block.end.x - block.start.x),
+                cs_sign(block.end.y - block.start.y),
             );
             if p.dash_dir.x != 0.0 && direction.x == p.dash_dir.x.signum() {
                 p.speed.x = 0.0;
@@ -16005,7 +16014,7 @@ fn dash_update(
             let probe = current_player_rect(p, p.pos.x + sign, p.pos.y);
             let hit = room.swap_blocks.iter().any(|block| {
                 map.entities[block.entity_index].bounds.intersects(probe)
-                    && (block.end.x - block.start.x).signum() == sign
+                    && cs_sign(block.end.x - block.start.x) == sign
             });
             if hit {
                 p.speed = Vec2::default();
@@ -35229,5 +35238,15 @@ mod tests {
         // `Actor.movementCounter` is private to `Actor`; `Holding.Carry`
         // writing `Entity.Position` does not clear it.
         assert_eq!(p.theo_crystals[0].remainder, Vec2::new(0.25, -0.5));
+    }
+
+    #[test]
+    fn cs_sign_matches_csharp_math_sign() {
+        // `SwapBlock.Direction` uses `Math.Sign(end - start)` (`SwapBlock.cs:118-119`):
+        // zero for both signed zeros, unlike Rust's `f32::signum`.
+        assert_eq!(cs_sign(0.0), 0.0);
+        assert_eq!(cs_sign(-0.0), 0.0);
+        assert_eq!(cs_sign(5.0), 1.0);
+        assert_eq!(cs_sign(-5.0), -1.0);
     }
 }
