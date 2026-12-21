@@ -280,6 +280,7 @@ impl Simulator {
         restore_session_dream_dash(&mut snapshot);
         let mut runtime_map = map.clone();
         add_room_edge_tile_bleed(&mut runtime_map);
+        expand_bridge_tiles(&mut runtime_map);
         let clutter_cleared = [false; CLUTTER_COLORS];
         add_clutter_solids(&mut runtime_map, &clutter_cleared);
         let static_mover_attachments = initialize_static_mover_attachments(&runtime_map);
@@ -9115,6 +9116,9 @@ fn advance_bounce_blocks(
                     state.move_speed = 0.0;
                     state.bounce_end_timer = 0.05;
                     if bounce_block_player_check(p, entity.bounds) {
+                        if p.state != PlayerState::Normal {
+                            p.max_fall = MAX_FALL;
+                        }
                         p.state = PlayerState::Normal;
                         p.speed = state.bounce_lift;
                         p.jump_grace_timer = JUMP_GRACE;
@@ -9784,6 +9788,9 @@ fn pickup_update(p: &mut PlayerSnapshot, input: InputState) {
     p.speed = p.pickup_old_speed;
     p.speed.y = p.speed.y.min(0.0);
     p.var_jump_timer = p.pickup_old_var_jump_timer;
+    if p.state != PlayerState::Normal {
+        p.max_fall = MAX_FALL;
+    }
     p.state = PlayerState::Normal;
     // PickupCoroutine assigns StateMachine.State = Normal after restoring
     // oldSpeed.  That transition invokes Player.NormalBegin, which resets
@@ -11373,6 +11380,9 @@ fn finish_lookout(p: &mut PlayerSnapshot, state: &mut crate::LookoutSnapshot) {
     state.phase = 0;
     state.timer = 0.0;
     state.hud_easer = 0.0;
+    if p.state != PlayerState::Normal {
+        p.max_fall = MAX_FALL;
+    }
     p.state = PlayerState::Normal;
     p.dummy_moving = false;
 }
@@ -11531,6 +11541,9 @@ fn advance_lookouts(
                 // `LookRoutine` resumes after the nested enumerator popped
                 // (one update after it returned) and rejects the alignment.
                 if !p.dead {
+                    if p.state != PlayerState::Normal {
+                        p.max_fall = MAX_FALL;
+                    }
                     p.state = PlayerState::Normal;
                 }
                 state.interacting = false;
@@ -11898,13 +11911,8 @@ fn advance_gliders(p: &mut PlayerSnapshot, map: &mut Map) {
             map.entities[entity_index].bounds.y = -1_000_000.0;
             continue;
         }
-        // Glider.Update checks this timer before its DeltaTime subtraction,
-        // so the final positive frame still suppresses gravity.
-        let spring_no_gravity_active = glider.no_gravity_timer > 0.0;
         glider.cannot_hold_timer = (glider.cannot_hold_timer - p.frame_delta_time).max(0.0);
         glider.gravity_timer = (glider.gravity_timer - p.frame_delta_time).max(0.0);
-        glider.no_gravity_timer = (glider.no_gravity_timer - p.frame_delta_time).max(0.0);
-        glider.high_friction_timer = (glider.high_friction_timer - p.frame_delta_time).max(0.0);
         if glider.bubble {
             // `platformSine` is `new SineWave(0.3f)` (`Glider.cs:76`); its
             // `Update` (`Monocle/SineWave.cs`) advances the counter by
@@ -11929,6 +11937,14 @@ fn advance_gliders(p: &mut PlayerSnapshot, map: &mut Map) {
             );
         } else {
             glider.held = false;
+            // `Glider.Update` (`Glider.cs:177-180`): `highFrictionTimer` only
+            // ticks inside the `!Hold.IsHeld && !bubble` branch. While the
+            // glider is carried the pickup's 0.5 s high-friction window is
+            // frozen, so after a long carry the released glider still decays
+            // its horizontal speed at 10 px/s (not 40) whenever `Speed.Y >= 0`.
+            if glider.high_friction_timer > 0.0 {
+                glider.high_friction_timer = (glider.high_friction_timer - p.frame_delta_time).max(0.0);
+            }
             let on_ground =
                 glider_collides(map, Vec2::new(glider.position.x, glider.position.y + 1.0));
             if on_ground {
@@ -11945,7 +11961,12 @@ fn advance_gliders(p: &mut PlayerSnapshot, map: &mut Map) {
                     10.0
                 };
                 glider.speed.x = approach(glider.speed.x, 0.0, friction * p.frame_delta_time);
-                if !spring_no_gravity_active {
+                // `Glider.cs:208-215`: `noGravityTimer` is only decremented in
+                // this branch; while it is positive the gravity approach is
+                // skipped.
+                if glider.no_gravity_timer > 0.0 {
+                    glider.no_gravity_timer = (glider.no_gravity_timer - p.frame_delta_time).max(0.0);
+                } else {
                     glider.speed.y = approach(glider.speed.y, 30.0, gravity * p.frame_delta_time);
                 }
             }
@@ -14695,6 +14716,9 @@ impl PlayerSnapshot {
 }
 
 fn super_jump(p: &mut PlayerSnapshot) {
+    if p.state != PlayerState::Normal {
+        p.max_fall = MAX_FALL;
+    }
     p.state = PlayerState::Normal;
     // `Player.SuperJump` (`Player.cs:2510`): Sprite.Scale = (0.6, 1.4).
     p.sprite_scale_y = 1.4;
@@ -14725,6 +14749,9 @@ fn super_jump(p: &mut PlayerSnapshot) {
 
 /// `Player.SuperWallJump(int dir)` (`Player.cs:2607-2622`).
 fn super_wall_jump(p: &mut PlayerSnapshot, dir: i8) {
+    if p.state != PlayerState::Normal {
+        p.max_fall = MAX_FALL;
+    }
     p.state = PlayerState::Normal;
     // `Player.SuperWallJump` (`Player.cs:2626`): Sprite.Scale = (0.6, 1.4).
     p.sprite_scale_y = 1.4;
@@ -14846,8 +14873,10 @@ fn advance_cassette_fly_coroutine(p: &mut PlayerSnapshot) {
 /// because the setter early-returns when `state == value`
 /// (`Monocle/StateMachine.cs:36-39`).
 fn enter_normal(p: &mut PlayerSnapshot) {
+    if p.state != PlayerState::Normal {
+        p.max_fall = MAX_FALL;
+    }
     p.state = PlayerState::Normal;
-    p.max_fall = MAX_FALL;
 }
 
 /// `Player.DashUpdate`'s JumpThru close (`Player.cs:4384-4392`): while the dash
@@ -15132,6 +15161,9 @@ fn climb_update(
 
 fn swim_update(p: &mut PlayerSnapshot, input: InputState, map: &Map) {
     if !swim_check(p, map) {
+        if p.state != PlayerState::Normal {
+            p.max_fall = MAX_FALL;
+        }
         p.state = PlayerState::Normal;
         return;
     }
@@ -15147,13 +15179,13 @@ fn swim_update(p: &mut PlayerSnapshot, input: InputState, map: &Map) {
     }
 
     let underwater = swim_underwater_check(p, map);
-    let mut x = input.move_x as f32;
-    let mut y = input.move_y as f32;
-    if x != 0.0 && y != 0.0 {
-        const DIAG: f32 = std::f32::consts::FRAC_1_SQRT_2;
-        x *= DIAG;
-        y *= DIAG;
-    }
+    // `Player.SwimUpdate` (`Player.cs:4641-4642`): `Vector2 value =
+    // Input.Feather.Value; value = value.SafeNormalize();`. The analogue
+    // `Feather` stick is its own input, not the digital `MoveX`/`MoveY` axes:
+    // a deflected stick reads e.g. `(0.342, 0.9397)`, which targets 80*value
+    // directly instead of the digital diagonal's 80/sqrt(2).
+    let feather = safe_normalize(feather_input_vector(input), 1.0);
+    let (x, y) = (feather.x, feather.y);
     let horizontal_max = if underwater {
         SWIM_UNDERWATER_MAX
     } else {
@@ -15188,6 +15220,9 @@ fn swim_update(p: &mut PlayerSnapshot, input: InputState, map: &Map) {
     }
 
     if p.jump_buffer_timer > 0.0 && swim_jump_check(p, map) {
+        if p.state != PlayerState::Normal {
+            p.max_fall = MAX_FALL;
+        }
         p.state = PlayerState::Normal;
         p.jump_buffer_timer = 0.0;
         p.jump_grace_timer = 0.0;
@@ -15645,6 +15680,9 @@ fn launch_update(p: &mut PlayerSnapshot, input: InputState, map: &mut Map) {
     );
     p.speed.x = approach(p.speed.x, 0.0, RUN_ACCEL * 0.2 * p.frame_delta_time);
     if length(p.speed) < LAUNCH_CANCEL_THRESHOLD {
+        if p.state != PlayerState::Normal {
+            p.max_fall = MAX_FALL;
+        }
         p.state = PlayerState::Normal;
         p.launch_approach_x = None;
     }
@@ -15732,8 +15770,10 @@ fn temple_fall_update(p: &mut PlayerSnapshot, map: &Map) {
     } else if p.temple_fall_wait_frames < 60 {
         p.temple_fall_wait_frames += 1;
     } else {
+        if p.state != PlayerState::Normal {
+            p.max_fall = MAX_FALL;
+        }
         p.state = PlayerState::Normal;
-        p.max_fall = MAX_FALL;
     }
 }
 
@@ -15778,8 +15818,10 @@ fn reflection_fall_update(p: &mut PlayerSnapshot, map: &Map) {
         }
         2 => {
             p.ignore_jump_thrus = false;
+            if p.state != PlayerState::Normal {
+                p.max_fall = MAX_FALL;
+            }
             p.state = PlayerState::Normal;
-            p.max_fall = MAX_FALL;
         }
         _ => {}
     }
@@ -16451,6 +16493,9 @@ fn intro_walk_update(p: &mut PlayerSnapshot, map: &mut Map) {
             return;
         }
         // `StateMachine.State = 0` (Player.cs:5992).
+        if p.state != PlayerState::Normal {
+            p.max_fall = MAX_FALL;
+        }
         p.state = PlayerState::Normal;
     }
 }
@@ -16572,6 +16617,9 @@ fn intro_jump_update(p: &mut PlayerSnapshot, _map: &Map) {
             return;
         }
         p.intro_phase = 0;
+        if p.state != PlayerState::Normal {
+            p.max_fall = MAX_FALL;
+        }
         p.state = PlayerState::Normal;
     }
     if phase == INTRO_PHASE_JUMP_SUMMIT_LAND_REST {
@@ -16580,6 +16628,9 @@ fn intro_jump_update(p: &mut PlayerSnapshot, _map: &Map) {
             return;
         }
         p.intro_phase = 0;
+        if p.state != PlayerState::Normal {
+            p.max_fall = MAX_FALL;
+        }
         p.state = PlayerState::Normal;
     }
 }
@@ -16625,6 +16676,9 @@ fn intro_wake_up_update(p: &mut PlayerSnapshot) {
         if p.intro_timer > 0.0 {
             p.intro_timer -= p.frame_delta_time;
             return;
+        }
+        if p.state != PlayerState::Normal {
+            p.max_fall = MAX_FALL;
         }
         p.state = PlayerState::Normal;
     }
@@ -16679,6 +16733,9 @@ fn intro_think_for_a_bit_update(p: &mut PlayerSnapshot, map: &mut Map) {
             return;
         }
         // `StateMachine.State = 0` (Player.cs:6173).
+        if p.state != PlayerState::Normal {
+            p.max_fall = MAX_FALL;
+        }
         p.state = PlayerState::Normal;
     }
 }
@@ -16689,6 +16746,9 @@ fn intro_think_for_a_bit_update(p: &mut PlayerSnapshot, map: &mut Map) {
 fn intro_respawn_update(p: &mut PlayerSnapshot) {
     p.intro_timer += p.frame_delta_time;
     if p.intro_timer >= INTRO_RESPAWN_TIME {
+        if p.state != PlayerState::Normal {
+            p.max_fall = MAX_FALL;
+        }
         p.state = PlayerState::Normal;
     }
 }
@@ -16797,6 +16857,9 @@ fn star_fly_update(p: &mut PlayerSnapshot, input: InputState, map: &Map) {
     if input.jump_pressed {
         if grounded_at_offset(p, map, 3.0) {
             end_star_fly(p, map);
+            if p.state != PlayerState::Normal {
+                p.max_fall = MAX_FALL;
+            }
             p.state = PlayerState::Normal;
             p.jump_buffer_timer = 0.0;
             p.jump_grace_timer = 0.0;
@@ -16818,6 +16881,9 @@ fn star_fly_update(p: &mut PlayerSnapshot, input: InputState, map: &Map) {
         let wall = wall_dir(p, map);
         if wall != 0 {
             end_star_fly(p, map);
+            if p.state != PlayerState::Normal {
+                p.max_fall = MAX_FALL;
+            }
             p.state = PlayerState::Normal;
             p.speed = Vec2::new(-(wall as f32) * WALL_JUMP_H, JUMP_SPEED);
             p.auto_jump = false;
@@ -16877,6 +16943,9 @@ fn star_fly_update(p: &mut PlayerSnapshot, input: InputState, map: &Map) {
         p.speed.y = p.speed.y.min(0.0);
         p.speed.x = p.speed.x.clamp(-STAR_FLY_MAX_EXIT_X, STAR_FLY_MAX_EXIT_X);
         end_star_fly(p, map);
+        if p.state != PlayerState::Normal {
+            p.max_fall = MAX_FALL;
+        }
         p.state = PlayerState::Normal;
     }
 }
@@ -17163,8 +17232,68 @@ fn climb_check(p: &PlayerSnapshot, map: &Map, dir: i8, y_add: f32) -> bool {
         ))
 }
 
+/// `Bridge.Added` (`Bridge.cs:43-77`): a `Bridge` map entity is not itself a
+/// collider. It spawns a run of `BridgeTile : JumpThru` (`BridgeTile.cs:17-20`,
+/// `JumpThru(position, width, safe: false)` -> `Hitbox(width, 5f)`) starting at
+/// the bridge position while `position.X < X + width`. The fixed tile-size
+/// table is `{16,8,8,8,8,8,8,8,8,16,8}` for indices 0..10; the `Calc.Random`
+/// choice in indices 2..7 only picks a texture piece and every candidate is 8
+/// wide, so the tile grid is deterministic. Tiles whose X lies in the
+/// `[gapStartX, gapEndX)` gap between the two nodes are not created. The
+/// decoder already stores node positions in absolute map coordinates, which is
+/// what `Bridge.Added`'s `gapStartX += level.Bounds.Left` produces from the
+/// room-relative raw node X.
+fn expand_bridge_tiles(map: &mut Map) {
+    const TILE_WIDTHS: [f32; 11] = [16.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 16.0, 8.0];
+    let bridges: Vec<(Rect, Vec<Vec2>)> = map
+        .entities
+        .iter()
+        .filter(|entity| entity.kind == EntityKind::Bridge)
+        .map(|entity| (entity.bounds, entity.nodes.clone()))
+        .collect();
+    for (bridge, nodes) in bridges {
+        let gap_start = nodes.first().map(|node| node.x);
+        let gap_end = nodes.get(1).map(|node| node.x);
+        let mut x = bridge.x;
+        let mut index = 0usize;
+        while x < bridge.x + bridge.width {
+            let width = TILE_WIDTHS[index % TILE_WIDTHS.len()];
+            let in_gap = match (gap_start, gap_end) {
+                (Some(start), Some(end)) => x >= start && x < end,
+                _ => false,
+            };
+            if !in_gap {
+                map.entities.push(crate::Entity {
+                    kind: EntityKind::JumpThru,
+                    bounds: Rect::new(x, bridge.y, width, 5.0),
+                    direction: Vec2::default(),
+                    shielded: false,
+                    single_use: false,
+                    nodes: Vec::new(),
+                    name: "bridgeTile".to_owned(),
+                });
+            }
+            x += width;
+            index += 1;
+        }
+    }
+}
+
 fn climb_hop_blocked_check(p: &PlayerSnapshot, map: &Map) -> bool {
-    map.solid_at(current_player_rect(p, p.pos.x, p.pos.y - 6.0))
+    if map.solid_at(current_player_rect(p, p.pos.x, p.pos.y - 6.0)) {
+        return true;
+    }
+    // `Player.ClimbHopBlockedCheck` (`Player.cs:4158-4180`) also consults every
+    // tracked `LedgeBlocker`: a `Spikes` or static spinner whose blocker
+    // reports `HopBlockCheck` treats the player collider moved
+    // `Facing * 8` px as blocked (`LedgeBlocker.cs:21-31`). A BounceBlock's
+    // attached `spikesUp` is such a blocker, so a player climbing down the
+    // block's side cannot climb-hop through it.
+    let facing = if p.facing { 1.0 } else { -1.0 };
+    let probe = current_player_rect(p, p.pos.x + facing * 8.0, p.pos.y);
+    map.entities
+        .iter()
+        .any(|entity| ledge_blocker_collides(entity, probe))
 }
 
 fn wall_jump_check(p: &PlayerSnapshot, map: &Map, dir: i8) -> bool {
@@ -18944,6 +19073,9 @@ fn reset_for_spring_bounce(p: &mut PlayerSnapshot, map: &Map) {
         // restored only after that callback returns).
         end_star_fly(p, map);
     }
+    if p.state != PlayerState::Normal {
+        p.max_fall = MAX_FALL;
+    }
     p.state = PlayerState::Normal;
     p.jump_grace_timer = 0.0;
     p.var_jump_timer = VAR_JUMP_TIME;
@@ -19118,6 +19250,9 @@ fn bounce(p: &mut PlayerSnapshot, map: &Map, from_y: f32) {
         // cached collider is restored only after that callback returns.
         end_star_fly(p, map);
     }
+    if p.state != PlayerState::Normal {
+        p.max_fall = MAX_FALL;
+    }
     p.state = PlayerState::Normal;
     p.star_fly_hitbox_preserved = restore_star_fly_hitbox;
     p.ducking = restore_duck_hitbox;
@@ -19160,6 +19295,9 @@ fn bounce_truncated(p: &mut PlayerSnapshot, map: &Map, from_y: f32) {
     p.stamina = 110.0;
     if p.state == PlayerState::StarFly {
         end_star_fly(p, map);
+    }
+    if p.state != PlayerState::Normal {
+        p.max_fall = MAX_FALL;
     }
     p.state = PlayerState::Normal;
     p.star_fly_hitbox_preserved = restore_star_fly_hitbox;
@@ -19475,6 +19613,9 @@ fn move_to_position(p: &mut PlayerSnapshot, map: &mut Map, target: Vec2) {
 
 fn point_bounce(p: &mut PlayerSnapshot, from: Vec2) {
     if p.state == PlayerState::Dash {
+        if p.state != PlayerState::Normal {
+            p.max_fall = MAX_FALL;
+        }
         p.state = PlayerState::Normal;
     }
     // Player.PointBounce: RefillDash(); RefillStamina(); (Player.cs).
@@ -19617,6 +19758,7 @@ fn load_transition_room(
         .collect();
     map.solids = room.solids;
     map.entities = room.entities;
+    expand_bridge_tiles(map);
     if !opened_heart_gem_doors.is_empty() {
         for entity in &mut map.entities {
             if entity.kind == EntityKind::Unknown
@@ -19756,6 +19898,9 @@ fn begin_transition(
             PlayerState::RedDash | PlayerState::ReflectionFall | PlayerState::StarFly
         )
     {
+        if p.state != PlayerState::Normal {
+            p.max_fall = MAX_FALL;
+        }
         p.state = PlayerState::Normal;
         p.speed.y = p.speed.y.max(0.0);
         p.auto_jump = false;
@@ -19779,6 +19924,9 @@ fn begin_transition(
                 p.previous_state = PlayerState::SummitLaunch;
                 p.intro_phase_ready = false;
             } else {
+                if p.state != PlayerState::Normal {
+                    p.max_fall = MAX_FALL;
+                }
                 p.state = PlayerState::Normal;
             }
             p.speed.y = JUMP_SPEED;
@@ -19846,6 +19994,9 @@ fn update_transition(p: &mut PlayerSnapshot, map: &mut Map) {
                     // Lookout.Removed restores StNormal but does not call
                     // StopInteracting, preserving the storage flag.
                     lookout.removed = true;
+                    if p.state != PlayerState::Normal {
+                        p.max_fall = MAX_FALL;
+                    }
                     p.state = PlayerState::Normal;
                     p.dummy_moving = false;
                 }

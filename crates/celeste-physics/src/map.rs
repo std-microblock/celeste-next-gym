@@ -250,6 +250,12 @@ pub enum EntityKind {
     /// Mirror Temple `void` room's statue/chaser. Its
     /// `Hitbox(10, 10, -5, -5)` is centred on the entity position.
     PlayerSeeker,
+    /// Vanilla `Celeste.Bridge` (`bridge`): a controller that `Added` turns
+    /// into a row of `BridgeTile : JumpThru` platforms (`Bridge.cs:19-56`,
+    /// `BridgeTile.cs:17-20`) skipping the gap between its two nodes. The
+    /// controller itself is not a collider; the simulator expands it into
+    /// JumpThru tiles at room build.
+    Bridge,
     Unknown,
 }
 
@@ -1488,7 +1494,8 @@ pub(crate) fn encode_celeste_rooms(
                 | EntityKind::FireBarrier
                 | EntityKind::TempleCrackedBlock
                 | EntityKind::SeekerBarrier
-                | EntityKind::PlayerSeeker => None,
+                | EntityKind::PlayerSeeker
+                | EntityKind::Bridge => None,
             };
             if let Some(encoded) = encoded {
                 entities.push(encoded);
@@ -1969,6 +1976,8 @@ fn map_from_binary_inner(
                 // The Farewell final-run bird. Kept out of `Unknown` so `sim.rs` can model its
                 // contact and the `StFlingBird` carry instead of the entity being invisible.
                 "flingBird" => EntityKind::FlingBird,
+                // `Level.LoadLevel` (`Level.cs:899-901`): `case "bridge": Add(new Bridge(entity3, vector));`
+                "bridge" => EntityKind::Bridge,
                 _ => registered.map_or(EntityKind::Unknown, |entry| entry.kind),
             };
             let default_w = registered.map_or_else(
