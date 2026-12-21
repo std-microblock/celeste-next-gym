@@ -2612,6 +2612,33 @@ fn map_from_binary_inner(
         map.tile_grid = text.lines().map(str::to_owned).collect();
         map.solids.extend(tile_rects(text, x, y));
     }
+    // `MapData.Filler` (`MapData.cs:139-149`) is a map-wide list of tile-unit
+    // rectangles. `LevelLoader` (`LevelLoader.cs:131-176`) turns every cell they
+    // cover into a non-`'0'` collision cell (copying an adjacent tile char, or
+    // `'1'` when there is none), so `SolidTiles` marks each one in its `Grid`.
+    // The cells live at `tile * 8` in world space: the loader indexes them
+    // relative to `mapData.TileBounds`, the same origin every room's tile grid
+    // uses. They are invisible and absent from the `solids` layer of every room,
+    // so the per-room tile decode alone misses them. (Measured effect on the
+    // round-3 statemix slice is zero; kept as a source-faithful decoder gap.)
+    if let Some(fillers) = root.children.iter().find(|e| e.name == "Filler") {
+        for rect in &fillers.children {
+            let fx = attr_f32(rect, "x", 0.0) as i32;
+            let fy = attr_f32(rect, "y", 0.0) as i32;
+            let fw = attr_f32(rect, "w", 0.0) as i32;
+            let fh = attr_f32(rect, "h", 0.0) as i32;
+            for ty in fy..fy + fh {
+                for tx in fx..fx + fw {
+                    map.solids.push(Rect::new(
+                        tx as f32 * 8.0,
+                        ty as f32 * 8.0,
+                        8.0,
+                        8.0,
+                    ));
+                }
+            }
+        }
+    }
     if include_transition_runtime {
         map.transition_runtime = levels
             .children
