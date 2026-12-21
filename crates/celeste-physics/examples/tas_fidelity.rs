@@ -2173,12 +2173,9 @@ fn replay(
         // A `ClutterSwitch` press inside a replayed frame: the ground truth
         // freezes the engine (`ClutterSwitch.cs:135`) and deactivates that
         // colour's `ClutterBlockBase` solids (`ClutterSwitch.cs:227-233`).
-        // `OnDashed` runs inside this frame's `Player.Update`, AFTER the
-        // start-of-frame ground probe (`Player.cs:1506`) and the downward
-        // `DashUpdate` collision. Applying the switch drop before `step` made
-        // that probe miss the still-unpressed switch (12-x/10-x StDummy rows:
-        // the player fell 4 px with speed 240 where the game kept onGround and
-        // speed 0). Apply it after the player's step instead.
+        if let Some(resting) = clutter_press_rect(frame) {
+            simulator.press_clutter_switch(resting);
+        }
         // `Session.Inventory` (`PlayerInventory.cs:22-28`) changes mid-chapter
         // through triggers the simulator does not decode (`NoRefillTrigger` in
         // Core sets `NoRefills=false` at `9-Core|1|00` row 215979, and again in
@@ -2248,9 +2245,6 @@ fn replay(
             simulator.force_cutscene_state(PlayerState::TempleFall);
         }
         let step_outcome = simulator.step(input).map(|_| ());
-        if let Some(resting) = clutter_press_rect(frame) {
-            simulator.press_clutter_switch(resting);
-        }
         if step_outcome.is_ok() {
             // Cutscene scripts are not replayed by the simulator. Two entry
             // points still change `Player.StateMachine.State` outside
