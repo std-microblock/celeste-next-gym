@@ -1928,10 +1928,55 @@ fn replay(
     let trace_switches = trace_flags.map(|flags| {
         flags.iter().any(|flag| *flag == format!("switches_{}", segment.room))
     });
-    if let Some(keys) = anchor.do_not_load.as_ref() {
-        let prefix = format!("{}:", segment.room);
-        let ids: Vec<i32> = keys.iter().filter_map(|key| key.strip_prefix(&prefix)).filter_map(|id| id.parse::<i32>().ok()).collect();
-        simulator.set_do_not_load(ids);
+    let prefix = format!("{}:", segment.room);
+    let anchor_do_not_load_ids: Vec<i32> = anchor
+        .do_not_load
+        .as_ref()
+        .map(|keys| {
+            keys.iter()
+                .filter_map(|key| key.strip_prefix(&prefix))
+                .filter_map(|id| id.parse::<i32>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    if anchor.do_not_load.is_some() {
+        simulator.set_do_not_load(anchor_do_not_load_ids.clone());
+    }
+    // `Session.DoNotLoad` is not the same instant as `LockBlock.Collidable = false`.
+    // `LockBlock.UnlockRoutine` (`LockBlock.cs:96-128`) adds the id after its
+    // `yield return 1.2f` while the key's `UseRoutine` is still running, then
+    // waits `while (key.Turning) yield return null` (a ~2.4 s tween/animation
+    // sequence, `Key.cs:162-222`) before clearing the collider. Parking the
+    // 32x32 block as soon as the id appears therefore removes a solid while the
+    // game still has it. For ids that first enter `doNotLoad` inside this
+    // segment, hold the park back until the recorded player's active collider
+    // first overlaps the block's 32x32 rectangle: that is the first row on
+    // which the trace proves the collider is already gone.
+    let mut deferred_lock_blocks: HashMap<i32, u64> = HashMap::new();
+    for (entity_index, entity) in map.entities.iter().enumerate() {
+        if entity.kind != EntityKind::LockBlock {
+            continue;
+        }
+        let id = map.entity_ids.get(entity_index).copied().unwrap_or(-1);
+        if id < 0 || anchor_do_not_load_ids.contains(&id) {
+            continue;
+        }
+        let bounds = entity.bounds;
+        let parked_at = segment.frames[window_start + 1..row_count]
+            .iter()
+            .find_map(|frame| {
+                let collider = frame.collider?;
+                let player = Rect::new(
+                    collider[0] as f32,
+                    collider[1] as f32,
+                    collider[2] as f32,
+                    collider[3] as f32,
+                );
+                bounds.intersects(player).then_some(frame.n)
+            });
+        if let Some(row) = parked_at {
+            deferred_lock_blocks.insert(id, row);
+        }
     }
     simulator.set_clutter_cleared(trace_clutter.unwrap_or(carried_clutter));
     // `switches_<room>` (`Switch.cs`): per-room session state the trace cannot carry either.
@@ -2102,11 +2147,14 @@ fn replay(
         // exported list in before each step, exactly like `inventory` above: the
         // row's `doNotLoad` is the state *after* that row's update.
         if let Some(keys) = segment.frames[index - 1].do_not_load.as_ref() {
-            let prefix = format!("{}:", segment.room);
             let ids: Vec<i32> = keys
                 .iter()
                 .filter_map(|key| key.strip_prefix(&prefix))
                 .filter_map(|id| id.parse::<i32>().ok())
+                .filter(|id| match deferred_lock_blocks.get(id) {
+                    Some(&parked_at) => frame.n >= parked_at,
+                    None => true,
+                })
                 .collect();
             simulator.set_do_not_load(ids);
         }
