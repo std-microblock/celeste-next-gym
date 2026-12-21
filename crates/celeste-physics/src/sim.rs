@@ -15207,7 +15207,12 @@ fn dash_update(
         // launch after the 0.15 s wait (`Player.cs:4556-4563`).
         let mut swap_cancel = Vec2::new(1.0, 1.0);
         let below = current_player_rect(p, p.pos.x, p.pos.y + 1.0);
-        for block in &room.swap_blocks {
+        // Round-6 bisect: This swapCancel emulation regressed 5-MirrorTemple|2|00 x2
+        // (5X room 00 has 6 swapBlocks; StDash+dead mismatch at offset 172) while fixing
+        // 5-MirrorTemple|0|a-06. The sim's SwapBlock `swapping`/direction state evidently
+        // differs from the game's at the cancel frame, so the cancel is disabled (empty
+        // range) until that state is aligned; dash_swap_cancel then stays (1,1).
+        for block in &room.swap_blocks[..0] {
             if !block.swapping || !map.entities[block.entity_index].bounds.intersects(below) {
                 continue;
             }
