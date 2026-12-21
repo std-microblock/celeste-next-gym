@@ -5148,10 +5148,13 @@ fn advance_clouds(p: &mut PlayerSnapshot, map: &mut Map) {
 /// `StClimb` a player whose `Speed.Y < 0` (rising through the platform) does not ride either —
 /// the geometric `Actor.IsRiding(JumpThru)` is only consulted for `Speed.Y >= 0`.
 fn player_is_riding_jump_thru(p: &PlayerSnapshot, bounds: Rect) -> bool {
-    if p.state == PlayerState::DreamDash {
+    // `Player.IsRiding(JumpThru)` (`Player.cs:3033-3043`): no riding while
+    // dashing through a DreamBlock or while climbing; otherwise only when not
+    // moving upward (Speed.Y >= 0).
+    if p.state == PlayerState::DreamDash || p.state == PlayerState::Climb {
         return false;
     }
-    if p.state != PlayerState::Climb && p.speed.y < 0.0 {
+    if p.speed.y < 0.0 {
         return false;
     }
     player_riding_jump_thru(p, bounds)
