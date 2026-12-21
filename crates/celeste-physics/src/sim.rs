@@ -9242,6 +9242,11 @@ fn step(
         advance_bumpers(p, map);
     }
     update_strawberry_train(p);
+    // `Player.Update` polls the room's `PlayerCollider`s (`Player.cs:1898-1914`) here, after its
+    // own movement and before `EnforceBounds` and the post-player entities. The colliders'
+    // callbacks (e.g. `BadelineBoost.OnPlayer`) only attach coroutines to their entity; the
+    // coroutines run later, in that entity's own `Update` (modeled at the end of `step`).
+    let boost_trigger = detect_badeline_boost_trigger(p, map);
     enforce_level_bounds(p, map, attachments, room);
     // The map loader adds Player before vanilla room entities, so ZipMover's
     // coroutine and Solid carry/push run after Player.Update. A lift speed
@@ -9290,7 +9295,9 @@ fn step(
     // (the p = 0 iteration) inside `try_begin_badeline_boost`; only a boost that was already
     // active at frame start advances the coroutine here.
     let boost_active_at_frame_start = p.badeline_boost_active;
-    try_begin_badeline_boost(p, map);
+    if let Some(trigger) = boost_trigger {
+        try_begin_badeline_boost(p, map, trigger);
+    }
     if boost_active_at_frame_start && p.badeline_boost_active {
         // `BadelineBoost.Update` (`BadelineBoost.cs:342-368`): `if (holding != null)
         // holding.Speed = Vector2.Zero;` then `base.Update()` runs the BoostRoutine coroutine.
@@ -13841,42 +13848,66 @@ fn bounce_truncated(p: &mut PlayerSnapshot, map: &Map, from_y: f32) {
     p.launched = false;
 }
 
-fn try_begin_badeline_boost(p: &mut PlayerSnapshot, map: &mut Map) -> bool {
+/// A `BadelineBoost` whose `PlayerCollider` overlapped the player during this frame's
+/// `Player.Update` poll (`Player.cs:1898-1914`). The collision is latched at the poll point; the
+/// `OnPlayer` -> `BoostRoutine` side effects still land later in the frame, in
+/// `BadelineBoost.Update` (Depth -1000000, after wind and every other entity).
+#[derive(Clone, Copy)]
+struct BadelineBoostTrigger {
+    entity_origin: Vec2,
+    current_position: Vec2,
+    node_count: usize,
+}
+
+fn detect_badeline_boost_trigger(
+    p: &PlayerSnapshot,
+    map: &Map,
+) -> Option<BadelineBoostTrigger> {
     if !player_in_control(p.state) {
-        return false;
+        return None;
     }
     // `BadelineBoost` adds a plain `PlayerCollider(OnPlayer)` with no custom
     // collider; `Player.Update` polls every `PlayerCollider` with the live
     // player hurtbox (Player.cs:1898-1909), so the 16 px circle tests against
-    // the 8x9 hurtbox rather than the 8x11 hitbox.
+    // the 8x9 hurtbox rather than the 8x11 hitbox. The hurtbox sampled here is the one at the
+    // poll point (after `Player.Update`'s own movement, before wind and post-player entities).
     let player_box = current_player_hurt_rect(p);
-    let Some((entity_origin, current_position, node_count)) =
-        map.entities.iter().find_map(|entity| {
-            if entity.kind != EntityKind::BadelineBoost {
+    map.entities.iter().find_map(|entity| {
+        if entity.kind != EntityKind::BadelineBoost {
+            return None;
+        }
+        let origin = Vec2::new(
+            entity.bounds.x + entity.bounds.width * 0.5,
+            entity.bounds.y + entity.bounds.height * 0.5,
+        );
+        let current = if p.badeline_boost_stage > 0 && p.badeline_boost_entity_origin == origin {
+            if !p.badeline_boost_collidable {
                 return None;
             }
-            let origin = Vec2::new(
-                entity.bounds.x + entity.bounds.width * 0.5,
-                entity.bounds.y + entity.bounds.height * 0.5,
-            );
-            let current = if p.badeline_boost_stage > 0 && p.badeline_boost_entity_origin == origin
-            {
-                if !p.badeline_boost_collidable {
-                    return None;
-                }
-                p.badeline_boost_current_position
-            } else {
-                origin
-            };
-            circle_rect_intersects(current, entity.bounds.width * 0.5, player_box).then_some((
-                origin,
-                current,
-                entity.nodes.len(),
-            ))
-        })
-    else {
-        return false;
-    };
+            p.badeline_boost_current_position
+        } else {
+            origin
+        };
+        circle_rect_intersects(current, entity.bounds.width * 0.5, player_box).then_some(
+            BadelineBoostTrigger {
+                entity_origin: origin,
+                current_position: current,
+                node_count: entity.nodes.len(),
+            },
+        )
+    })
+}
+
+fn try_begin_badeline_boost(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    trigger: BadelineBoostTrigger,
+) -> bool {
+    let BadelineBoostTrigger {
+        entity_origin,
+        current_position,
+        node_count,
+    } = trigger;
     if p.badeline_boost_stage == 0 || p.badeline_boost_entity_origin != entity_origin {
         p.badeline_boost_entity_origin = entity_origin;
         p.badeline_boost_current_position = current_position;
