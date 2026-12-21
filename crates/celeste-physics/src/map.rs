@@ -335,6 +335,20 @@ pub struct Map {
     /// `FloatySpaceBlock`'s constructor draws its `sineWave` from (`FloatySpaceBlock.cs:50-57`).
     #[serde(default)]
     pub load_seed: i32,
+    /// `Session.Area.ID` of the chapter this map belongs to. Not stored in the
+    /// `.bin`; the fidelity harness fills it from the trace segment's `sid`.
+    /// `Level.LoadLevel` picks area-specific entity subclasses from it -
+    /// notably `StarTrackSpinner` / `StarRotateSpinner` in area 10, whose
+    /// constructors draw one `Calc.Random` sample each (`StarTrackSpinner.cs:22`,
+    /// `StarRotateSpinner.cs:16`).
+    #[serde(default)]
+    pub area_id: i32,
+    /// Room name (`e-07`, `d-05`, ...). `Level.LoadLevel` dispatches
+    /// `spinner` to `DustStaticSpinner` (1 constructor draw, no `randomSeed`)
+    /// in area 3 and in Summit's `d-*` rooms (`Level.cs:748-768`); all other
+    /// rooms construct `CrystalStaticSpinner` (2 draws).
+    #[serde(default)]
+    pub room_name: String,
     /// Room-local rectangles of the `windAttackTrigger` triggers (`WindAttackTrigger.cs`).
     /// `Trigger.Collider` is `Hitbox(data.Width, data.Height)` anchored at the trigger's
     /// position, so these are the raw map rectangles. The first one the player touches
@@ -421,6 +435,8 @@ impl Default for Map {
             tile_grid: vec![],
             entity_visuals: vec![],
             load_seed: 0,
+            area_id: 0,
+            room_name: String::new(),
             wind_attack_triggers: vec![],
             camera_offset: Vec2::default(),
             camera_triggers: vec![],
@@ -1800,11 +1816,14 @@ fn map_from_binary_inner(
     let y = attr_f32(level, "y", 0.0);
     let width = attr_f32(level, "width", 320.0);
     let height = attr_f32(level, "height", 180.0);
+    let raw_name = attr_text(level, "name").unwrap_or_default();
+    let room_name = raw_name.strip_prefix("lvl_").unwrap_or(raw_name).to_owned();
     let mut map = Map {
         bounds: level_room_bounds(x, y, width, height),
         // `Level.LoadLevel`'s `Calc.PushRandom(Session.LevelData.LoadSeed)` (`Level.cs:386`) is
         // what makes `FloatySpaceBlock`'s constructor draw reproducible (`FloatySpaceBlock.cs:52`).
         load_seed: crate::legacy_random::load_seed(&attr_text(level, "name").unwrap_or_default()),
+        room_name,
         transition_rooms: levels
             .children
             .iter()

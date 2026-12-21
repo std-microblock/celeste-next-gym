@@ -173,6 +173,8 @@ pub fn encode_map_fixture(fixture: &CelesteMapFixture) -> Result<Vec<u8>, MapFix
                 entities: room.entities.iter().map(entity).collect(),
                 source_package: Some(fixture.package.clone()),
                 load_seed: crate::legacy_random::load_seed(&room.name),
+                area_id: 0,
+                room_name: room.name.clone(),
                 wind_attack_triggers: vec![],
                 camera_offset: Vec2::default(),
                 camera_triggers: vec![],

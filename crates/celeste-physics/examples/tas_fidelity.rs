@@ -211,6 +211,11 @@ struct Record {
     time_rate: Option<f64>,
     #[serde(rename = "in")]
     input: InputRec,
+    /// Raw TAS action bitmask (`Actions` in StudioCommunication/Actions.cs).
+    /// Bit 10 is `Start`; the row after a `Start` press can be a paused frame
+    /// (`Scene.Paused == true`) whose `Scene.TimeActive` does not advance.
+    #[serde(default)]
+    a: i64,
     scene: String,
     sid: Option<String>,
     mode: Option<i64>,
@@ -315,6 +320,13 @@ struct Frame {
     /// chapter session restarted between two segments of the same chapter.
     deaths: Option<i64>,
     level_time: Option<i64>,
+    /// `Monocle.Scene.TimeActive` at the end of this engine frame, reconstructed
+    /// from the continuous trace: `Scene.BeforeUpdate` adds `Engine.DeltaTime`
+    /// on every engine frame that is not frozen and not paused (`Scene.cs:63-70`,
+    /// `Engine.cs:266-274`). `TimeActive` survives room transitions and deaths
+    /// inside a chapter (same `Level` scene) and resets when `LevelLoader`
+    /// creates a new `Level` (`LevelLoader.cs:26`).
+    scene_time_active: Option<f32>,
 }
 
 /// The subset of `Celeste.Player` fields `tas_fidelity` diffs.
@@ -1095,6 +1107,22 @@ fn area_file_name(sid: &str, mode: i64) -> Option<String> {
     Some(format!("{id}{letter}-{name}.bin"))
 }
 
+/// `Session.Area.ID` from a chapter SID (`Celeste/6-Reflection` -> 6,
+/// `Celeste/LostLevels` -> 10). `Level.LoadLevel` selects area-specific
+/// entity subclasses with it (`Level.cs:720-768`), which changes how many
+/// `Calc.Random` samples their constructors consume.
+fn area_id_from_sid(sid: &str) -> i32 {
+    let name = sid.rsplit('/').next().unwrap_or(sid);
+    if name == "LostLevels" {
+        return 10;
+    }
+    name.chars()
+        .next()
+        .and_then(|c| c.to_digit(10))
+        .map(|d| d as i32)
+        .unwrap_or(0)
+}
+
 #[derive(Default)]
 struct MapCache {
     bytes: HashMap<PathBuf, Option<Vec<u8>>>,
@@ -1149,7 +1177,9 @@ impl MapCache {
         let key = format!("{}#{room}", path.display());
         if !self.decoded.contains_key(&key) {
             match decode_map_room_mode(bytes, Some(room), mode) {
-                Ok(map) => {
+                Ok(mut map) => {
+                    map.area_id = area_id_from_sid(sid);
+                    map.room_name = room.to_owned();
                     self.decoded.insert(key.clone(), map);
                 }
                 Err(error) => {
@@ -1753,6 +1783,9 @@ fn replay(
             .unavailable
             .push("freeze_timer: the trace row has no `Engine.FreezeTimer`".to_owned());
     }
+    if let Some(scene_time_active) = anchor.scene_time_active {
+        snapshot.scene_time_active = scene_time_active;
+    }
     match anchor.inventory.as_ref().and_then(|inv| inv.dream_dash) {
         Some(dream_dash) => snapshot.can_dream_dash = dream_dash,
         None => outcome
@@ -1954,6 +1987,7 @@ fn replay(
     if anchor.do_not_load.is_some() {
         simulator.set_do_not_load(anchor_do_not_load_ids.clone());
     }
+    simulator.prime_spinner_offsets(&anchor_do_not_load_ids);
     // `Session.DoNotLoad` is not the same instant as `LockBlock.Collidable = false`.
     // `LockBlock.UnlockRoutine` (`LockBlock.cs:96-128`) adds the id after its
     // `yield return 1.2f` while the key's `UseRoutine` is still running, then
@@ -2240,6 +2274,12 @@ fn replay(
             && simulator.snapshot().state != PlayerState::TempleFall
         {
             simulator.force_cutscene_state(PlayerState::TempleFall);
+        }
+        // Hand the source's pre-frame `Scene.TimeActive` in before stepping;
+        // `Simulator::step` adds this frame's `Engine.DeltaTime` through the
+        // normal path, reproducing the post-frame value stored on this row.
+        if let Some(scene_time_active) = segment.frames[index - 1].scene_time_active {
+            simulator.set_scene_time_active(scene_time_active);
         }
         let step_outcome = simulator.step(input).map(|_| ());
         if step_outcome.is_ok() {
@@ -3097,6 +3137,19 @@ fn run() -> Result<(), String> {
     let mut processed = 0usize;
     let mut probe_budget = args.probe_remainder;
     let mut line = String::new();
+    // Continuous reconstruction of `Monocle.Scene.TimeActive` (Scene.cs:63-70).
+    // The v7 trace does not export it, but it is a pure function of the row
+    // clocks: a fresh `Level` scene starts at zero and the first traced Level
+    // row adds that row's `Engine.DeltaTime`; afterwards `TimeActive` advances
+    // on every row whose previous `Engine.FreezeTimer` was zero and which is
+    // not the paused frame after a TAS `Start` press. `Level.LoadLevel` keeps
+    // the same scene through room transitions and deaths, so only entering a
+    // `Level` from another scene resets it.
+    let mut trace_time_active: f32 = 0.0;
+    let mut trace_prev_was_level = false;
+    let mut trace_prev_freeze_timer: f64 = 0.0;
+    let mut trace_prev_start = false;
+    let mut trace_prev_timer: Option<f64> = None;
 
     loop {
         line.clear();
@@ -3130,6 +3183,32 @@ fn run() -> Result<(), String> {
         } else {
             None
         };
+
+        let record_timer = record
+            .p
+            .as_ref()
+            .and_then(|fields| float_field(fields, "StrawberryCollectResetTimer"));
+        let mut record_time_active: Option<f32> = None;
+        if record.scene == "Level" {
+            let dt = record.dt as f32;
+            if !trace_prev_was_level {
+                // `LevelLoader` assigns the new `Level` scene during the
+                // loader's Update; its first own engine frame (this row) runs
+                // `Scene.BeforeUpdate` once.
+                trace_time_active = dt;
+            } else {
+                let stalled = trace_prev_timer.is_some() && trace_prev_timer == record_timer;
+                let paused_row = trace_prev_start && stalled;
+                if trace_prev_freeze_timer <= 0.0 && !paused_row {
+                    trace_time_active += dt;
+                }
+            }
+            record_time_active = Some(trace_time_active);
+        }
+        trace_prev_was_level = record.scene == "Level";
+        trace_prev_freeze_timer = record.freeze_timer.unwrap_or(0.0);
+        trace_prev_start = record.scene == "Level" && (record.a & (1 << 10)) != 0;
+        trace_prev_timer = record_timer;
 
         let matches_current = match (&current, &key) {
             (Some(segment), Some((sid, mode, room))) => {
@@ -3180,10 +3259,7 @@ fn run() -> Result<(), String> {
         };
         totals.level_records += 1;
 
-        let timer = record
-            .p
-            .as_ref()
-            .and_then(|fields| float_field(fields, "StrawberryCollectResetTimer"));
+        let timer = record_timer;
 
         if current.is_none() {
             let previous_timer = previous_level_row
@@ -3239,6 +3315,7 @@ fn run() -> Result<(), String> {
             shake: record.shake,
             deaths: record.deaths,
             level_time: record.level_time,
+            scene_time_active: record_time_active,
         });
 
         if args.limit_segments.is_some_and(|limit| processed >= limit) {

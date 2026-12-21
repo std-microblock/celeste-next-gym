@@ -808,6 +808,53 @@ impl Simulator {
         }
     }
 
+    /// Replace the portable `Scene.TimeActive` clock. `tas_fidelity` reconstructs
+    /// the source's `Scene.TimeActive` from the continuous trace (`Scene.cs:63-70`:
+    /// every engine frame that is not paused or frozen adds `Engine.DeltaTime`)
+    /// and hands the pre-frame value in before replaying each row.
+    pub fn set_scene_time_active(&mut self, value: f32) {
+        self.snapshot.scene_time_active = value;
+    }
+
+    /// Recompute every spinner's constructor `offset` from the room's
+    /// `LoadSeed`, skipping entities the session's `DoNotLoad` list removed
+    /// before this room visit (`Level.cs:468-475`). `Simulator::new` runs
+    /// before the harness knows the anchor row's `Session.DoNotLoad`, so the
+    /// fidelity gate calls this right after restoring that session state.
+    pub fn prime_spinner_offsets(&mut self, skipped_ids: &[i32]) {
+        let mut random = crate::legacy_random::LegacyRandom::new(self.runtime_map.load_seed);
+        let mut spinner_index = 0usize;
+        for entity_index in 0..self.runtime_map.entities.len() {
+            let id = self
+                .runtime_map
+                .entity_ids
+                .get(entity_index)
+                .copied()
+                .unwrap_or(-1);
+            if id >= 0 && skipped_ids.contains(&id) {
+                continue;
+            }
+            if self.runtime_map.entities[entity_index].kind == EntityKind::CrystalStaticSpinner {
+                let offset = random.next_double() as f32;
+                if let Some(state) = self.snapshot.spinners.get_mut(spinner_index) {
+                    state.offset = offset;
+                }
+                spinner_index += 1;
+                let total =
+                    entity_construction_draws(&self.runtime_map.entities[entity_index], &self.runtime_map);
+                for _ in 1..total {
+                    random.next_double();
+                }
+            } else {
+                consume_entity_construction_draws(
+                    &mut random,
+                    &self.runtime_map.entities[entity_index],
+                    &self.runtime_map,
+                );
+            }
+        }
+    }
+
     /// Emulate a `StateMachine.State = wanted` assignment made outside
     /// `Player.Update`: a cutscene entity's `OnBegin` (`player.StateMachine.State
     /// = 11; Locked = true`, e.g. `CS03_OshiroHallway2.cs:34-35`) on the frame
@@ -2761,7 +2808,7 @@ fn initialize_floaty_blocks(map: &mut Map) -> Vec<FloatyBlockGroup> {
                 random.next_float_max(std::f32::consts::PI * 2.0)
             });
         } else {
-            for _ in 0..entity_construction_draws(entity) {
+            for _ in 0..entity_construction_draws(entity, map) {
                 random.next_double();
             }
         }
@@ -2826,23 +2873,39 @@ fn initialize_floaty_blocks(map: &mut Map) -> Vec<FloatyBlockGroup> {
 /// (`Level.cs:386`/`:1386`), so the sprites and autotiling that draw there - `JumpthruPlatform.Awake`
 /// (`JumpthruPlatform.cs:76-77`), `CrystalStaticSpinner.CreateSprites` (`CrystalStaticSpinner.cs:287`,
 /// which re-seeds from the value the constructor already stored) - never touch the level's stream.
-fn entity_construction_draws(entity: &crate::Entity) -> u32 {
+fn entity_construction_draws(entity: &crate::Entity, map: &Map) -> u32 {
     match entity.name.as_str() {
         // `CrystalStaticSpinner`'s field initialiser draws `offset = Calc.Random.NextFloat()`
         // (`CrystalStaticSpinner.cs:139`) and its constructor ends with
         // `randomSeed = Calc.Random.Next()` (`:168`): two draws. `CreateSprites` only
         // *re-seeds* from that value and runs from `Awake` (`:191-194`), so it consumes
-        // nothing here.
-        "spinner" | "VivHelper/CustomSpinner" | "FrostHelper/IceSpinner" => 2,
+        // nothing here. `DustStaticSpinner` (`DustStaticSpinner.cs:16`) has only the
+        // field initialiser (one draw) and no `randomSeed`; `Level.cs:750` selects it in
+        // area 3 and in Summit's `d-*` rooms.
+        "spinner" | "VivHelper/CustomSpinner" | "FrostHelper/IceSpinner" => {
+            if map.area_id == 3 || (map.area_id == 7 && map.room_name.starts_with("d-")) {
+                1
+            } else {
+                2
+            }
+        }
+        // Area 10 (Farewell) constructs `StarTrackSpinner` / `StarRotateSpinner`
+        // (`Level.cs:720-747`), whose constructors draw `colorID = Calc.Random.Choose(0,1,2)`
+        // (`StarTrackSpinner.cs:22`, `StarRotateSpinner.cs:16`). The Blade/Dust variants
+        // used in every other area draw nothing.
+        "trackSpinner" | "rotateSpinner" => u32::from(map.area_id == 10),
         // `Lightning.toggleOffset = Calc.Random.NextFloat()` is a field initialiser (`:36`).
         "lightning" => 1,
         // `FloatingDebris`'s texture pick and rotation speed are field initialisers
-        // (`FloatingDebris.cs:29`, `:33`).
-        "floatingDebris" => 2,
+        // (`FloatingDebris.cs:29`, `:33`) and its constructor's `sine.Randomize()`
+        // (`FloatingDebris.cs:35`) is a third draw.
+        "floatingDebris" => 3,
         // `DreamBlock`'s two wobble phases are field initialisers (`DreamBlock.cs:54`, `:56`).
         "dreamBlock" => 2,
-        // `SwapBlock.timer = Calc.Random.NextFloat()` (`SwapBlock.cs:33`).
-        "swapBlock" => 1,
+        // `SwapBlock`'s constructor draws nothing: `SwapBlock.cs:33` is the nested
+        // `PathRenderer` constructor, and `SwapBlock.Awake` creates the renderer only
+        // after `Calc.PopRandom` (`SwapBlock.cs:150-154`, `Level.cs:386-1386`).
+        "swapBlock" => 0,
         // `Cloud.timer = Calc.Random.NextFloat() * 4f` (`Cloud.cs:45`).
         "cloud" => 1,
         // `Bumper`'s `Randomize()` draws its `SineWave` phase (`Bumper.cs:135` is the ambient
@@ -2854,6 +2917,15 @@ fn entity_construction_draws(entity: &crate::Entity) -> u32 {
         // `Refill`'s constructor calls `sine.Randomize()` (`Refill.cs:93-94`) on its
         // `new SineWave(0.6f)`. `FlyFeather` does the same in its constructor (`:60`).
         "refill" | "infiniteStar" | "flyFeather" => 1,
+        // `CrushBlock`'s constructor draws `Calc.Random.Choose(1, 2)` once for every
+        // interior edge tile of its `idle` border: `2 * (num - 1) + 2 * (num2 - 1)`
+        // with `num = (int)(Width/8f) - 1`, `num2 = (int)(Height/8f) - 1`
+        // (`CrushBlock.cs:125-140`).
+        "crushBlock" => {
+            let columns = ((entity.bounds.width / 8.0) as i32 - 1).max(1);
+            let rows = ((entity.bounds.height / 8.0) as i32 - 1).max(1);
+            (2 * (columns - 1) + 2 * (rows - 1)) as u32
+        }
         // `BounceBlock`'s constructor calls `BuildSprite` twice (`BounceBlock.cs:188-195`).
         // Each pass draws one `Calc.Random.Next(...)` for every interior column of every
         // cell row, plus one for every interior row of every cell column (`:206-223`):
@@ -3264,6 +3336,7 @@ fn initialize_spinners(p: &mut PlayerSnapshot, map: &mut Map) {
             (entity.kind == EntityKind::CrystalStaticSpinner).then_some(index)
         })
         .collect();
+    let offsets = spinner_constructor_offsets(map);
     p.spinners.truncate(spinner_indices.len());
     for (spinner_index, entity_index) in spinner_indices.into_iter().enumerate() {
         if spinner_index == p.spinners.len() {
@@ -3273,16 +3346,47 @@ fn initialize_spinners(p: &mut PlayerSnapshot, map: &mut Map) {
                     bounds.x + bounds.width * 0.5,
                     bounds.y + bounds.height * 0.5,
                 ),
-                // The real value is a random float in [0, 1). Persisting it in
-                // the snapshot makes split simulation deterministic; this
-                // map-order seed is used only for a fresh portable snapshot.
-                offset: ((spinner_index as f32 + 1.0) * 0.618_034).fract(),
+                // `CrystalStaticSpinner`'s field initialiser draws
+                // `offset = Calc.Random.NextFloat()` from the level build's
+                // `System.Random(LoadSeed)` stream (`CrystalStaticSpinner.cs:139`,
+                // `Level.cs:386-1386`). It is reproduced from the map alone.
+                offset: offsets
+                    .get(spinner_index)
+                    .copied()
+                    .unwrap_or_else(|| ((spinner_index as f32 + 1.0) * 0.618_034).fract()),
                 visible: false,
                 collidable: true,
             });
         }
         sync_spinner_entity(&mut map.entities[entity_index], &p.spinners[spinner_index]);
     }
+}
+
+/// `offset = Calc.Random.NextFloat()` of every `CrystalStaticSpinner` in
+/// `map.entities` order, replayed from `Level.LoadLevel`'s
+/// `Calc.PushRandom(Session.LevelData.LoadSeed)` stream (`Level.cs:386-1386`).
+/// Each spinner's constructor consumes its `offset` draw and, for the
+/// `CrystalStaticSpinner` variant, one more for `randomSeed = Calc.Random.Next()`
+/// (`CrystalStaticSpinner.cs:139,168`); every earlier entity consumes the
+/// draws of its own constructor ([`entity_construction_draws`]).
+fn spinner_constructor_offsets(map: &Map) -> Vec<f32> {
+    let mut random = crate::legacy_random::LegacyRandom::new(map.load_seed);
+    let mut offsets = Vec::new();
+    for entity in &map.entities {
+        if entity.kind == EntityKind::CrystalStaticSpinner {
+            // The field initialiser runs before `Entity(position)`, so it is the
+            // first draw of the constructor for both variants. The map decoder
+            // uses this kind for `CrystalStaticSpinner` in every area we replay.
+            offsets.push(random.next_double() as f32);
+            let total = entity_construction_draws(entity, map);
+            for _ in 1..total {
+                random.next_double();
+            }
+        } else {
+            consume_entity_construction_draws(&mut random, entity, map);
+        }
+    }
+    offsets
 }
 
 fn sync_spinner_entity(entity: &mut crate::Entity, state: &crate::SpinnerSnapshot) {
@@ -3323,7 +3427,7 @@ fn constructor_phase_samples(map: &Map, kind: EntityKind) -> Vec<f32> {
             let value = sample * std::f32::consts::TAU * 2.0;
             phases.push((value + modulus) % modulus);
         } else {
-            consume_entity_construction_draws(&mut random, entity);
+            consume_entity_construction_draws(&mut random, entity, map);
         }
     }
     phases
@@ -3339,6 +3443,7 @@ fn bumper_constructor_phases(map: &Map) -> Vec<f32> {
 fn consume_entity_construction_draws(
     random: &mut crate::legacy_random::LegacyRandom,
     entity: &crate::Entity,
+    map: &Map,
 ) {
     match entity.name.as_str() {
         "tentacles" => {
@@ -3377,7 +3482,7 @@ fn consume_entity_construction_draws(
             }
         }
         _ => {
-            for _ in 0..entity_construction_draws(entity) {
+            for _ in 0..entity_construction_draws(entity, map) {
                 random.next_double();
             }
         }
@@ -4655,6 +4760,7 @@ fn supports_static_mover_platform(kind: EntityKind) -> bool {
     matches!(
         kind,
         EntityKind::CassetteBlock
+            | EntityKind::BounceBlock
             | EntityKind::FallingBlock
             | EntityKind::MoveBlock
             | EntityKind::SwapBlock
@@ -4774,6 +4880,7 @@ fn sync_all_platform_static_movers(
     let mut move_block_index = 0usize;
     let mut falling_block_index = 0usize;
     let mut cassette_block_index = 0usize;
+    let mut bounce_block_index = 0usize;
     for platform_index in 0..map.entities.len() {
         let kind = map.entities[platform_index].kind;
         let enabled = match kind {
@@ -4799,6 +4906,14 @@ fn sync_all_platform_static_movers(
                     .get(cassette_block_index)
                     .map_or(true, |state| state.collidable);
                 cassette_block_index += 1;
+                enabled
+            }
+            EntityKind::BounceBlock => {
+                let enabled = p
+                    .bounce_blocks
+                    .get(bounce_block_index)
+                    .map_or(true, |state| state.static_movers_enabled);
+                bounce_block_index += 1;
                 enabled
             }
             EntityKind::MovingSolid | EntityKind::ZipMover | EntityKind::FloatySpaceBlock => true,
@@ -6821,7 +6936,11 @@ fn bounce_block_exact_position(state: &crate::BounceBlockSnapshot) -> Vec2 {
     )
 }
 
-fn advance_bounce_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
+fn advance_bounce_blocks(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    attachments: &[Option<StaticMoverAttachment>],
+) {
     let block_indices: Vec<usize> = map
         .entities
         .iter()
@@ -7062,7 +7181,16 @@ fn advance_bounce_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
                 spike.bounds.y = -1_000_000.0;
             }
         }
+        // Every `Spikes`/`Spring` carrying a `StaticMover` whose `IsRiding`
+        // holds is claimed by the BounceBlock Solid (`Solid.Awake`,
+        // `Solid.cs:31-53`) and follows its exact `MoveH`/`MoveV` delta
+        // (`Solid.cs:168,213` -> `MoveStaticMovers`). The legacy single
+        // `attached_spike_index` above only covers the first side; sync all
+        // attached movers so a block with spikes on several sides (or a
+        // Spring) travels together and parks when broken.
+        let static_movers_enabled = state.static_movers_enabled;
         p.bounce_blocks[block_index] = state;
+        sync_platform_static_movers(map, attachments, entity_index, static_movers_enabled);
     }
 }
 
@@ -10082,7 +10210,7 @@ fn advance_post_player_entities(
     // `CoreModeToggle` has depth 2000 (`CoreModeToggle.cs:50`), so its own `Update` - the only
     // place its cooldown moves - runs after `Player.Update` in the same frame.
     advance_core_mode_toggles(p);
-    advance_bounce_blocks(p, map);
+        advance_bounce_blocks(p, map, attachments);
     // `CrushBlock` is a `Solid` (depth -9000): `EntityList.Update` runs in
     // descending depth, so its `AttackSequence` coroutine advances after
     // `Player.Update` in the same frame. A dash that triggers `Attack` during
@@ -10260,7 +10388,11 @@ fn step(
     if p.just_respawned && p.speed != Vec2::default() {
         p.just_respawned = false;
     }
-    p.scene_time_active += raw_delta_time;
+    // `Scene.BeforeUpdate` (`Scene.cs:63-70`) advances `TimeActive` by
+    // `Engine.DeltaTime` = `RawDeltaTime * TimeRate` (`Engine.cs:226-227`),
+    // not by the raw frame time. The two differ during slowdowns such as
+    // `HeartGem` (`HeartGem.cs:334`).
+    p.scene_time_active += p.frame_delta_time;
     advance_moving_solids(p, map, attachments);
     // `SinkingPlatform : JumpThru` sets `Depth = 1` (`SinkingPlatform.cs:15`), ahead of the
     // depth-0 Player, so its sink/rise step and rider carry happen before `Player.Update`.
