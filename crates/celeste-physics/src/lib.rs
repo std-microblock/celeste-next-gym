@@ -44,7 +44,8 @@ pub use sim::{
 };
 pub use types::{
     BounceBlockSnapshot, BumperSnapshot, CassetteBlockSnapshot, CassetteManagerSnapshot,
-    CloudSnapshot, CoreMode, CrushBlockSnapshot, DashBlockSnapshot, ExitBlockSnapshot,
+    CloudSnapshot, CoreMode, CrushBlockSnapshot, CrushReturnPoint, DashBlockSnapshot,
+    ExitBlockSnapshot,
     FallingBlockSnapshot, GliderSnapshot, HeartGemSnapshot, InputState, InvisibleBarrierSnapshot,
     KillboxSnapshot, LookoutSnapshot, MoveBlockSnapshot, PlayerSnapshot, PlayerState,
     RefillSnapshot, RisingLavaSnapshot, SandwichLavaSnapshot, SeekerSnapshot, SpinnerSnapshot,

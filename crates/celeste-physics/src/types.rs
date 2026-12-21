@@ -460,7 +460,17 @@ pub struct SpinnerSnapshot {
 /// `Player.OnCollideH`/`OnCollideV` run its ordinary stop. The decision comes
 /// from `CanActivate` (`CrushBlock.cs:284-303`), which reads `canActivate`,
 /// `crushDir`, the `axes` limits and the `giant`/`chillout` flags.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CrushReturnPoint {
+    /// `CrushBlock.MoveState.From` (`CrushBlock.cs:34-44`): the Solid's
+    /// `Position` when `Attack` pushed the waypoint.
+    pub from: Vec2,
+    /// `CrushBlock.MoveState.Direction`: the `crushDir` that produced it.
+    pub direction: Vec2,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CrushBlockSnapshot {
     /// `CrushBlock.canActivate` (`CrushBlock.cs:49,290,329,426`). Starts true;
@@ -468,12 +478,28 @@ pub struct CrushBlockSnapshot {
     /// the block is `chillout`.
     pub can_activate: bool,
     /// `CrushBlock.crushDir` (`CrushBlock.cs:51,290,328,562`). `Vector2.Zero`
-    /// while idle.
+    /// while idle or returning.
     pub crush_dir: Vec2,
-    /// Remaining `AttackSequence().yield return 0.4f` wind-up
-    /// (`CrushBlock.cs:423`). The crusher's own 240 px/s travel and its
-    /// return-to-start leg are deliberately not modelled; see `sim.rs`.
+    /// `AttackSequence().yield return 0.4f` wind-up wait timer
+    /// (`CrushBlock.cs:423`), counted down with `Monocle.Coroutine`'s
+    /// `waitTimer` semantics.
     pub wind_up_timer: f32,
+    /// Live Solid `Position` (integer top-left of the collider).
+    pub position: Vec2,
+    /// `Platform.movementCounter`: sub-pixel remainder of the crusher's travel.
+    pub remainder: Vec2,
+    /// `AttackSequence`'s local `speed` (px/s): approaches 240 while attacking
+    /// and 60 while returning.
+    pub speed: f32,
+    /// Which `yield` of `AttackSequence` the coroutine is parked on:
+    /// 0 idle/finished, 1 fresh `Replace` (first `MoveNext` pending),
+    /// 2 wind-up wait, 3 travel loop, 4 post-impact wait, 5 return loop body,
+    /// 6 waypoint wait, 7 removed (fell out of the room).
+    pub phase: u8,
+    /// Generic timer for phases 4 and 6.
+    pub phase_timer: f32,
+    /// `CrushBlock.returnStack` (`CrushBlock.cs:53,362-365,590-604`).
+    pub return_stack: Vec<CrushReturnPoint>,
 }
 
 impl Default for CrushBlockSnapshot {
@@ -483,6 +509,12 @@ impl Default for CrushBlockSnapshot {
             can_activate: true,
             crush_dir: Vec2::default(),
             wind_up_timer: 0.0,
+            position: Vec2::default(),
+            remainder: Vec2::default(),
+            speed: 0.0,
+            phase: 0,
+            phase_timer: 0.0,
+            return_stack: Vec::new(),
         }
     }
 }

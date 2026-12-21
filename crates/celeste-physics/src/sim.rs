@@ -3666,15 +3666,37 @@ fn on_dash_collide(
         EntityKind::CrushBlock => {
             let entity = &map.entities[entity_index];
             let index = kind_state_index(map, entity_index, EntityKind::CrushBlock)?;
-            let state = *p.crush_blocks.get(index)?;
+            let state = p.crush_blocks.get(index)?.clone();
             // `CrushBlock.OnDashed` (`CrushBlock.cs:274-282`) passes
             // `-direction` to both `CanActivate` and `Attack`.
             let towards_player = Vec2::new(-direction.x, -direction.y);
             if crush_block_can_activate(entity, &state, towards_player) {
+                let block_position = Vec2::new(entity.bounds.x, entity.bounds.y);
                 let state = &mut p.crush_blocks[index];
                 state.crush_dir = towards_player;
                 state.can_activate = false;
-                state.wind_up_timer = CRUSH_BLOCK_WIND_UP;
+                // `Attack` replaces `attackCoroutine`, clears the movement
+                // remainder and pushes a return waypoint unless the top of the
+                // stack already covers this direction (`CrushBlock.cs:324-367`).
+                state.phase = 1;
+                state.phase_timer = 0.0;
+                state.wind_up_timer = 0.0;
+                state.speed = 0.0;
+                state.remainder = Vec2::default();
+                let record = match state.return_stack.last() {
+                    Some(point) => {
+                        point.direction != towards_player
+                            && point.direction
+                                != Vec2::new(-towards_player.x, -towards_player.y)
+                    }
+                    None => true,
+                };
+                if record {
+                    state.return_stack.push(crate::CrushReturnPoint {
+                        from: block_position,
+                        direction: towards_player,
+                    });
+                }
                 return Some(DashCollision::Rebound);
             }
             Some(DashCollision::NormalCollision)
@@ -3879,6 +3901,27 @@ fn initialize_crush_and_dash_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
     while p.crush_blocks.len() < crush_blocks {
         p.crush_blocks.push(crate::CrushBlockSnapshot::default());
     }
+    // A fresh crushblock snapshot starts at the map entity's authored
+    // Position; a restored one keeps its live Solid bounds in sync.
+    let mut crush_index = 0usize;
+    for entity in &mut map.entities {
+        if entity.kind != EntityKind::CrushBlock {
+            continue;
+        }
+        let state = &mut p.crush_blocks[crush_index];
+        crush_index += 1;
+        if state.position == Vec2::default()
+            && (entity.bounds.x != 0.0 || entity.bounds.y != 0.0)
+        {
+            state.position = Vec2::new(entity.bounds.x, entity.bounds.y);
+        }
+        if state.phase == 7 {
+            park_entity(entity);
+        } else {
+            entity.bounds.x = state.position.x;
+            entity.bounds.y = state.position.y;
+        }
+    }
     let dash_blocks = map
         .entities
         .iter()
@@ -3909,29 +3952,491 @@ fn advance_crush_and_dash_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
     let frame_delta_time = p.frame_delta_time;
     let mut crush_index = 0usize;
     let mut dash_index = 0usize;
-    for entity in &mut map.entities {
-        match entity.kind {
+    let entity_count = map.entities.len();
+    for entity_pos in 0..entity_count {
+        let kind = map.entities[entity_pos].kind;
+        match kind {
             EntityKind::CrushBlock => {
                 let index = crush_index;
                 crush_index += 1;
-                let state = &mut p.crush_blocks[index];
-                if state.wind_up_timer > 0.0 {
-                    state.wind_up_timer = (state.wind_up_timer - frame_delta_time).max(0.0);
-                    // `AttackSequence`: `yield return 0.4f; if (!chillOut) {
-                    // canActivate = true; }` (`CrushBlock.cs:423-427`).
-                    if state.wind_up_timer <= 0.0 && entity.direction.y == 0.0 {
-                        state.can_activate = true;
+                let chill_out = map.entities[entity_pos].direction.y != 0.0;
+                let mut state = p.crush_blocks[index].clone();
+                if state.phase == 0 {
+                    continue;
+                }
+                if state.phase == 1 {
+                    // Fresh `Coroutine.Replace`: the first `MoveNext` runs on
+                    // the next Update and sets the 0.4 s wait timer.
+                    state.wind_up_timer = CRUSH_BLOCK_WIND_UP;
+                    state.phase = 2;
+                } else if state.phase == 2 {
+                    if state.wind_up_timer > 0.0 {
+                        // `Coroutine.Update` only decrements a positive
+                        // waitTimer; it does not resume until a later Update.
+                        state.wind_up_timer -= frame_delta_time;
+                    } else {
+                        if !chill_out {
+                            state.can_activate = true;
+                        }
+                        state.phase = 3;
+                        let flag =
+                            crush_block_travel_step(p, map, entity_pos, &mut state, chill_out);
+                        let top = map.entities[entity_pos].bounds.y;
+                        if top >= map.bounds.bottom() + 32.0 {
+                            state.phase = 7;
+                            park_entity(&mut map.entities[entity_pos]);
+                        } else if flag {
+                            state.crush_dir = Vec2::default();
+                            if chill_out {
+                                state.phase = 0;
+                            } else {
+                                state.phase = 4;
+                                state.phase_timer = 0.4;
+                            }
+                        }
+                    }
+                } else if state.phase == 3 {
+                    let flag = crush_block_travel_step(p, map, entity_pos, &mut state, chill_out);
+                    let top = map.entities[entity_pos].bounds.y;
+                    if top >= map.bounds.bottom() + 32.0 {
+                        state.phase = 7;
+                        park_entity(&mut map.entities[entity_pos]);
+                    } else if flag {
+                        state.crush_dir = Vec2::default();
+                        if chill_out {
+                            state.phase = 0;
+                        } else {
+                            state.phase = 4;
+                            state.phase_timer = 0.4;
+                        }
+                    }
+                } else if state.phase == 4 {
+                    if state.phase_timer > 0.0 {
+                        state.phase_timer -= frame_delta_time;
+                    } else {
+                        state.speed = 0.0;
+                        state.phase = if state.return_stack.is_empty() { 0 } else { 5 };
+                    }
+                } else if state.phase == 5 {
+                    let point = match state.return_stack.last().copied() {
+                        Some(point) => point,
+                        None => {
+                            state.phase = 0;
+                            p.crush_blocks[index] = state;
+                            continue;
+                        }
+                    };
+                    state.speed = approach(state.speed, 60.0, 160.0 * frame_delta_time);
+                    let return_amount = state.speed * frame_delta_time;
+                    if point.direction.x != 0.0 {
+                        crush_block_return_axis(
+                            p,
+                            map,
+                            entity_pos,
+                            &mut state,
+                            true,
+                            point.from.x,
+                            return_amount,
+                        );
+                    }
+                    if point.direction.y != 0.0 {
+                        crush_block_return_axis(
+                            p,
+                            map,
+                            entity_pos,
+                            &mut state,
+                            false,
+                            point.from.y,
+                            return_amount,
+                        );
+                    }
+                    let reached_x = point.direction.x == 0.0
+                        || state.position.x + state.remainder.x == point.from.x;
+                    let reached_y = point.direction.y == 0.0
+                        || state.position.y + state.remainder.y == point.from.y;
+                    if reached_x && reached_y {
+                        state.speed = 0.0;
+                        state.return_stack.pop();
+                        state.phase = 6;
+                        state.phase_timer = 0.2;
+                    }
+                } else if state.phase == 6 {
+                    if state.phase_timer > 0.0 {
+                        state.phase_timer -= frame_delta_time;
+                    } else if state.return_stack.is_empty() {
+                        state.phase = 0;
+                    } else {
+                        state.phase = 5;
                     }
                 }
+                p.crush_blocks[index] = state;
             }
             EntityKind::DashBlock => {
                 let index = dash_index;
                 dash_index += 1;
-                if p.dash_blocks[index].broken && solid_is_collidable(entity) {
-                    park_entity(entity);
+                if p.dash_blocks[index].broken && solid_is_collidable(&map.entities[entity_pos]) {
+                    park_entity(&mut map.entities[entity_pos]);
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// `CrushBlock.MoveHCheck`'s `MoveHCollideSolidsAndBounds` half
+/// (`CrushBlock.cs:616`, `Platform.cs:357-407`, `:431-467`). Advances the
+/// crusher's integer `Position` and `movementCounter` by `amount` (pixels this
+/// frame), stops at the first Solid/JumpThru pixel or the level bounds, and
+/// carries/pushes the player through `move_runtime_solid_exact`. Returns
+/// `true` when the movement was blocked.
+fn crush_block_move_h(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    entity_index: usize,
+    state: &mut crate::CrushBlockSnapshot,
+    amount: f32,
+) -> bool {
+    let dt = p.frame_delta_time;
+    let lift = if dt != 0.0 {
+        Vec2::new(amount / dt, 0.0)
+    } else {
+        Vec2::default()
+    };
+    state.remainder.x += amount;
+    let mut num = state.remainder.x.round_ties_even() as i32;
+    state.remainder.x -= num as f32;
+    if num == 0 {
+        return false;
+    }
+    let bounds = map.bounds;
+    let mut flag = false;
+    {
+        let entity = &map.entities[entity_index];
+        if entity.bounds.x + (num as f32) < bounds.x {
+            flag = true;
+            num = bounds.x as i32 - entity.bounds.x as i32;
+        } else if entity.bounds.right() + (num as f32) > bounds.right() {
+            flag = true;
+            num = bounds.right() as i32 - entity.bounds.right() as i32;
+        }
+    }
+    let env = solid_collision_env(map, entity_index);
+    let sign = num.signum();
+    let mut moved = 0i32;
+    let mut remaining = num;
+    let mut hit = false;
+    let start = map.entities[entity_index].bounds;
+    while remaining != 0 {
+        let probe = Rect::new(
+            start.x + (moved + sign) as f32,
+            start.y,
+            start.width,
+            start.height,
+        );
+        if env_solid_at(&env, probe, None) {
+            hit = true;
+            break;
+        }
+        moved += sign;
+        remaining -= sign;
+    }
+    if moved != 0 {
+        // `Solid.MoveHExact` (`Solid.cs:156-202`) before moving: a non-rider
+        // Player who is pressing and moving in the same direction as the
+        // solid and overlaps the solid's next-position rectangle shifted one
+        // pixel up gets `player.MoveV(1f)`.
+        let moving_sign = moved.signum() as f32;
+        let riding = player_riding_solid(p, start);
+        if !riding
+            && p.move_x != 0
+            && p.move_x.signum() as f32 == moving_sign
+            && p.speed.x != 0.0
+            && p.speed.x.signum() == moving_sign
+            && current_player_rect(p, p.pos.x, p.pos.y).intersects(Rect::new(
+                start.x + moved as f32,
+                start.y - 1.0,
+                start.width,
+                start.height,
+            ))
+        {
+            // `Actor.MoveV(float)` (`Actor.cs:151-205`): fractional
+            // `movementCounter` step followed by whole-pixel `MoveVExact`.
+            p.movement_remainder.y += 1.0;
+            let num = p.movement_remainder.y.round_ties_even() as i32;
+            if num != 0 {
+                p.movement_remainder.y -= num as f32;
+                move_v_exact(p, map, num);
+            }
+        }
+        let entity = &mut map.entities[entity_index];
+        move_runtime_solid_exact(p, &mut entity.bounds, &env, true, moved as f32, lift);
+        state.position.x += moved as f32;
+    }
+    hit || flag
+}
+
+/// `CrushBlock.MoveVCheck`'s `MoveVCollideSolidsAndBounds` half
+/// (`CrushBlock.cs:630`, `Platform.cs:409-429`, `:469-503`). `checkBottom` is
+/// false for crushers, and a downward move also stops on a `JumpThru`.
+fn crush_block_move_v(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    entity_index: usize,
+    state: &mut crate::CrushBlockSnapshot,
+    amount: f32,
+) -> bool {
+    let dt = p.frame_delta_time;
+    let lift = if dt != 0.0 {
+        Vec2::new(0.0, amount / dt)
+    } else {
+        Vec2::default()
+    };
+    state.remainder.y += amount;
+    let mut num = state.remainder.y.round_ties_even() as i32;
+    state.remainder.y -= num as f32;
+    if num == 0 {
+        return false;
+    }
+    let bounds = map.bounds;
+    let mut flag = false;
+    {
+        let entity = &map.entities[entity_index];
+        if entity.bounds.y + (num as f32) < bounds.y {
+            flag = true;
+            num = bounds.y as i32 - entity.bounds.y as i32;
+        }
+    }
+    let env = solid_collision_env(map, entity_index);
+    let sign = num.signum();
+    let mut moved = 0i32;
+    let mut remaining = num;
+    let mut hit = false;
+    let start = map.entities[entity_index].bounds;
+    while remaining != 0 {
+        let probe = Rect::new(
+            start.x,
+            start.y + (moved + sign) as f32,
+            start.width,
+            start.height,
+        );
+        if env_solid_at(&env, probe, None) {
+            hit = true;
+            break;
+        }
+        if sign > 0 && env_jump_thru_at(&env, probe, start.bottom() + moved as f32) {
+            hit = true;
+            break;
+        }
+        moved += sign;
+        remaining -= sign;
+    }
+    if moved != 0 {
+        let entity = &mut map.entities[entity_index];
+        move_runtime_solid_exact(p, &mut entity.bounds, &env, false, moved as f32, lift);
+        state.position.y += moved as f32;
+    }
+    hit || flag
+}
+
+/// `CrushBlock.MoveHCheck` (`CrushBlock.cs:616-628`): block + 4x2 corner
+/// nudge. Mutates the entity bounds through the same helpers.
+fn crush_block_move_h_check(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    entity_index: usize,
+    state: &mut crate::CrushBlockSnapshot,
+    amount: f32,
+) -> bool {
+    let dt = p.frame_delta_time;
+    if !crush_block_move_h(p, map, entity_index, state, amount) {
+        return false;
+    }
+    let bounds = map.bounds;
+    let entity = &map.entities[entity_index];
+    if amount < 0.0 && entity.bounds.x <= bounds.x {
+        return true;
+    }
+    if amount > 0.0 && entity.bounds.right() >= bounds.right() {
+        return true;
+    }
+    let env = solid_collision_env(map, entity_index);
+    for i in 1..=4 {
+        for num in [1i32, -1] {
+            let vector = Vec2::new(amount.signum(), (i * num) as f32);
+            let shifted = {
+                let e = &map.entities[entity_index];
+                Rect::new(
+                    e.bounds.x + vector.x,
+                    e.bounds.y + vector.y,
+                    e.bounds.width,
+                    e.bounds.height,
+                )
+            };
+            if !env_solid_at(&env, shifted, None) {
+                let entity = &mut map.entities[entity_index];
+                move_runtime_solid_exact(
+                    p,
+                    &mut entity.bounds,
+                    &env,
+                    false,
+                    vector.y,
+                    Vec2::new(0.0, vector.y / dt),
+                );
+                state.position.y += vector.y;
+                move_runtime_solid_exact(
+                    p,
+                    &mut entity.bounds,
+                    &env,
+                    true,
+                    vector.x,
+                    Vec2::new(vector.x / dt, 0.0),
+                );
+                state.position.x += vector.x;
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// `CrushBlock.MoveVCheck` (`CrushBlock.cs:630-651`): block + 4x2 corner
+/// nudge.
+fn crush_block_move_v_check(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    entity_index: usize,
+    state: &mut crate::CrushBlockSnapshot,
+    amount: f32,
+) -> bool {
+    let dt = p.frame_delta_time;
+    if !crush_block_move_v(p, map, entity_index, state, amount) {
+        return false;
+    }
+    let bounds = map.bounds;
+    let entity = &map.entities[entity_index];
+    if amount < 0.0 && entity.bounds.y <= bounds.y {
+        return true;
+    }
+    let env = solid_collision_env(map, entity_index);
+    for i in 1..=4 {
+        for num in [1i32, -1] {
+            let vector = Vec2::new((i * num) as f32, amount.signum());
+            let shifted = {
+                let e = &map.entities[entity_index];
+                Rect::new(
+                    e.bounds.x + vector.x,
+                    e.bounds.y + vector.y,
+                    e.bounds.width,
+                    e.bounds.height,
+                )
+            };
+            if !env_solid_at(&env, shifted, None) {
+                let entity = &mut map.entities[entity_index];
+                move_runtime_solid_exact(
+                    p,
+                    &mut entity.bounds,
+                    &env,
+                    true,
+                    vector.x,
+                    Vec2::new(vector.x / dt, 0.0),
+                );
+                state.position.x += vector.x;
+                move_runtime_solid_exact(
+                    p,
+                    &mut entity.bounds,
+                    &env,
+                    false,
+                    vector.y,
+                    Vec2::new(0.0, vector.y / dt),
+                );
+                state.position.y += vector.y;
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// One frame of `CrushBlock.AttackSequence`'s travel loop
+/// (`CrushBlock.cs:428-494`). Returns `true` when `flag` broke the loop.
+fn crush_block_travel_step(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    entity_index: usize,
+    state: &mut crate::CrushBlockSnapshot,
+    chill_out: bool,
+) -> bool {
+    let dt = p.frame_delta_time;
+    let dir = state.crush_dir;
+    let pace = if chill_out && state.phase_timer != 0.0 {
+        0.25
+    } else {
+        1.0
+    };
+    let target_speed = if chill_out && state.phase_timer != 0.0 {
+        24.0
+    } else {
+        240.0
+    };
+    state.speed = approach(state.speed, target_speed, 500.0 * dt * pace);
+    let amount = state.speed * dt;
+    if dir.x != 0.0 {
+        crush_block_move_h_check(p, map, entity_index, state, amount * dir.x)
+    } else {
+        crush_block_move_v_check(p, map, entity_index, state, amount * dir.y)
+    }
+}
+
+/// `CrushBlock.AttackSequence`'s return leg for one axis
+/// (`CrushBlock.cs:600-603`): `MoveTowardsX/Y(From, speed * dt)`, which
+/// runs `Actor.MoveTowards*` -> `Solid.MoveHExact/MoveVExact` without any
+/// collision check.
+fn crush_block_return_axis(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    entity_index: usize,
+    state: &mut crate::CrushBlockSnapshot,
+    horizontal: bool,
+    target: f32,
+    max_amount: f32,
+) {
+    let exact = if horizontal {
+        state.position.x + state.remainder.x
+    } else {
+        state.position.y + state.remainder.y
+    };
+    let to = approach(exact, target, max_amount);
+    let delta = to - exact;
+    if horizontal {
+        state.remainder.x += delta;
+    } else {
+        state.remainder.y += delta;
+    }
+    let num = if horizontal {
+        state.remainder.x.round_ties_even() as i32
+    } else {
+        state.remainder.y.round_ties_even() as i32
+    };
+    if num != 0 {
+        if horizontal {
+            state.remainder.x -= num as f32;
+        } else {
+            state.remainder.y -= num as f32;
+        }
+        let env = solid_collision_env(map, entity_index);
+        let entity = &mut map.entities[entity_index];
+        move_runtime_solid_exact(
+            p,
+            &mut entity.bounds,
+            &env,
+            horizontal,
+            num as f32,
+            Vec2::default(),
+        );
+        if horizontal {
+            state.position.x += num as f32;
+        } else {
+            state.position.y += num as f32;
         }
     }
 }
@@ -8893,6 +9398,12 @@ fn advance_post_player_entities(
     // place its cooldown moves - runs after `Player.Update` in the same frame.
     advance_core_mode_toggles(p);
     advance_bounce_blocks(p, map);
+    // `CrushBlock` is a `Solid` (depth -9000): `EntityList.Update` runs in
+    // descending depth, so its `AttackSequence` coroutine advances after
+    // `Player.Update` in the same frame. A dash that triggers `Attack` during
+    // `Player.Update` therefore gets its first `MoveNext` (the 0.4 s wind-up
+    // timer) later in that same frame.
+    advance_crush_and_dash_blocks(p, map);
     advance_move_blocks(p, map, input, attachments);
     advance_falling_blocks(p, map, attachments);
     advance_exit_blocks(p, map);
@@ -9072,7 +9583,6 @@ fn step(
     // Player on an ordinary frame. Its only active Update is therefore run
     // before either Player.Update or the transition coroutine moves Player.
     advance_invisible_barriers(p, map);
-    advance_crush_and_dash_blocks(p, map);
     // `TempleGate`'s depth is -9000 (`TempleGate.cs:67`), so its own `Update` - the alarms, the
     // `HoldingTheo` proximity toggle and the `drawHeight` animation - runs before `Player.Update`,
     // and a gate it opens this frame is already passable for this frame's movement.
@@ -14541,6 +15051,8 @@ fn load_transition_room(
     p.exit_blocks.clear();
     p.invisible_barriers.clear();
     p.killboxes.clear();
+    p.crush_blocks.clear();
+    p.dash_blocks.clear();
     // A held actor is a follower that vanilla LoadLevel omits from the new
     // room's EntityData loop. The portable map-order representation cannot yet
     // carry that persistent actor across rooms, so clear the stale index rather
@@ -14575,6 +15087,7 @@ fn load_transition_room(
     initialize_exit_blocks(p, map);
     initialize_invisible_barriers(p, map);
     initialize_killboxes(p, map);
+    initialize_crush_and_dash_blocks(p, map);
     // `FloatySpaceBlock`s are per-room state too: their group membership is built from the
     // destination room's own entity list and their phase restarts with the new room's `Awake`
     // (`FloatySpaceBlock.cs:65-105`, `:50-57`). Keeping the source room's groups would index the
