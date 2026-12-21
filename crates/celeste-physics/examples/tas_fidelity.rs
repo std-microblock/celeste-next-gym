@@ -2186,6 +2186,9 @@ fn replay(
     if anchor.do_not_load.is_some() {
         simulator.set_do_not_load(anchor_do_not_load_ids.clone());
     }
+    if let Some(session_keys) = anchor.do_not_load.as_ref() {
+        simulator.apply_condition_blocks(session_keys);
+    }
     simulator.prime_spinner_offsets(&anchor_do_not_load_ids);
     // `Session.DoNotLoad` is not the same instant as `LockBlock.Collidable = false`.
     // `LockBlock.UnlockRoutine` (`LockBlock.cs:96-128`) adds the id after its

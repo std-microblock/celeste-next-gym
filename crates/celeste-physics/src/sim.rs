@@ -474,6 +474,32 @@ impl Simulator {
         self.do_not_load = keys;
     }
 
+    /// `Level.LoadLevel` (`Level.cs:853-871`): a `conditionBlock` adds an
+    /// `ExitBlock` solid only when its condition holds. The default `Key` mode
+    /// is `Session.DoNotLoad.Contains(conditionID)` (`:863`), where
+    /// `conditionID` is a `"<Level>:<ID>"` key from another room. Call this
+    /// once the anchor's do-not-load set is known.
+    pub fn apply_condition_blocks(&mut self, session_keys: &[String]) {
+        let mut changed = false;
+        for entity in &mut self.runtime_map.entities {
+            if entity.kind != EntityKind::Unknown || !entity.name.starts_with("conditionBlock|") {
+                continue;
+            }
+            let mut parts = entity.name.split('|');
+            let _ = parts.next();
+            let mode = parts.next().unwrap_or("");
+            let condition_id = parts.next().unwrap_or("");
+            if mode == "Key" && session_keys.iter().any(|key| key == condition_id) {
+                entity.kind = EntityKind::ExitBlock;
+                changed = true;
+            }
+        }
+        if changed {
+            self.snapshot.exit_blocks.clear();
+            initialize_exit_blocks(&mut self.snapshot, &mut self.runtime_map);
+        }
+    }
+
     /// `Session.Inventory` (`PlayerInventory.cs:22-28`) is chapter/session state
     /// that the v7 trace exports on every Level row. `NoRefillTrigger`
     /// (`NoRefillTrigger.cs`) and `CS10_Gravestone`/`CS10_FinalRoom` can change

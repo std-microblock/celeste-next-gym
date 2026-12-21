@@ -2702,6 +2702,18 @@ fn map_from_binary_inner(
                 // default to one ball.
                 name: if kind == EntityKind::IceBall {
                     format!("fireBall:{}", attr_f32(el, "amount", 1.0) as i32)
+                } else if el.name == "conditionBlock" {
+                    // `Level.LoadLevel` (`Level.cs:853-871`) reads `condition`
+                    // (`Key`/`Button`/`Strawberry`) and `conditionID`
+                    // (`"Level:ID"`) and adds an `ExitBlock` only when the
+                    // condition holds. `Entity` has no string attribute slot, so
+                    // the two attributes travel in the name:
+                    // `conditionBlock|<condition>|<conditionID>`.
+                    format!(
+                        "conditionBlock|{}|{}",
+                        attr_text(el, "condition").unwrap_or("Key"),
+                        attr_text(el, "conditionID").unwrap_or("")
+                    )
                 } else {
                     el.name.clone()
                 },
