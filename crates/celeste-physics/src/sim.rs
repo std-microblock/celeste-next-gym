@@ -4496,7 +4496,7 @@ fn crush_block_move_h(
             num = bounds.right() as i32 - entity.bounds.right() as i32;
         }
     }
-    let env = solid_collision_env(map, entity_index);
+    let mut env = solid_collision_env(map, entity_index);
     let sign = num.signum();
     let mut moved = 0i32;
     let mut remaining = num;
@@ -4509,6 +4509,7 @@ fn crush_block_move_h(
             start.width,
             start.height,
         );
+        break_dash_blocks_overlapping_crusher(p, map, &mut env, entity_index, probe);
         if env_solid_at(&env, probe, None) {
             hit = true;
             break;
@@ -4560,7 +4561,7 @@ fn crush_block_move_v(
             num = bounds.y as i32 - entity.bounds.y as i32;
         }
     }
-    let env = solid_collision_env(map, entity_index);
+    let mut env = solid_collision_env(map, entity_index);
     let sign = num.signum();
     let mut moved = 0i32;
     let mut remaining = num;
@@ -4573,6 +4574,7 @@ fn crush_block_move_v(
             start.width,
             start.height,
         );
+        break_dash_blocks_overlapping_crusher(p, map, &mut env, entity_index, probe);
         if env_solid_at(&env, probe, None) {
             hit = true;
             break;
@@ -4590,6 +4592,51 @@ fn crush_block_move_v(
         state.position.y += moved as f32;
     }
     hit || flag
+}
+
+/// `Platform.MoveHExactCollideSolids` / `MoveVExactCollideSolids` with
+/// `thruDashBlocks: true` (`Platform.cs:444-452, 482-490`): before the
+/// per-pixel Solid probe, every `DashBlock` the crusher's next pixel overlaps
+/// is `Break(from, direction)`-ed. `DashBlock.Break` (`DashBlock.cs:80-122`)
+/// sets `Collidable = false`, queues `RemoveSelf` (whose `Removed` override
+/// starts `Celeste.Freeze(0.05f)` in the next frame's `BeforeUpdate`), and
+/// for a permanent block records it in `Session.DoNotLoad`.
+fn break_dash_blocks_overlapping_crusher(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    env: &mut SolidCollisionEnv,
+    crusher_index: usize,
+    probe: Rect,
+) {
+    let mut broke = false;
+    for index in 0..map.entities.len() {
+        if map.entities[index].kind != EntityKind::DashBlock {
+            continue;
+        }
+        if !solid_is_collidable(&map.entities[index])
+            || !map.entities[index].bounds.intersects(probe)
+        {
+            continue;
+        }
+        let Some(dash_index) =
+            kind_state_index(map, index, EntityKind::DashBlock)
+        else {
+            continue;
+        };
+        let Some(state) = p.dash_blocks.get_mut(dash_index) else {
+            continue;
+        };
+        if state.broken {
+            continue;
+        }
+        state.broken = true;
+        park_entity(&mut map.entities[index]);
+        p.pending_removed_freeze_timer = p.pending_removed_freeze_timer.max(0.05);
+        broke = true;
+    }
+    if broke {
+        *env = solid_collision_env(map, crusher_index);
+    }
 }
 
 /// `CrushBlock.MoveHCheck` (`CrushBlock.cs:616-628`): block + 4x2 corner
@@ -10956,13 +11003,13 @@ fn step(
     }
     let dash_events_called_before_state_change = p.dash_events_called;
     match p.state {
-        PlayerState::Normal => normal_update(p, input, map, was_on_ground),
+        PlayerState::Normal => normal_update(p, input, map, was_on_ground, room),
         PlayerState::Dash => dash_update(p, input, map, room),
-        PlayerState::Climb => climb_update(p, input, map, climb_hop_solid),
+        PlayerState::Climb => climb_update(p, input, map, climb_hop_solid, room),
         PlayerState::Swim => swim_update(p, input, map),
         PlayerState::Boost => boost_update(p, input, map),
         PlayerState::RedDash => red_dash_update(p, input, map, room),
-        PlayerState::HitSquash => hit_squash_update(p, input, map),
+        PlayerState::HitSquash => hit_squash_update(p, input, map, room),
         PlayerState::Pickup => pickup_update(p, input),
         PlayerState::Launch => launch_update(p, input, map),
         PlayerState::DreamDash => dream_dash_update(p),
@@ -11668,7 +11715,13 @@ fn update_wall_speed_retention(p: &mut PlayerSnapshot, map: &Map) {
     }
 }
 
-fn normal_update(p: &mut PlayerSnapshot, input: InputState, map: &Map, was_on_ground: bool) {
+fn normal_update(
+    p: &mut PlayerSnapshot,
+    input: InputState,
+    map: &Map,
+    was_on_ground: bool,
+    room: &RoomCoroutineState,
+) {
     let boost = lift_boost(p);
     if boost.y < 0.0 && was_on_ground && !p.on_ground && p.speed.y >= 0.0 {
         p.speed.y = boost.y;
@@ -12024,7 +12077,7 @@ fn normal_update(p: &mut PlayerSnapshot, input: InputState, map: &Map, was_on_gr
             } else {
                 // Player.cs:3817 / 3832: WallJump(-1) launches to the left when
                 // WallJumpCheck(1) found the wall on the right.
-                wall_jump(p, -jump_wall);
+                wall_jump(p, -jump_wall, map, room);
             }
         }
     }
@@ -12086,7 +12139,12 @@ fn begin_dash(
 /// The simulator previously only modelled the two super variants, so a climb
 /// jump or wall jump buffered during a dash never fired: no 130/170 launch and
 /// no 27.5 stamina cost.
-fn dash_jump(p: &mut PlayerSnapshot, input: InputState, map: &Map) -> bool {
+fn dash_jump(
+    p: &mut PlayerSnapshot,
+    input: InputState,
+    map: &Map,
+    room: &RoomCoroutineState,
+) -> bool {
     if !input.jump_pressed || !can_unduck(p, map) {
         return false;
     }
@@ -12127,7 +12185,7 @@ fn dash_jump(p: &mut PlayerSnapshot, input: InputState, map: &Map) -> bool {
         // ClimbJump, which charges 27.5 stamina (`Player.cs:2646-2651`).
         climb_jump(p, jump_wall);
     } else {
-        wall_jump(p, -jump_wall);
+        wall_jump(p, -jump_wall, map, room);
     }
     // Player.DashUpdate returns state 0 (`StNormal`) from every jump branch
     // (Player.cs:4396/4406/4411/4427/4439), and the setter only runs
@@ -12190,7 +12248,7 @@ fn dash_update(
     // blocking ClimbBlocker 3 px into it) or a plain WallJump (4415-4441).
     // Every branch returns 0, so `dash_jump` finishes with `enter_normal`,
     // which also applies NormalBegin's `maxFall = 160f` (Player.cs:3531-3534).
-    if dash_jump(p, input, map) {
+    if dash_jump(p, input, map, room) {
         return;
     }
     p.state_timer = (p.state_timer - p.frame_delta_time).max(0.0);
@@ -12559,6 +12617,44 @@ fn close_dash_onto_jump_thru(p: &mut PlayerSnapshot, map: &Map) {
     }
 }
 
+/// `Entity.CollideFirst<Solid>(at)` (`Monocle/Entity.cs:687`) for a probe
+/// position offset from the player's `Position`. Only `Solid` entities count:
+/// `Level.SolidTiles` is not a tracked `Solid`, and disabled runtime solids are
+/// parked outside the room.
+fn wall_jump_solid_entity_at(p: &PlayerSnapshot, map: &Map, at: Vec2) -> Option<usize> {
+    let probe = current_player_rect(p, at.x, at.y);
+    map.entities.iter().enumerate().find_map(|(index, entity)| {
+        (is_solid_entity(entity.kind)
+            && solid_is_collidable(entity)
+            && entity.bounds.intersects(probe))
+        .then_some(index)
+    })
+}
+
+/// `Solid.LiftSpeed` of the entity a `WallJump` probes at
+/// `Position + UnitX * 3 * -dir` (`Player.cs:2570-2576`). Only moving Solids
+/// carry a non-zero lift; static ones (and kinds whose lift is not tracked)
+/// return the zero vector, matching `Platform.LiftSpeed` after its clear.
+fn solid_lift_speed_at(
+    p: &PlayerSnapshot,
+    map: &Map,
+    room: &RoomCoroutineState,
+    at: Vec2,
+) -> Option<Vec2> {
+    let index = wall_jump_solid_entity_at(p, map, at)?;
+    let kind = map.entities[index].kind;
+    let lift = match kind {
+        EntityKind::SwapBlock => room
+            .swap_blocks
+            .iter()
+            .find(|state| state.entity_index == index)
+            .map(|state| state.lift_speed)
+            .unwrap_or_default(),
+        _ => Vec2::default(),
+    };
+    Some(lift)
+}
+
 /// `Player.WallJump(dir)` (`Player.cs:2548-2582`): the plain wall jump used by
 /// `NormalUpdate` (`Player.cs:3817`, `3832`), `ClimbUpdate` (`Player.cs:3937`)
 /// and `DashUpdate` (`Player.cs:4425`, `4437`).
@@ -12567,7 +12663,7 @@ fn close_dash_onto_jump_thru(p: &mut PlayerSnapshot, map: &Map) {
 /// `jumpGraceTimer = 0` resets, and this keeps them plus the two pieces the
 /// source has beyond them - `Holding.SlowFall`'s 0.26 s forceMoveX window
 /// (`Player.cs:2560-2564`) and `LaunchedBoostCheck` (`Player.cs:2582`).
-fn wall_jump(p: &mut PlayerSnapshot, dir: i8) {
+fn wall_jump(p: &mut PlayerSnapshot, dir: i8, map: &Map, room: &RoomCoroutineState) {
     p.ducking = false; // Player.cs:2550
     p.jump_buffer_timer = 0.0; // Player.cs:2551 Input.Jump.ConsumeBuffer()
     p.jump_grace_timer = 0.0; // Player.cs:2552
@@ -12582,6 +12678,16 @@ fn wall_jump(p: &mut PlayerSnapshot, dir: i8) {
     } else if p.move_x != 0 {
         p.force_move_x = dir;
         p.force_move_x_timer = WALL_JUMP_FORCE_TIME;
+    }
+    // `Player.cs:2569-2576`: `if (base.LiftSpeed == Vector2.Zero)` (the
+    // getter falls back to `lastLiftSpeed`), probe the Solid 3 px into the
+    // wall behind the jump direction and adopt its `LiftSpeed` before the
+    // wall jump speed is computed.
+    if lift_speed(p) == Vec2::default() {
+        let at = Vec2::new(p.pos.x + 3.0 * -(dir as f32), p.pos.y);
+        if let Some(lift) = solid_lift_speed_at(p, map, room, at) {
+            set_lift_speed(p, lift);
+        }
     }
     p.speed.x = WALL_JUMP_H * dir as f32; // Player.cs:2578
     p.speed.y = JUMP_SPEED; // Player.cs:2579
@@ -12631,6 +12737,7 @@ fn climb_update(
     input: InputState,
     map: &Map,
     climb_hop_solid: &mut Option<ClimbHopSolid>,
+    room: &RoomCoroutineState,
 ) {
     let wall = if p.facing { 1 } else { -1 };
     // Player.ClimbUpdate checks jump and dash before letting go or checking
@@ -12641,7 +12748,7 @@ fn climb_update(
         if p.move_x == -wall {
             // Player.cs:3937 `WallJump(0 - Facing)`: the same WallJump as the
             // NormalUpdate branch, including its 0.16 s forceMoveX window.
-            wall_jump(p, -wall);
+            wall_jump(p, -wall, map, room);
         } else {
             climb_jump(p, wall);
         }
@@ -13051,7 +13158,7 @@ fn red_dash_update(
         begin_dash(p, input, true, false, map);
         return;
     }
-    if red_dash_jump(p, input, map) {
+    if red_dash_jump(p, input, map, room) {
         return;
     }
     if p.dash_dir == Vec2::default() {
@@ -13080,7 +13187,12 @@ fn red_dash_update(
 /// straight-up red dash converts a wall jump into a `SuperWallJump`; any other
 /// red dash can leave through a `ClimbJump` or plain `WallJump`. Every branch
 /// returns state 0, so `NormalBegin` runs through `enter_normal`.
-fn red_dash_jump(p: &mut PlayerSnapshot, input: InputState, map: &Map) -> bool {
+fn red_dash_jump(
+    p: &mut PlayerSnapshot,
+    input: InputState,
+    map: &Map,
+    room: &RoomCoroutineState,
+) -> bool {
     if p.dash_dir.y == 0.0 {
         close_dash_onto_jump_thru(p, map);
         if can_unduck(p, map) && input.jump_pressed && p.jump_grace_timer > 0.0 {
@@ -13119,7 +13231,7 @@ fn red_dash_jump(p: &mut PlayerSnapshot, input: InputState, map: &Map) -> bool {
     {
         climb_jump(p, jump_wall);
     } else {
-        wall_jump(p, -jump_wall);
+        wall_jump(p, -jump_wall, map, room);
     }
     enter_normal(p);
     true
@@ -13151,7 +13263,12 @@ fn ground_jump(p: &mut PlayerSnapshot) {
 /// on a climbable wall enters Climb, and a dash starts a dash. The previous
 /// implementation only decayed `state_timer`, so every such input left the
 /// player stuck in StHitSquash until the 0.1 s timer elapsed.
-fn hit_squash_update(p: &mut PlayerSnapshot, input: InputState, map: &mut Map) {
+fn hit_squash_update(
+    p: &mut PlayerSnapshot,
+    input: InputState,
+    map: &mut Map,
+    room: &RoomCoroutineState,
+) {
     p.speed.x = approach(p.speed.x, 0.0, 800.0 * p.frame_delta_time);
     p.speed.y = approach(p.speed.y, 0.0, 800.0 * p.frame_delta_time);
     if input.jump_pressed {
@@ -13166,7 +13283,7 @@ fn hit_squash_update(p: &mut PlayerSnapshot, input: InputState, map: &mut Map) {
             {
                 climb_jump(p, 1);
             } else {
-                wall_jump(p, -1);
+                wall_jump(p, -1, map, room);
             }
         } else if wall_jump_check(p, map, -1) {
             if !p.facing
@@ -13177,7 +13294,7 @@ fn hit_squash_update(p: &mut PlayerSnapshot, input: InputState, map: &mut Map) {
             {
                 climb_jump(p, -1);
             } else {
-                wall_jump(p, 1);
+                wall_jump(p, 1, map, room);
             }
         } else {
             p.jump_buffer_timer = 0.0;
@@ -29776,7 +29893,9 @@ mod tests {
 
         // `input.grab_held == false` and no jump/dash press: the first branch
         // `ClimbUpdate` can take is the grab release.
-        climb_update(&mut p, InputState::default(), &map, &mut None);
+        let mut room_map = Map::default();
+        let room = initialize_room_coroutines(&mut room_map);
+        climb_update(&mut p, InputState::default(), &map, &mut None, &room);
 
         assert_eq!(p.state, PlayerState::Normal);
         assert_eq!(p.speed.x, 121.083_748);
@@ -29871,9 +29990,11 @@ mod tests {
         };
 
         let mut normal = grounded(crate::CoreMode::None);
-        normal_update(&mut normal, input, &map, true);
+        let mut empty_room_map = Map::default();
+        let room = initialize_room_coroutines(&mut empty_room_map);
+        normal_update(&mut normal, input, &map, true, &room);
         let mut cold = grounded(crate::CoreMode::Cold);
-        normal_update(&mut cold, input, &map, true);
+        normal_update(&mut cold, input, &map, true, &room);
 
         let expected_normal = 299.0 - RUN_REDUCE * DT;
         let expected_cold = 299.0 - RUN_REDUCE * ICE_GROUND_MULT * DT;
@@ -30670,5 +30791,84 @@ mod tests {
         assert!(player_is_riding_jump_thru(&p, bounds));
         p.state = PlayerState::Climb;
         assert!(!player_is_riding_jump_thru(&p, bounds));
+    }
+
+    /// `Player.WallJump` (`Player.cs:2569-2576`): when the actor has no lift
+    /// speed of its own, it probes the Solid 3 px behind the jump direction
+    /// and adopts that solid's `LiftSpeed` before adding `LiftBoost`.
+    #[test]
+    fn wall_jump_adopts_side_swap_block_lift_speed() {
+        let map = Map {
+            bounds: Rect::new(0.0, 0.0, 320.0, 240.0),
+            entities: vec![crate::Entity {
+                kind: EntityKind::SwapBlock,
+                bounds: Rect::new(12.0, 50.0, 16.0, 32.0),
+                direction: Vec2::default(),
+                shielded: false,
+                single_use: false,
+                nodes: vec![],
+                name: "swapBlock".to_owned(),
+            }],
+            ..Map::default()
+        };
+        let mut empty = Map::default();
+        let mut room = initialize_room_coroutines(&mut empty);
+        room.swap_blocks = vec![SwapBlockState {
+            entity_index: 0,
+            start: Vec2::new(12.0, 50.0),
+            end: Vec2::new(12.0, 82.0),
+            lerp: 0.5,
+            target: 0,
+            speed: 0.2,
+            max_forward_speed: 360.0 / 32.0,
+            max_backward_speed: 360.0 / 32.0 * 0.4,
+            return_timer: 0.8,
+            swapping: false,
+            remainder: Vec2::default(),
+            lift_speed: Vec2::new(0.0, -22.4),
+        }];
+        let mut p = PlayerSnapshot {
+            pos: Vec2::new(16.0, 60.0),
+            state: PlayerState::Normal,
+            ..PlayerSnapshot::default()
+        };
+        wall_jump(&mut p, 1, &map, &room);
+        assert!((p.speed.x - 130.0).abs() < 0.001);
+        assert!((p.speed.y - (-105.0 - 22.4)).abs() < 0.001);
+        assert!((p.last_lift_speed.y + 22.4).abs() < 0.001);
+        assert!(p.lift_speed_timer > 0.0);
+    }
+
+    /// `CrushBlock`'s `MoveHCheck`/`MoveVCheck` pass `thruDashBlocks: true`
+    /// (`CrushBlock.cs:616,646`): the crusher breaks each overlapping
+    /// `DashBlock` before its own per-pixel Solid probe, setting
+    /// `Collidable = false` immediately and queueing the delayed
+    /// `Removed` freeze.
+    #[test]
+    fn crusher_breaks_overlapping_dash_block() {
+        let mut map = Map {
+            bounds: Rect::new(0.0, 0.0, 320.0, 240.0),
+            entities: vec![crate::Entity {
+                kind: EntityKind::DashBlock,
+                bounds: Rect::new(40.0, 100.0, 32.0, 24.0),
+                direction: Vec2::new(1.0, 1.0),
+                shielded: false,
+                single_use: false,
+                nodes: vec![],
+                name: "dashBlock".to_owned(),
+            }],
+            ..Map::default()
+        };
+        let mut p = PlayerSnapshot {
+            dash_blocks: vec![crate::DashBlockSnapshot::default()],
+            ..PlayerSnapshot::default()
+        };
+        let mut env = solid_collision_env(&map, 999);
+        let probe = Rect::new(40.0, 100.0, 32.0, 24.0);
+        break_dash_blocks_overlapping_crusher(&mut p, &mut map, &mut env, 999, probe);
+        assert!(p.dash_blocks[0].broken);
+        assert!(!solid_is_collidable(&map.entities[0]));
+        assert!((p.pending_removed_freeze_timer - 0.05).abs() < 0.000_001);
+        assert!(!env_solid_at(&env, probe, None));
     }
 }

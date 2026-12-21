@@ -1579,6 +1579,34 @@ fn replay(
         ));
         return outcome;
     };
+
+    // `Level.LoadLevel` constructs a fresh `Player` when a transition
+    // completes: `StrawberryCollectResetTimer` jumps from its running value
+    // to the constructor's 2.5 s (`Player.cs` field initializer) and
+    // `Session.DoNotLoad` for the new room arrives in the same row
+    // (`Level.cs:472,1188`). The row is a post-load snapshot with no
+    // `Player.Update` of its own, exactly like the anchor row of a
+    // segment; the timer-equality test alone misses it because the timer
+    // was reset. Only treat it as stalled when no player field moved, and
+    // only inside the replay window after the anchor: marking the rows that
+    // decide the anchor (a fresh-load cutscene start, e.g. the Summit intro
+    // jumps) would move `window_start` and break their first live frame.
+    // The following row must be frozen too (`crt` still 2.5): a fresh-load
+    // snapshot in the middle of a live cutscene (Summit StIntroJump) is
+    // followed by a normal decrement and is replayed as an ordinary row.
+    for index in (window_start + 2)..row_count {
+        if truth[index].collect_reset_timer == Some(2.5)
+            && truth[index - 1].collect_reset_timer != Some(2.5)
+            && index + 1 < row_count
+            && truth[index + 1].collect_reset_timer == Some(2.5)
+            && segment.frames[index - 1].do_not_load.as_ref()
+                != segment.frames[index].do_not_load.as_ref()
+            && !stalled_row_mutates_player(&segment.frames, &truth, index)
+        {
+            stalled[index] = true;
+        }
+    }
+
     outcome.leading_skipped = window_start as u64;
     outcome.stalled_frames = stalled[window_start + 1..]
         .iter()
