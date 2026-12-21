@@ -1474,6 +1474,8 @@ fn replay(
     carried_clutter: [bool; 3],
     previous_state: Option<(String, i64, String, PlayerState)>,
     held_theo: bool,
+    held_glider: Option<usize>,
+    hold_carry_y_offset: f32,
 ) -> ReplayOutcome {
     let row_count = segment.frames.len();
     let mut outcome = ReplayOutcome {
@@ -1913,8 +1915,12 @@ fn replay(
             return outcome;
         }
     };
+    simulator.set_hold_carry_y_offset(hold_carry_y_offset);
     if held_theo {
         simulator.seed_holding_theo();
+    }
+    if let Some(index) = held_glider {
+        simulator.seed_holding_glider(index);
     }
     // `oshiro_clutter_cleared_*` is chapter state that the trace cannot carry
     // (`ClutterSwitch.cs:138`, `ClutterBlockGenerator.cs:78-81`); restore the
@@ -2632,34 +2638,79 @@ fn simulate_segment(
         carried,
         previous_state.clone(),
         false,
+        None,
+        0.0,
     );
     // The trace cannot export `Player.Holding`, so a segment anchored after a
     // room transition while already carrying the room's TheoCrystal replays
     // empty-handed and diverges the first time the game denies a pickup,
     // climb or dash. Treat the held crystal as a hidden anchor variable and
     // keep whichever hypothesis reproduces more of the recorded trace.
+    // The trace cannot export `Player.Holding` nor `PlayerSprite.CarryYOffset`
+    // (`Sprites.xml`'s `carry="..."` metadata for the `_carry` player animations,
+    // -3..0). A segment anchored while already carrying the room's TheoCrystal
+    // or a Glider replays empty-handed and diverges the first time the game
+    // denies a pickup, climb or dash; the carried entity's release position also
+    // depends on the animation's carry offset. Treat both as hidden anchor
+    // variables and keep whichever hypothesis reproduces more of the trace.
     if outcome.status != "ok"
         && map
             .entities
             .iter()
             .any(|entity| entity.kind == EntityKind::TheoCrystal)
     {
-        let held = replay(
-            segment,
-            map,
-            None,
-            None,
-            dump,
-            carried,
-            previous_state.clone(),
-            true,
-        );
-        let better = held.exact_prefix > outcome.exact_prefix
-            || (held.exact_prefix == outcome.exact_prefix
-                && held.status == "ok"
-                && outcome.status != "ok");
-        if better {
-            outcome = held;
+        for offset in [0.0f32, -1.0, -2.0, -3.0] {
+            let held = replay(
+                segment,
+                map,
+                None,
+                None,
+                dump,
+                carried,
+                previous_state.clone(),
+                true,
+                None,
+                offset,
+            );
+            let better = held.exact_prefix > outcome.exact_prefix
+                || (held.exact_prefix == outcome.exact_prefix
+                    && held.status == "ok"
+                    && outcome.status != "ok");
+            if better {
+                outcome = held;
+            }
+        }
+    }
+    // Same hidden-anchor variables when the carried Holdable is a Glider
+    // (Farewell's jellyfish): try each glider in the room as the held one.
+    if outcome.status != "ok" {
+        let glider_count = map
+            .entities
+            .iter()
+            .filter(|entity| entity.kind == EntityKind::Glider)
+            .count();
+        for glider_index in 0..glider_count.min(4) {
+            for offset in [0.0f32, -1.0, -2.0, -3.0] {
+                let held = replay(
+                    segment,
+                    map,
+                    None,
+                    None,
+                    dump,
+                    carried,
+                    previous_state.clone(),
+                    false,
+                    Some(glider_index),
+                    offset,
+                );
+                let better = held.exact_prefix > outcome.exact_prefix
+                    || (held.exact_prefix == outcome.exact_prefix
+                        && held.status == "ok"
+                        && outcome.status != "ok");
+                if better {
+                    outcome = held;
+                }
+            }
         }
     }
     remember_switch_room_flag(segment, outcome.switches_on);
@@ -2717,7 +2768,7 @@ fn probe_remainder(
     carried: [bool; 3],
 ) -> Value {
     const STEPS: i32 = 32;
-    let baseline = replay(segment, map, None, Some(frame_cap), false, carried, None, false);
+    let baseline = replay(segment, map, None, Some(frame_cap), false, carried, None, false, None, 0.0);
     let mut axes = Vec::new();
     for (axis, name) in [(0usize, "x"), (1usize, "y")] {
         let mut best: Option<(ReplayOutcome, f32)> = None;
@@ -2728,7 +2779,7 @@ fn probe_remainder(
             } else {
                 Vec2::new(0.0, value)
             };
-            let result = replay(segment, map, Some(remainder), Some(frame_cap), false, carried, None, false);
+    let result = replay(segment, map, Some(remainder), Some(frame_cap), false, carried, None, false, None, 0.0);
             if best
                 .as_ref()
                 .is_none_or(|(current, _)| result.exact_prefix > current.exact_prefix)
@@ -2755,7 +2806,7 @@ fn probe_remainder(
         for y_step in -STEPS2D..=STEPS2D {
             let x = x_step as f32 / (2.0 * STEPS2D as f32);
             let y = y_step as f32 / (2.0 * STEPS2D as f32);
-            let result = replay(segment, map, Some(Vec2::new(x, y)), Some(frame_cap), false, carried, None, false);
+    let result = replay(segment, map, Some(Vec2::new(x, y)), Some(frame_cap), false, carried, None, false, None, 0.0);
             if best2d
                 .as_ref()
                 .is_none_or(|(current, _, _)| result.exact_prefix > current.exact_prefix)

@@ -995,6 +995,14 @@ pub struct PlayerSnapshot {
     pub badeline_boost_relocating: bool,
     pub badeline_boost_collidable: bool,
     pub dummy_moving: bool,
+    /// `PlayerSprite.CarryYOffset` (`PlayerSprite.cs:133-139`): vertical offset
+    /// of the carried Holdable, read from the current player animation's
+    /// metadata (`idle_carry`/`run_carry`/`jump_carry` `carry="..."` in
+    /// `Sprites.xml`, values -3..0). `Player.UpdateCarry` (`Player.cs:2951`)
+    /// adds it to `Position + carryOffset`. The trace does not export the
+    /// sprite animation frame, so replays that anchor while already holding a
+    /// Holdable pass the value as a hidden anchor variable.
+    pub hold_carry_y_offset: f32,
     pub dummy_gravity: bool,
     pub dummy_friction: bool,
     pub dummy_maxspeed: bool,
@@ -1199,7 +1207,8 @@ impl Default for PlayerSnapshot {
             badeline_boost_stage: 0,
             badeline_boost_relocating: false,
             badeline_boost_collidable: false,
-            dummy_moving: false,
+        dummy_moving: false,
+        hold_carry_y_offset: 0.0,
             dummy_gravity: true,
             dummy_friction: true,
             dummy_maxspeed: true,

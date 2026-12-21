@@ -593,7 +593,10 @@ impl Simulator {
         if self.snapshot.theo_crystals.is_empty() {
             return false;
         }
-        let held_position = Vec2::new(self.snapshot.pos.x, self.snapshot.pos.y - 12.0);
+        let held_position = Vec2::new(
+            self.snapshot.pos.x,
+            self.snapshot.pos.y - 12.0 + self.snapshot.hold_carry_y_offset,
+        );
         self.snapshot.holding_theo = Some(0);
         {
             let theo = &mut self.snapshot.theo_crystals[0];
@@ -612,6 +615,37 @@ impl Simulator {
             entity.bounds.y = held_position.y - 10.0;
         }
         true
+    }
+
+    /// Restore a hidden `Player.Holding` that points at a Glider: the trace's
+    /// `p` object has no `Holding` entry, so a segment anchored while already
+    /// carrying a jellyfish replays empty-handed (and would throw/pick up at
+    /// the wrong place). `Glider.OnPickup` (`Glider.cs:397-413`) clears
+    /// `bubble`; the held position follows the same `carryOffset` target
+    /// (`(0, -12)`) the TheoCrystal seed uses.
+    pub fn seed_holding_glider(&mut self, index: usize) -> bool {
+        if index >= self.snapshot.gliders.len() {
+            return false;
+        }
+        let held_position = Vec2::new(
+            self.snapshot.pos.x,
+            self.snapshot.pos.y - 12.0 + self.snapshot.hold_carry_y_offset,
+        );
+        self.snapshot.holding_glider = Some(index as u16);
+        let glider = &mut self.snapshot.gliders[index];
+        glider.held = true;
+        glider.bubble = false;
+        glider.position = held_position;
+        glider.speed = Vec2::default();
+        glider.remainder = Vec2::default();
+        true
+    }
+
+    /// Hidden anchor variable for `PlayerSprite.CarryYOffset`
+    /// (`PlayerSprite.cs:133-139`): the vertical offset of the carried
+    /// Holdable comes from the current animation frame's metadata.
+    pub fn set_hold_carry_y_offset(&mut self, offset: f32) {
+        self.snapshot.hold_carry_y_offset = offset;
     }
 
     /// Adopt the game's exported `Engine.TimeRate` for the next engine frame.
@@ -6425,6 +6459,8 @@ fn try_pickup_glider(p: &mut PlayerSnapshot) -> bool {
     };
     let glider = &mut p.gliders[index];
     glider.held = true;
+    // `Glider.OnPickup` (`Glider.cs:410`): a bubbled glider stops hovering.
+    glider.bubble = false;
     glider.speed = Vec2::default();
     glider.high_friction_timer = 0.5;
     p.holding_glider = Some(index as u16);
@@ -7157,7 +7193,7 @@ fn advance_theo_crystals(p: &mut PlayerSnapshot, map: &mut Map) {
         theo.gravity_timer = (theo.gravity_timer - p.frame_delta_time).max(0.0);
         if p.holding_theo == Some(theo_index as u16) {
             theo.held = true;
-            theo.position = Vec2::new(p.pos.x, p.pos.y - 12.0);
+            theo.position = Vec2::new(p.pos.x, p.pos.y - 12.0 + p.hold_carry_y_offset);
             theo.speed = Vec2::default();
             theo.remainder = Vec2::default();
         } else {
@@ -8020,7 +8056,7 @@ fn advance_gliders(p: &mut PlayerSnapshot, map: &mut Map) {
         }
         if p.holding_glider == Some(glider_index as u16) {
             glider.held = true;
-            glider.position = Vec2::new(p.pos.x, p.pos.y - 12.0);
+            glider.position = Vec2::new(p.pos.x, p.pos.y - 12.0 + p.hold_carry_y_offset);
             glider.speed = Vec2::default();
             glider.remainder = Vec2::default();
         } else if glider.bubble {
