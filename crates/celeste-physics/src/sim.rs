@@ -12034,6 +12034,46 @@ fn dash_update(
         // function. W1 `8aa41da` duplicated the SuperJump/SuperWallJump checks at
         // this point; those are removed because they fired a frame early.
         call_dash_events(p, room); // Player.cs:4495 in DashCoroutine
+        // `Player.DashCoroutine` (`Player.cs:4520-4529`): a Grab held while the
+        // dash direction is published, with a SwapBlock directly in front of the
+        // player that is travelling the same way, switches straight to Climb,
+        // zeroes Speed and ends the dash coroutine (`yield break`). The
+        // StateMachine setter runs `DashEnd` (clearing `demoDashed`; the dash
+        // events were already fired above) and then `ClimbBegin` (`Player.cs:3882-3909`),
+        // which zeroes horizontal speed, scales vertical speed by 0.2 and walks
+        // up to two pixels towards the facing wall until it collides.
+        if p.dash_dir.x != 0.0 && input.grab_held {
+            let sign = p.dash_dir.x.signum();
+            let probe = current_player_rect(p, p.pos.x + sign, p.pos.y);
+            let hit = room.swap_blocks.iter().any(|block| {
+                map.entities[block.entity_index].bounds.intersects(probe)
+                    && (block.end.x - block.start.x).signum() == sign
+            });
+            if hit {
+                p.speed = Vec2::default();
+                p.demo_dashed = false;
+                p.auto_jump = false;
+                p.speed.x = 0.0;
+                p.speed.y *= 0.2;
+                p.wall_slide_timer = WALL_SLIDE_TIME;
+                p.climb_no_move_timer = 0.1;
+                p.wall_boost_timer = 0.0;
+                p.last_climb_move = 0;
+                p.state = PlayerState::Climb;
+                let facing_dir: i8 = if p.facing { 1 } else { -1 };
+                for _ in 0..CLIMB_CHECK_DIST as u8 {
+                    if map.solid_at(current_player_rect(
+                        p,
+                        p.pos.x + facing_dir as f32,
+                        p.pos.y,
+                    )) {
+                        break;
+                    }
+                    p.pos.x += facing_dir as f32;
+                }
+                return;
+            }
+        }
         return;
     }
     if p.state_timer > 0.0 {
