@@ -704,6 +704,7 @@ fn unrestored_fields() -> Vec<(&'static str, &'static str)> {
             "booster_timers",
             "active_booster_index",
             "lightning_boxes",
+            "oshiros",
             "last_booster_target",
             "booster_reuse_timer",
             "star_fly_transform_frames",
@@ -2295,6 +2296,27 @@ fn replay(
     // `Seeker` (`Depth -200`) and `PlayerSeeker` (depth 0) run on the same live
     // frames as the Bumpers; their state is not exported either.
     simulator.prime_seekers(seeker_updates_before_anchor, anchor_frame_dt);
+    // `AngryOshiro.Update` (map entity `friendlyGhost`) runs on the same live
+    // frames as the Bumpers; its state machine is not exported by the trace.
+    // `AngryOshiro.Added` (`AngryOshiro.cs:167-170`) removes the map entity while
+    // the session is in `roof00` without the `oshiro_resort_roof` flag: that
+    // room's first-visit cutscene (`CS03_OshiroRooftop.OnEnd`, `:192`) spawns
+    // the chaser with `fromCutscene: true` at the flag-set row, after the frozen
+    // cutscene rows. Priming the map entity with the anchor (pre-cutscene)
+    // snapshot would give it one update too many and fire ChargeUp a frame
+    // early, so only prime an Oshiro that already exists at the anchor row.
+    // Other rooms with `friendlyGhost` (Resort roof01..07, 3H 17..21) keep the
+    // map entity (the flag guard only names `roof00`).
+    let oshiro_exists_at_anchor = segment.room != "roof00"
+        || anchor
+            .flags
+            .as_ref()
+            .is_some_and(|flags| flags.iter().any(|flag| flag == "oshiro_resort_roof"));
+    if oshiro_exists_at_anchor {
+        simulator.prime_oshiros(bumper_updates_before_anchor, anchor_frame_dt);
+    }
+    // Puffer updates are deliberately NOT primed: the trace anchor already
+    // reflects Puffer.Update, and replaying them is not needed for any segment.
 
     let mut exact_prefix = 0u64;
     let mut replayed = 0u64;
