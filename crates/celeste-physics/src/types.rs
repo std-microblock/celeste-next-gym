@@ -717,52 +717,6 @@ pub struct DashBlockSnapshot {
     pub broken: bool,
 }
 
-/// Per-entity `Celeste.AngryOshiro` state (map entity name `friendlyGhost`,
-/// `Level.cs:772-775`). It chases the player from the left edge of the screen
-/// and can be bounced on during its Attack state (`StAttack = 2`).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct OshiroSnapshot {
-    /// StateMachine state (`Chase=0, ChargeUp=1, Attack=2, Dummy=3, Waiting=4, Hurt=5`).
-    pub state: u8,
-    /// `Entity.Position` (circle center is `position + (collider_x, 4)`).
-    pub position: Vec2,
-    /// `Collider.Position.X` (3 at rest, -48 during respawn).
-    pub collider_x: f32,
-    pub camera_x_offset: f32,
-    pub y_approach_speed: f32,
-    pub attack_speed: f32,
-    pub attack_index: i32,
-    /// StateMachine coroutine wait timer (`Coroutine.waitTimer`).
-    pub wait_timer: f32,
-    /// Which `yield` the state coroutine is parked at.
-    pub coroutine_phase: u8,
-    pub coroutine_active: bool,
-    pub do_respawn_anim: bool,
-    pub visible: bool,
-    pub collidable: bool,
-}
-
-impl Default for OshiroSnapshot {
-    fn default() -> Self {
-        Self {
-            state: 4,
-            position: Vec2::default(),
-            collider_x: 3.0,
-            camera_x_offset: -48.0,
-            y_approach_speed: 100.0,
-            attack_speed: 0.0,
-            attack_index: 0,
-            wait_timer: 0.0,
-            coroutine_phase: 0,
-            coroutine_active: false,
-            do_respawn_anim: false,
-            visible: false,
-            collidable: true,
-        }
-    }
-}
-
 /// Per-entity `Celeste.LightningBreakerBox : Solid` (map name `lightningBlock`).
 /// A 32x32 Solid that bobs on a `SineWave`, sinks while the player rides it,
 /// and reacts to a dash through `OnDashCollide`.
@@ -1283,9 +1237,6 @@ pub struct PlayerSnapshot {
     /// Per-entity `lightningBlock` (`LightningBreakerBox`) state, in map order.
     #[serde(default)]
     pub lightning_boxes: Vec<LightningBoxSnapshot>,
-    /// Per-entity `AngryOshiro` (`friendlyGhost`) state, in map order.
-    #[serde(default)]
-    pub oshiros: Vec<OshiroSnapshot>,
     /// Map-order TheoCrystal index currently held by Player.
     pub holding_theo: Option<u16>,
     /// Map-order Glider index currently held by Player.
@@ -1671,7 +1622,6 @@ impl Default for PlayerSnapshot {
             crush_blocks: vec![],
             dash_blocks: vec![],
             lightning_boxes: vec![],
-            oshiros: vec![],
             holding_theo: None,
             holding_glider: None,
             min_hold_timer: 0.0,

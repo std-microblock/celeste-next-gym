@@ -323,7 +323,6 @@ impl Simulator {
         initialize_clouds(&mut snapshot, &mut runtime_map);
         initialize_camera(&mut snapshot, &runtime_map);
         initialize_seekers(&mut snapshot, &mut runtime_map);
-        initialize_oshiros(&mut snapshot, &runtime_map);
         initialize_boosters(&mut snapshot, &runtime_map);
         initialize_player_seeker(&mut snapshot, &runtime_map);
         initialize_puffers(&mut snapshot, &mut runtime_map);
@@ -828,42 +827,6 @@ impl Simulator {
                 &mut self.runtime_map,
                 InputState::default(),
             );
-        }
-        self.snapshot.frame_delta_time = saved_delta;
-    }
-
-    /// `AngryOshiro.Update` (StateMachine + coroutine) ran on every live
-    /// non-transition, non-frozen frame between the room build and the anchor
-    /// row. The trace exports no Oshiro state, so replay those updates before
-    /// the first replayed frame (the anchor row's own update is the last one).
-    pub fn prime_oshiros(&mut self, updates: u32, delta: f32) {
-        if updates == 0 || delta <= 0.0 {
-            return;
-        }
-        let saved_delta = self.snapshot.frame_delta_time;
-        self.snapshot.frame_delta_time = delta;
-        for _ in 0..updates {
-            advance_oshiros(&mut self.snapshot, &self.runtime_map);
-        }
-        self.snapshot.frame_delta_time = saved_delta;
-    }
-
-    /// `Puffer.Update` runs on every live frame between the room build and the
-    /// anchor row (including the anchor row itself); its randomized idle
-    /// `SineWave` phase and Hit-state flight are not exported by the trace.
-    /// Replay those updates on a far dummy player so explosion / spring
-    /// contacts that the anchor snapshot already reflects are not re-applied.
-    pub fn prime_puffers(&mut self, updates: u32, delta: f32) {
-        if updates == 0 || delta <= 0.0 || self.snapshot.puffers.is_empty() {
-            return;
-        }
-        let saved_delta = self.snapshot.frame_delta_time;
-        self.snapshot.frame_delta_time = delta;
-        let mut far = PlayerSnapshot::default();
-        far.pos = Vec2::new(-1_000_000.0, -1_000_000.0);
-        far.frame_delta_time = delta;
-        for _ in 0..updates {
-            advance_puffers(&mut far, &mut self.runtime_map, InputState::default());
         }
         self.snapshot.frame_delta_time = saved_delta;
     }
@@ -11291,226 +11254,6 @@ fn initialize_boosters(p: &mut PlayerSnapshot, map: &Map) {
     }
 }
 
-// -------------------------------------------------------------------------
-// `AngryOshiro` (map entity `friendlyGhost`, `Level.cs:772-775`).
-// -------------------------------------------------------------------------
-
-/// `AngryOshiro.ChaseWaitTimes` (`AngryOshiro.cs:97`).
-const OSHIRO_CHASE_WAIT_TIMES: [f32; 5] = [1.0, 2.0, 3.0, 2.0, 3.0];
-
-/// `StateMachine.State = value` for the Oshiro state machine: ends/begins are
-/// behaviourally empty for physics; a new coroutine starts from phase 0 with
-/// `Coroutine.Replace` (`waitTimer = 0`, `ended = true`) and `AttackBegin`
-/// resets `attackSpeed = 0`.
-fn oshiro_enter_state(osh: &mut crate::OshiroSnapshot, state: u8) {
-    if osh.state == state {
-        return;
-    }
-    osh.state = state;
-    osh.wait_timer = 0.0;
-    osh.coroutine_phase = 0;
-    osh.coroutine_active = matches!(state, 0 | 1 | 2);
-    if state == 2 {
-        osh.attack_speed = 0.0;
-    }
-}
-
-/// `AngryOshiro.TargetY` (`AngryOshiro.cs:116-130`): the player's live
-/// `CenterY` clamped to the level bounds (the normal/duck hitbox, not the
-/// shorter hurtbox).
-fn oshiro_target_y(p: &PlayerSnapshot, map: &Map) -> f32 {
-    let rect = current_player_rect(p, p.pos.x, p.pos.y);
-    let center_y = rect.y + rect.height * 0.5;
-    center_y.clamp(map.bounds.y + 8.0, map.bounds.y + map.bounds.height - 8.0)
-}
-
-fn oshiro_approach_center_y(osh: &mut crate::OshiroSnapshot, target: f32, max_move: f32) {
-    // `base.CenterY` for the Circle(14) collider at offset (3,4) is Position.Y+4.
-    let new_center = approach(osh.position.y + 4.0, target, max_move);
-    osh.position.y = new_center - 4.0;
-}
-
-fn initialize_oshiros(p: &mut PlayerSnapshot, map: &Map) {
-    let indices: Vec<usize> = map
-        .entities
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entity)| {
-            (entity.kind == EntityKind::AngryOshiro).then_some(index)
-        })
-        .collect();
-    p.oshiros.truncate(indices.len());
-    while p.oshiros.len() < indices.len() {
-        let bounds = map.entities[indices[p.oshiros.len()]].bounds;
-        let mut snap = crate::OshiroSnapshot::default();
-        snap.position = Vec2::new(bounds.x, bounds.y);
-        // `AngryOshiro.Added` for a map entity (`fromCutscene: false`):
-        // `base.Y = TargetY`, `cameraXOffset = -48f`, `state = Waiting (4)`.
-        snap.position.y = oshiro_target_y(p, map);
-        snap.camera_x_offset = -48.0;
-        snap.y_approach_speed = 100.0;
-        snap.collider_x = 3.0;
-        snap.visible = false;
-        snap.collidable = true;
-        snap.coroutine_active = false;
-        p.oshiros.push(snap);
-    }
-}
-
-/// `AngryOshiro.Update`: StateMachine.Update runs the state callback first,
-/// then resumes the current state's coroutine. A state change made *inside*
-/// the callback starts the new coroutine in the same frame (StateMachine sets
-/// it via `Replace`, whose `ended=true` is cleared by the following
-/// `Coroutine.Update`); a state change made *inside* a coroutine resume leaves
-/// `ended=true` so the replacement coroutine first runs next frame.
-fn advance_oshiros(p: &mut PlayerSnapshot, map: &Map) {
-    let indices: Vec<usize> = map
-        .entities
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entity)| {
-            (entity.kind == EntityKind::AngryOshiro).then_some(index)
-        })
-        .collect();
-    let dt = p.frame_delta_time;
-    let mode = map.mode;
-    for (oshiro_index, _entity_index) in indices.into_iter().enumerate() {
-        if oshiro_index >= p.oshiros.len() {
-            break;
-        }
-        let mut osh = p.oshiros[oshiro_index];
-        let mut transitioned_from_update = false;
-        match osh.state {
-            0 => {
-                // ChaseUpdate
-                if osh.do_respawn_anim && osh.camera_x_offset >= 0.0 {
-                    osh.collider_x = -48.0;
-                    osh.visible = true;
-                    osh.do_respawn_anim = false;
-                }
-                osh.camera_x_offset = approach(osh.camera_x_offset, 20.0, 80.0 * dt);
-                osh.position.x = p.camera.x + osh.camera_x_offset;
-                osh.collider_x = approach(osh.collider_x, 3.0, dt * 128.0);
-                osh.collidable = osh.visible;
-                let target = oshiro_target_y(p, map);
-                let step = osh.y_approach_speed * dt;
-                oshiro_approach_center_y(&mut osh, target, step);
-            }
-            1 => {
-                // ChargeUpUpdate
-                osh.camera_x_offset = approach(osh.camera_x_offset, 0.0, 40.0 * dt);
-                osh.position.x = p.camera.x + osh.camera_x_offset;
-                let target = oshiro_target_y(p, map);
-                oshiro_approach_center_y(&mut osh, target, 30.0 * dt);
-            }
-            2 => {
-                // AttackUpdate
-                osh.position.x += osh.attack_speed * dt;
-                osh.attack_speed = approach(osh.attack_speed, 500.0, 2000.0 * dt);
-                if osh.position.x >= p.camera.x + 320.0 + 48.0 {
-                    osh.position.x = p.camera.x - 48.0;
-                    osh.camera_x_offset = -48.0;
-                    osh.do_respawn_anim = true;
-                    osh.visible = false;
-                    oshiro_enter_state(&mut osh, 0);
-                    transitioned_from_update = true;
-                }
-            }
-            4 => {
-                // WaitingUpdate: `player.Speed != Zero && player.X > Bounds.Left + 48`
-                if p.speed != Vec2::default() && p.pos.x > map.bounds.x + 48.0 {
-                    oshiro_enter_state(&mut osh, 0);
-                    transitioned_from_update = true;
-                }
-            }
-            5 => {
-                // HurtUpdate
-                osh.position.x += 100.0 * dt;
-                osh.position.y += 200.0 * dt;
-                if osh.position.y - 10.0 > map.bounds.y + map.bounds.height + 20.0 {
-                    osh.position.x = p.camera.x - 48.0;
-                    osh.camera_x_offset = -48.0;
-                    osh.do_respawn_anim = true;
-                    osh.visible = false;
-                    oshiro_enter_state(&mut osh, 0);
-                    transitioned_from_update = true;
-                }
-            }
-            _ => {}
-        }
-        if transitioned_from_update {
-            osh.coroutine_active = matches!(osh.state, 0 | 1 | 2);
-            osh.coroutine_phase = 0;
-            osh.wait_timer = 0.0;
-        }
-        // Coroutine.Update for the current state machine.
-        let mut skip_coroutine_tick = false;
-        if osh.coroutine_active {
-            if osh.wait_timer > 0.0 {
-                osh.wait_timer -= dt;
-            } else {
-                match osh.state {
-                    0 => {
-                        // ChaseCoroutine
-                        match osh.coroutine_phase {
-                            0 => {
-                                if mode != 0 {
-                                    osh.wait_timer = 1.0;
-                                } else {
-                                    let index = osh.attack_index.rem_euclid(5) as usize;
-                                    osh.wait_timer = OSHIRO_CHASE_WAIT_TIMES[index];
-                                }
-                                osh.coroutine_phase = 1;
-                            }
-                            1 => {
-                                if mode == 0 {
-                                    osh.attack_index = (osh.attack_index + 1) % 5;
-                                }
-                                osh.wait_timer = 0.7;
-                                osh.coroutine_phase = 2;
-                            }
-                            _ => {
-                                // `yield return 0.7f` done: state = ChargeUp (1).
-                                oshiro_enter_state(&mut osh, 1);
-                                skip_coroutine_tick = true;
-                            }
-                        }
-                    }
-                    1 => {
-                        // ChargeUpCoroutine
-                        if osh.coroutine_phase == 0 {
-                            if p.freeze_timer < 0.05 {
-                                p.freeze_timer = 0.05;
-                            }
-                            osh.wait_timer = 0.3;
-                            osh.coroutine_phase = 1;
-                        } else {
-                            oshiro_enter_state(&mut osh, 2);
-                            skip_coroutine_tick = true;
-                        }
-                    }
-                    2 => {
-                        // AttackCoroutine
-                        if osh.coroutine_phase == 0 {
-                            osh.wait_timer = 0.1;
-                            osh.coroutine_phase = 1;
-                        } else {
-                            osh.coroutine_active = false;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let _ = skip_coroutine_tick;
-        // `AngryOshiro.Update` body: user-facing Visible half-width is 14.
-        if !osh.do_respawn_anim {
-            osh.visible = osh.position.x > map.bounds.x - 14.0;
-        }
-        p.oshiros[oshiro_index] = osh;
-    }
-}
-
 fn initialize_puffers(p: &mut PlayerSnapshot, map: &mut Map) {
     let puffer_indices: Vec<usize> = map
         .entities
@@ -13953,7 +13696,6 @@ fn advance_post_player_entities(
     if !clouds_already_advanced {
         advance_clouds(p, map);
     }
-    advance_oshiros(p, map);
     advance_seekers(p, map, &mut room.touch_switches, input);
     if p.player_before_bumpers {
         advance_player_seeker(p, map, input);
@@ -19809,8 +19551,7 @@ fn interact(
             // Seeker and PlayerSeeker contacts are resolved exactly in the
             // callback match below (two PlayerColliders each, in source order).
             EntityKind::Seeker | EntityKind::PlayerSeeker => true,
-            EntityKind::AngryOshiro => true,
-            EntityKind::Snowball => {
+            EntityKind::AngryOshiro | EntityKind::Snowball => {
                 let center = Vec2::new(
                     entity.bounds.x + entity.bounds.width * 0.5,
                     entity.bounds.y + entity.bounds.height * 0.5,
@@ -20354,61 +20095,32 @@ fn interact(
                     }
                 }
             }
-            EntityKind::AngryOshiro => {
-                let Some(index) = kind_state_index(map, entity_index, EntityKind::AngryOshiro)
-                else {
-                    continue;
-                };
-                let osh = p.oshiros.get(index).copied().unwrap_or_default();
-                if !osh.collidable {
-                    continue;
-                }
-                // `AngryOshiro` adds `PlayerCollider(OnPlayerBounce, Hitbox(28,6,-11,-11))`
-                // first, then `PlayerCollider(OnPlayer)` against the Circle(14) collider
-                // at Position+(3,4) (`AngryOshiro.cs:134-135`).
-                let hurt = current_player_hurt_rect(p);
-                let bounce_hitbox =
-                    Rect::new(osh.position.x - 11.0, osh.position.y - 11.0, 28.0, 6.0);
-                if bounce_hitbox.intersects(hurt) {
-                    // `OnPlayerBounce`: `state.State == 2 && player.Bottom <= base.Top + 6f`
-                    // where `base.Top == Position.Y - 10` for the Circle collider.
-                    if osh.state == 2 && hurt.bottom() <= osh.position.y - 4.0 {
-                        if p.freeze_timer < 0.2 {
-                            p.freeze_timer = 0.2;
-                        }
-                        bounce_truncated(p, map, osh.position.y - 8.0);
-                        // `state.State = 5` (Hurt) suppresses the same frame's OnPlayer.
-                        if let Some(state) = p.oshiros.get_mut(index) {
-                            oshiro_enter_state(state, 5);
-                        }
-                    }
-                }
-                let osh = p.oshiros.get(index).copied().unwrap_or_default();
-                let center = Vec2::new(osh.position.x + osh.collider_x, osh.position.y + 4.0);
-                if osh.state != 5
-                    && circle_rect_intersects(center, 14.0, current_player_hurt_rect(p))
-                {
-                    // `AngryOshiro.OnPlayer`: kills unless state == 5.
-                    p.dead = true;
-                    p.speed = Vec2::default();
-                    p.death_freeze_pending = true;
-                    p.respawn_frames = 95;
-                    return;
-                }
-            }
-            EntityKind::Snowball => {
+            EntityKind::AngryOshiro
+            | EntityKind::Snowball => {
                 let target = Vec2::new(
                     entity.bounds.x + entity.bounds.width * 0.5,
                     entity.bounds.y + entity.bounds.height * 0.5,
                 );
                 let player_bottom = current_player_rect(p, p.pos.x, p.pos.y).bottom();
-                let top_limit = entity.bounds.y + 6.0;
+                let top_limit = match entity.kind {
+                    EntityKind::AngryOshiro => entity.bounds.y + 6.0,
+                    EntityKind::Snowball => entity.bounds.y + 6.0,
+                    _ => unreachable!(),
+                };
                 if player_bottom <= top_limit && p.speed.y >= 0.0 {
-                    let from_y = entity.bounds.y - 2.0;
+                    let from_y = match entity.kind {
+                        EntityKind::AngryOshiro => entity.bounds.y + 2.0,
+                        EntityKind::Snowball => entity.bounds.y - 2.0,
+                        _ => entity.bounds.y,
+                    };
                     bounce(p, map, from_y);
                     p.last_bounce_target = target;
                     p.bounce_reuse_timer = 0.1;
-                    p.freeze_timer = 0.1;
+                    p.freeze_timer = match entity.kind {
+                        EntityKind::AngryOshiro => 0.2,
+                        EntityKind::Snowball => 0.1,
+                        _ => 0.0,
+                    };
                 } else {
                     p.dead = true;
                     p.speed = Vec2::default();
@@ -32469,7 +32181,11 @@ mod tests {
 
     #[test]
     fn fish_oshiro_and_snowball_top_callbacks_share_player_bounce_semantics() {
-        for kind in [EntityKind::Puffer, EntityKind::Snowball] {
+        for kind in [
+            EntityKind::Puffer,
+            EntityKind::AngryOshiro,
+            EntityKind::Snowball,
+        ] {
             let mut p = PlayerSnapshot {
                 pos: Vec2::new(100.0, 100.0),
                 speed: Vec2::new(240.0, 0.0),
@@ -32488,37 +32204,6 @@ mod tests {
             assert_eq!(p.dash_attack_timer, 0.0, "kind={kind:?}");
             assert_eq!(p.var_jump_timer, VAR_JUMP_TIME, "kind={kind:?}");
         }
-        // `AngryOshiro.OnPlayerBounce` (`AngryOshiro.cs:194-204`) only accepts
-        // the hit while `state.State == 2` (Attack) and
-        // `player.Bottom <= base.Top + 6f`; the bounce collider is
-        // `Hitbox(28,6,-11,-11)` relative to `Entity.Position`, `base.Top` is
-        // `Position.Y - 10` for the Circle(14) collider at offset (3,4), and
-        // the bounce target is `base.Top + 2` (`Position.Y - 8`).
-        let mut p = PlayerSnapshot {
-            pos: Vec2::new(100.0, 100.0),
-            speed: Vec2::new(240.0, 0.0),
-            state: PlayerState::Dash,
-            dashes: 0,
-            stamina: 5.0,
-            dash_attack_timer: DASH_ATTACK_TIME,
-            oshiros: vec![crate::OshiroSnapshot {
-                state: 2,
-                position: Vec2::new(90.0, 102.0),
-                ..crate::OshiroSnapshot::default()
-            }],
-            ..PlayerSnapshot::default()
-        };
-        let mut map = bounce_actor_map(EntityKind::AngryOshiro);
-        interact(&mut p, &map, InputState::default(), None, &mut [], &[], &mut []);
-        assert_eq!(p.state, PlayerState::Normal);
-        assert_eq!(p.speed, Vec2::new(240.0, BOUNCE_SPEED));
-        assert_eq!(p.dashes, 1);
-        assert_eq!(p.stamina, 110.0);
-        assert_eq!(p.dash_attack_timer, 0.0);
-        assert_eq!(p.var_jump_timer, VAR_JUMP_TIME);
-        assert_eq!(p.pos.y, 94.0);
-        assert_eq!(p.freeze_timer, 0.2);
-        assert_eq!(p.oshiros[0].state, 5);
     }
 
     #[test]

@@ -377,11 +377,6 @@ pub struct Map {
     /// `StarRotateSpinner.cs:16`).
     #[serde(default)]
     pub area_id: i32,
-    /// `Session.Area.Mode` the room was decoded for (0 = A-side, 1 = B, 2 = C).
-    /// `AngryOshiro.ChaseCoroutine` waits `ChaseWaitTimes[attackIndex]` on the
-    /// A-side and a flat 1 second on every other mode (`AngryOshiro.cs:351-360`).
-    #[serde(default)]
-    pub mode: i32,
     /// Room name (`e-07`, `d-05`, ...). `Level.LoadLevel` dispatches
     /// `spinner` to `DustStaticSpinner` (1 constructor draw, no `randomSeed`)
     /// in area 3 and in Summit's `d-*` rooms (`Level.cs:748-768`); all other
@@ -487,7 +482,6 @@ impl Default for Map {
             entity_visuals: vec![],
             load_seed: 0,
             area_id: 0,
-            mode: 0,
             room_name: String::new(),
             wind_attack_triggers: vec![],
             camera_offset: Vec2::default(),
@@ -1905,7 +1899,6 @@ fn map_from_binary_inner(
         // what makes `FloatySpaceBlock`'s constructor draw reproducible (`FloatySpaceBlock.cs:52`).
         load_seed: crate::legacy_random::load_seed(&attr_text(level, "name").unwrap_or_default()),
         room_name,
-        mode: mode as i32,
         transition_rooms: levels
             .children
             .iter()
@@ -1965,9 +1958,6 @@ fn map_from_binary_inner(
                 // Vanilla names the Puffer `eyebomb` (`Level.cs:677-679`); every one of the 19
                 // `eyebomb` rooms is in Farewell, and none of the maps carry the literal `puffer`.
                 "oshiroBoss" => EntityKind::AngryOshiro,
-                // `Level.LoadLevel` (`Level.cs:772-775`): the Resort roof chase
-                // entity is placed in the map as `friendlyGhost`.
-                "friendlyGhost" => EntityKind::AngryOshiro,
                 "seeker" => EntityKind::Seeker,
                 "seekerBarrier" => EntityKind::SeekerBarrier,
                 "playerSeeker" => EntityKind::PlayerSeeker,
