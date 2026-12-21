@@ -2102,6 +2102,10 @@ fn replay(
     // Bumper above, the live frames that elapsed between the room build and the anchor already
     // advanced it.
     simulator.prime_moving_platforms(bumper_updates_before_anchor, anchor_frame_dt);
+    // `DreamBlock.Added`'s node yoyo tween (when the inventory owns DreamDash)
+    // is a component of the block, so it also advanced on every live frame
+    // before the anchor.
+    simulator.prime_dream_blocks(bumper_updates_before_anchor, anchor_frame_dt);
     // `FireBall.Update` runs on exactly the same live (non-transition,
     // non-frozen) frames as `Bumper.Update`; its `percent`/`speedMult`/
     // `broken` state is not exported by the trace.

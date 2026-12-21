@@ -2363,6 +2363,17 @@ fn map_from_binary_inner(
                             ),
                         )
                     }
+                    // `DreamBlock(EntityData data, Vector2 offset)` (`DreamBlock.cs:81-84`)
+                    // forwards `fastMoving` and `oneUse`; the yoyo tween runs only when the
+                    // player owns DreamDash and a `node` exists. `direction` carries
+                    // `(fastMoving, oneUse)` for `sim::initialize_moving_dream_blocks`.
+                    "dreamBlock" => (
+                        Rect::new(ex, ey, raw_width, raw_height),
+                        Vec2::new(
+                            if attr_bool(el, "fastMoving", false) { 1.0 } else { 0.0 },
+                            if attr_bool(el, "oneUse", false) { 1.0 } else { 0.0 },
+                        ),
+                    ),
                     _ => (Rect::new(ex, ey, raw_width, raw_height), Vec2::default()),
                 }
             };

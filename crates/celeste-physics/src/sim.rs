@@ -312,6 +312,9 @@ impl Simulator {
         initialize_crush_and_dash_blocks(&mut snapshot, &mut runtime_map);
         let crumble_blocks = initialize_crumble_blocks(&runtime_map);
         let mut room = initialize_room_coroutines(&mut runtime_map);
+        if !snapshot.can_dream_dash {
+            room.moving_dream_blocks.clear();
+        }
         initialize_fling_birds(&snapshot, &mut runtime_map, &mut room);
         initialize_lookouts(&mut snapshot, &runtime_map);
         position_moving_solids(&mut runtime_map, snapshot.moving_solid_time);
@@ -532,6 +535,26 @@ impl Simulator {
                     state,
                 );
             }
+        }
+        self.snapshot.frame_delta_time = saved;
+    }
+
+    /// Advance every node `DreamBlock` yoyo tween for the live `Update` frames
+    /// that elapsed between the room build and the trace anchor row. The trace
+    /// exports neither the tween clock nor the node target; like
+    /// `prime_moving_platforms`, the far dummy player keeps rider carry out of
+    /// the priming (the anchor row's exported position already includes it).
+    pub fn prime_dream_blocks(&mut self, updates: u32, delta: f32) {
+        if updates == 0 || delta <= 0.0 || self.room.moving_dream_blocks.is_empty() {
+            return;
+        }
+        let saved = self.snapshot.frame_delta_time;
+        self.snapshot.frame_delta_time = delta;
+        let mut far = PlayerSnapshot::default();
+        far.pos = Vec2::new(-1_000_000.0, -1_000_000.0);
+        far.frame_delta_time = delta;
+        for _ in 0..updates {
+            advance_moving_dream_blocks(&mut far, &mut self.runtime_map, &mut self.room.moving_dream_blocks);
         }
         self.snapshot.frame_delta_time = saved;
     }
@@ -2348,6 +2371,8 @@ struct RoomCoroutineState {
     /// `Some(0.1 - dt)` after the opening `yield return 0.1f` wait, then `None` while
     /// the `NaiveMove(UnitX * 32f * dt)` loop runs.
     campfire_wait: Option<f32>,
+    /// Per-node `DreamBlock` tween state, in map entity order.
+    moving_dream_blocks: Vec<MovingDreamBlockState>,
 }
 
 /// `FloatySpaceBlock.sinkTimer = 0.3f` (`FloatySpaceBlock.cs:247`): a rider re-arms the sink each
@@ -2597,6 +2622,7 @@ fn initialize_room_coroutines(map: &mut Map) -> RoomCoroutineState {
         .collect();
     let moving_platforms = initialize_moving_platforms(map);
     let clutter_switches = initialize_clutter_switches(map);
+    let moving_dream_blocks = initialize_moving_dream_blocks(map);
     RoomCoroutineState {
         crumble_blocks,
         floaty_blocks,
@@ -2611,6 +2637,7 @@ fn initialize_room_coroutines(map: &mut Map) -> RoomCoroutineState {
         granny_outside_talking: false,
         granny_inside_talking: false,
         campfire_wait: None,
+        moving_dream_blocks,
     }
 }
 
@@ -4115,59 +4142,84 @@ fn on_dash_collide(
             // `NormalCollision` - the dash is neither rebound nor cancelled, the
             // player just stops against the button.
             if direction == map.entities[entity_index].direction {
-                // `MoveTo(pressedTarget)` (`:203`) is an exact whole-pixel move,
-                // `Collidable = false` (`:204`) and `Position -= pressDirection *
-                // 2f` (`:205`) leave the collider six pixels along the press
-                // direction - and unreachable, because the entity is no longer
-                // collidable. Vanilla's own `Awake` restore (`:132-134`) puts a
-                // persistent switch back at exactly that position with
-                // `Collidable = false` too, so the parked position is the whole
-                // observable effect (`park_entity` is how `ExitBlock`,
-                // `InvisibleBarrier`, `CassetteBlock` and `FallingBlock` model
-                // their own collidable flags).
-                //
-                // The gate fan-out that follows (`:208-221`) needs that pressed
-                // position for `GetGate`'s nearest-gate search, so it is read off
-                // the collider before the entity is parked.
-                let (old_bounds, press_direction) = {
-                    let entity = &map.entities[entity_index];
-                    (entity.bounds, entity.direction)
-                };
-                let pressed_position = Vec2::new(
-                    old_bounds.x + press_direction.x * 6.0,
-                    old_bounds.y + press_direction.y * 6.0,
-                );
-                // `OnDashed` calls `MoveTo(pressedTarget)` *before* setting
-                // `Collidable = false` (`DashSwitch.cs:203-204`). The switch is a
-                // Solid whose Platform.MoveTo runs MoveToX then MoveToY with a
-                // whole-pixel move of eight pixels along `pressDirection`, so a
-                // player riding/overlapping it is carried or pushed exactly as
-                // any other moving Solid would (`Solid.MoveHExact`/`MoveVExact`).
-                // This is observable for a down-dash onto a floor switch: the
-                // press drags the rider down onto the floor beneath the button
-                // and the resulting OnCollideV then performs the grounded
-                // diagonal-to-horizontal dash conversion.
-                let dx = press_direction.x * 8.0;
-                let dy = press_direction.y * 8.0;
-                if dx != 0.0 || dy != 0.0 {
-                    let env = solid_collision_env(map, entity_index);
-                    let mut moving_bounds = old_bounds;
-                    let dt = p.frame_delta_time;
-                    if dx != 0.0 {
-                        let lift = Vec2::new(dx / dt, 0.0);
-                        move_runtime_solid_exact(p, &mut moving_bounds, &env, true, dx, lift);
-                    }
-                    if dy != 0.0 {
-                        let lift = Vec2::new(0.0, dy / dt);
-                        move_runtime_solid_exact(p, &mut moving_bounds, &env, false, dy, lift);
-                    }
-                }
-                park_entity(&mut map.entities[entity_index]);
-                dash_switch_open_gates(p, map, entity_index, pressed_position, true);
+                dash_switch_press(p, map, entity_index);
             }
             Some(DashCollision::NormalCollision)
         }
         _ => None,
+    }
+}
+
+/// The body of `DashSwitch.OnDashed` (`DashSwitch.cs:195-229`) for a switch
+/// whose press direction already matches: `MoveTo(pressedTarget)` is an exact
+/// whole-pixel move of eight pixels along `pressDirection`, `Collidable =
+/// false` and `Position -= pressDirection * 2f` park the six-pixel-advanced
+/// collider, then the gate fan-out opens its `NearestSwitch` gate.
+fn dash_switch_press(p: &mut PlayerSnapshot, map: &mut Map, entity_index: usize) {
+    let (old_bounds, press_direction) = {
+        let entity = &map.entities[entity_index];
+        (entity.bounds, entity.direction)
+    };
+    let pressed_position = Vec2::new(
+        old_bounds.x + press_direction.x * 6.0,
+        old_bounds.y + press_direction.y * 6.0,
+    );
+    // `OnDashed` calls `MoveTo(pressedTarget)` *before* setting
+    // `Collidable = false` (`DashSwitch.cs:203-204`). The switch is a
+    // Solid whose Platform.MoveTo runs MoveToX then MoveToY with a
+    // whole-pixel move of eight pixels along `pressDirection`, so a
+    // player riding/overlapping it is carried or pushed exactly as
+    // any other moving Solid would (`Solid.MoveHExact`/`MoveVExact`).
+    // This is observable for a down-dash onto a floor switch: the
+    // press drags the rider down onto the floor beneath the button
+    // and the resulting OnCollideV then performs the grounded
+    // diagonal-to-horizontal dash conversion.
+    let dx = press_direction.x * 8.0;
+    let dy = press_direction.y * 8.0;
+    if dx != 0.0 || dy != 0.0 {
+        let env = solid_collision_env(map, entity_index);
+        let mut moving_bounds = old_bounds;
+        let dt = p.frame_delta_time;
+        if dx != 0.0 {
+            let lift = Vec2::new(dx / dt, 0.0);
+            move_runtime_solid_exact(p, &mut moving_bounds, &env, true, dx, lift);
+        }
+        if dy != 0.0 {
+            let lift = Vec2::new(0.0, dy / dt);
+            move_runtime_solid_exact(p, &mut moving_bounds, &env, false, dy, lift);
+        }
+    }
+    park_entity(&mut map.entities[entity_index]);
+    dash_switch_open_gates(p, map, entity_index, pressed_position, true);
+}
+
+/// `DashSwitch.Update` (`DashSwitch.cs:151-193`), the side == `Sides.Down`
+/// branch only: an unpressed down-facing switch whose top the player stands on
+/// (`GetPlayerOnTop()`) calls `OnDashed(playerOnTop, Vector2.UnitY)` as soon as
+/// `playerOnTop.Holding != null` (`:158-164`), i.e. a switch pressed by a
+/// holder's weight while carrying a Theo crystal or Glider. Without a held
+/// object the button only creeps toward `startY + 2f` (`:165-177`); that
+/// sub-pixel press-in is not modelled here.
+fn advance_dash_switches(p: &mut PlayerSnapshot, map: &mut Map) {
+    if !holding_holdable(p) {
+        return;
+    }
+    let indices: Vec<usize> = map
+        .entities
+        .iter()
+        .enumerate()
+        .filter(|(_, entity)| {
+            entity.kind == EntityKind::DashSwitch
+                && entity.direction == Vec2::new(0.0, 1.0)
+                && entity.bounds.x != PARKED_ENTITY_POSITION
+        })
+        .map(|(index, _)| index)
+        .collect();
+    for entity_index in indices {
+        let bounds = map.entities[entity_index].bounds;
+        if player_on_top_of_solid(p, bounds) {
+            dash_switch_press(p, map, entity_index);
+        }
     }
 }
 
@@ -5525,6 +5577,27 @@ struct MovingPlatformState {
 
 const MOVING_PLATFORM_TWEEN_DURATION: f32 = 2.0;
 
+/// One `DreamBlock` with a map node while the player owns the DreamDash
+/// inventory: `DreamBlock.Added` (`DreamBlock.cs:86-118`) installs a
+/// `Tween.TweenMode.YoyoLooping` `Ease.SineInOut` tween of duration
+/// `distance / 12` (`/ 36` when `fastMoving`) whose `OnUpdate` calls
+/// `MoveTo(Vector2.Lerp(start, node, t.Eased))`. `DreamBlock` has depth
+/// `-11000` (`DreamBlock.cs:63`), so its own `Update` (which drives the
+/// `Tween` component) runs before `Player.Update`.
+#[derive(Clone, Copy)]
+struct MovingDreamBlockState {
+    entity_index: usize,
+    start: Vec2,
+    end: Vec2,
+    duration: f32,
+    time_left: f32,
+    reverse: bool,
+    /// `Platform.movementCounter` (`Platform.cs:11`) of this block.
+    remainder: Vec2,
+    /// `Platform.LiftSpeed` after the frame's `MoveTo`.
+    lift_speed: Vec2,
+}
+
 /// `Spring.BounceAnimate` -> `staticMover.TriggerPlatform()` -> `StaticMover.TriggerPlatform`
 /// -> `Platform.OnStaticMoverTrigger` (`Spring.cs:160`, `StaticMover.cs:83-88`):
 ///
@@ -5618,6 +5691,109 @@ fn initialize_moving_platforms(map: &Map) -> Vec<MovingPlatformState> {
             })
         })
         .collect()
+}
+
+/// `DreamBlock.Added`'s yoyo tween (`DreamBlock.cs:86-118`): a node DreamBlock
+/// whose room was entered while the player owns the DreamDash inventory starts
+/// a `YoyoLooping` `Ease.SineInOut` tween from its map position to its first
+/// node, lasting `Vector2.Distance(start, end) / 12f` (`/ 3f` for fastMoving).
+fn initialize_moving_dream_blocks(map: &Map) -> Vec<MovingDreamBlockState> {
+    map.entities
+        .iter()
+        .enumerate()
+        .filter(|(_, entity)| entity.kind == EntityKind::DreamBlock && !entity.nodes.is_empty())
+        .filter_map(|(entity_index, entity)| {
+            let start = Vec2::new(entity.bounds.x, entity.bounds.y);
+            let end = *entity.nodes.first()?;
+            let mut duration = vector_length(Vec2::new(end.x - start.x, end.y - start.y)) / 12.0;
+            if entity.direction.x != 0.0 {
+                duration /= 3.0;
+            }
+            if duration <= 0.0 {
+                duration = 1.0e-6;
+            }
+            Some(MovingDreamBlockState {
+                entity_index,
+                start,
+                end,
+                duration,
+                // `Tween.Start()` (`Tween.cs:186-193`): TimeLeft = Duration, Reverse = false.
+                time_left: duration,
+                reverse: false,
+                remainder: Vec2::default(),
+                lift_speed: Vec2::default(),
+            })
+        })
+        .collect()
+}
+
+/// `Tween.Update` (`Tween.cs:122-178`) for a `YoyoLooping` `DreamBlock` plus
+/// `Platform.MoveTo`'s `MoveToX`/`MoveToY` (`Platform.cs:241-245`, `:159-207`).
+fn advance_moving_dream_blocks(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    states: &mut [MovingDreamBlockState],
+) {
+    if states.is_empty() {
+        return;
+    }
+    let dt = p.frame_delta_time;
+    for state in states.iter_mut() {
+        let entity_index = state.entity_index;
+        if entity_index >= map.entities.len() {
+            continue;
+        }
+        state.time_left -= dt;
+        let mut percent = state.time_left.max(0.0) / state.duration;
+        if !state.reverse {
+            percent = 1.0 - percent;
+        }
+        let eased = ease_sine_in_out(percent);
+        let target_x = state.start.x + (state.end.x - state.start.x) * eased;
+        let target_y = state.start.y + (state.end.y - state.start.y) * eased;
+        let env = solid_collision_env(map, entity_index);
+        state.lift_speed = Vec2::default();
+        let safe_dt = if dt != 0.0 { dt } else { 1.0 };
+        // MoveToX -> Platform.MoveH(target.x - ExactPosition.x).
+        let bounds = map.entities[entity_index].bounds;
+        let move_x = target_x - (bounds.x + state.remainder.x);
+        state.lift_speed.x = move_x / safe_dt;
+        state.remainder.x += move_x;
+        let step_x = state.remainder.x.round_ties_even();
+        if step_x != 0.0 {
+            state.remainder.x -= step_x;
+            move_runtime_solid_exact(
+                p,
+                &mut map.entities[entity_index].bounds,
+                &env,
+                true,
+                step_x,
+                state.lift_speed,
+            );
+        }
+        // MoveToY -> Platform.MoveV(target.y - ExactPosition.y).
+        let bounds = map.entities[entity_index].bounds;
+        let move_y = target_y - (bounds.y + state.remainder.y);
+        state.lift_speed.y = move_y / safe_dt;
+        state.remainder.y += move_y;
+        let step_y = state.remainder.y.round_ties_even();
+        if step_y != 0.0 {
+            state.remainder.y -= step_y;
+            move_runtime_solid_exact(
+                p,
+                &mut map.entities[entity_index].bounds,
+                &env,
+                false,
+                step_y,
+                state.lift_speed,
+            );
+        }
+        // Tween.Update tail: YoyoLooping -> Start(!Reverse).
+        if state.time_left <= 0.0 {
+            state.time_left = state.duration;
+            state.reverse = !state.reverse;
+        }
+    }
 }
 
 /// `Player.MoveHExact`/`MoveVExact` (inherited `Actor.cs:210-289`) as called from
@@ -6940,6 +7116,29 @@ fn move_runtime_solid_exact(
         bounds.x += amount;
     } else {
         bounds.y += amount;
+    }
+    // `Player.TreatNaive` is true exactly in `StDreamDash` (`DreamDashBegin`/
+    // `DreamDashEnd`, Player.cs:5142/5164): `Solid.MoveHExact`/`MoveVExact`
+    // (`Solid.cs:179-200`, `224-245`) skip the squish/`Move*Exact` push branch
+    // for a naive actor (the condition is `!entity.TreatNaive &&
+    // CollideCheck(...)`) and instead move a rider with `NaiveMove(Unit * move)`
+    // - the same `round_ties_even` on `movementCounter` as `Player.NaiveMove`.
+    if p.state == PlayerState::DreamDash {
+        if riding {
+            if horizontal {
+                p.movement_remainder.x += amount;
+                let step = p.movement_remainder.x.round_ties_even();
+                p.movement_remainder.x -= step;
+                p.pos.x += step;
+            } else {
+                p.movement_remainder.y += amount;
+                let step = p.movement_remainder.y.round_ties_even();
+                p.movement_remainder.y -= step;
+                p.pos.y += step;
+            }
+            set_lift_speed(p, lift_speed);
+        }
+        return;
     }
 
     let mut player = current_player_rect(p, p.pos.x, p.pos.y);
@@ -10571,6 +10770,7 @@ fn advance_post_player_entities(
         p.booster_reuse_timer = p.booster_reuse_timer.max(1.0);
     }
     advance_moving_platforms(p, map, attachments, &mut room.moving_platforms);
+    advance_dash_switches(p, map);
     advance_zip_movers(p, map, attachments);
     advance_swap_blocks(p, map, attachments, room);
     advance_clutter_switches(p, map, &mut room.clutter_switches);
@@ -10798,6 +10998,9 @@ fn step(
     // thresholds before its PlayerCollider can fire later in the frame.
     advance_killboxes(p, map);
     advance_badeline_boost_relocation(p);
+    // `DreamBlock` depth -11000 (`DreamBlock.cs:63`): its `Added` yoyo tween
+    // updates (and its `MoveTo` pushes/carries riders) before `Player.Update`.
+    advance_moving_dream_blocks(p, map, &mut room.moving_dream_blocks);
     // `WindController` is a depth-0 entity like the Player and the Bumpers.
     // Where it lands relative to `Player` in the entity list's equal-depth order
     // differs per room visit: it is not a function of the entry kind alone. The
@@ -13121,13 +13324,18 @@ fn boost_update(p: &mut PlayerSnapshot, input: InputState, map: &mut Map) {
     // `BoostingPlayer` guard until that dash has ended.
     p.booster_boosting = true;
     if p.boost_red {
-        begin_red_dash(p, manual.then_some(input), !manual);
+        begin_red_dash(p, manual.then_some(input), !manual, map);
     } else {
         begin_dash(p, input, false, !manual, map);
     }
 }
 
-fn begin_red_dash(p: &mut PlayerSnapshot, input: Option<InputState>, delayed_coroutine: bool) {
+fn begin_red_dash(
+    p: &mut PlayerSnapshot,
+    input: Option<InputState>,
+    delayed_coroutine: bool,
+    map: &Map,
+) {
     if let Some(input) = input {
         p.demo_dashed = input.crouch_dash_pressed;
         p.last_aim = input_aim(input, p.facing);
@@ -13142,7 +13350,14 @@ fn begin_red_dash(p: &mut PlayerSnapshot, input: Option<InputState>, delayed_cor
     p.dash_refill_cooldown_timer = 0.1;
     p.freeze_timer = 0.05;
     p.state_timer = p.frame_delta_time * if delayed_coroutine { 2.0 } else { 1.0 };
-    p.ducking = false;
+    // `Player.RedDashBegin` (`Player.cs:4748-4767`): `if (!onGround &&
+    // CanUnDuck) Ducking = false;` - a red dash from a standing (grounded)
+    // duck keeps the duck hitbox. Clearing it unconditionally made the
+    // 8x11 collider touch the JumpThru the player was rising through in
+    // MirrorTemple a-03 and applied the JumpThru assist to the wrong frame.
+    if !p.on_ground && can_unduck(p, map) {
+        p.ducking = false;
+    }
 }
 
 fn red_dash_update(
@@ -17382,6 +17597,11 @@ fn load_transition_room(
     room_state.granny_outside_talking = destination_coroutines.granny_outside_talking;
     room_state.granny_inside_talking = destination_coroutines.granny_inside_talking;
     room_state.campfire_wait = destination_coroutines.campfire_wait;
+    room_state.moving_dream_blocks = if p.can_dream_dash {
+        destination_coroutines.moving_dream_blocks
+    } else {
+        Vec::new()
+    };
     // A `SinkingPlatform`'s entity index and its speed/riseTimer/startY state belong to the
     // destination room's own entity list and Awake position, like the gates above.
     room_state.sinking_platforms = destination_coroutines.sinking_platforms;
@@ -17901,7 +18121,11 @@ fn approach_vector(value: Vec2, target: Vec2, max_move: f32) -> Vec2 {
 }
 
 fn angle(value: Vec2) -> f32 {
-    value.y.atan2(value.x)
+    // `Calc.Angle` (`Monocle/Calc.cs:1016-1019`): `(float)Math.Atan2(Y, X)`
+    // computes the arctangent in double and narrows. `f32::atan2` uses a
+    // single-precision routine whose last bits differ; in `StStarFly` that
+    // drifts the speed direction by 1 ulp per frame into a `MoveV` tie.
+    (value.y as f64).atan2(value.x as f64) as f32
 }
 
 fn rotate_towards(value: Vec2, target_angle: f32, max_move: f32) -> Vec2 {
@@ -17919,7 +18143,13 @@ fn rotate_towards(value: Vec2, target_angle: f32, max_move: f32) -> Vec2 {
         current_angle + difference.clamp(-max_move, max_move)
     };
     let len = length(value);
-    Vec2::new(next_angle.cos() * len, next_angle.sin() * len)
+    // `Calc.AngleToVector` (`Monocle/Calc.cs:853-856`): `(float)Math.Cos(x) *
+    // length` - the cosine/sine are taken in double and narrowed before the
+    // f32 multiply.
+    Vec2::new(
+        (next_angle as f64).cos() as f32 * len,
+        (next_angle as f64).sin() as f32 * len,
+    )
 }
 
 #[cfg(test)]
@@ -22948,6 +23178,7 @@ mod tests {
                 granny_outside_talking: false,
                 granny_inside_talking: false,
                 campfire_wait: None,
+                moving_dream_blocks: Vec::new(),
             },
         );
         assert!(!player.invisible_barriers[0].initialized);
@@ -22973,6 +23204,7 @@ mod tests {
                 granny_outside_talking: false,
                 granny_inside_talking: false,
                 campfire_wait: None,
+                moving_dream_blocks: Vec::new(),
             },
         )
         .unwrap();
@@ -23794,6 +24026,7 @@ mod tests {
                 granny_outside_talking: false,
                 granny_inside_talking: false,
                 campfire_wait: None,
+                moving_dream_blocks: Vec::new(),
             },
         )
         .unwrap();
@@ -23832,6 +24065,7 @@ mod tests {
                 granny_outside_talking: false,
                 granny_inside_talking: false,
                 campfire_wait: None,
+                moving_dream_blocks: Vec::new(),
             },
         )
         .unwrap();
@@ -27317,6 +27551,7 @@ mod tests {
                 granny_outside_talking: false,
                 granny_inside_talking: false,
                 campfire_wait: None,
+                moving_dream_blocks: Vec::new(),
             },
         );
 
@@ -27350,6 +27585,7 @@ mod tests {
                 granny_outside_talking: false,
                 granny_inside_talking: false,
                 campfire_wait: None,
+                moving_dream_blocks: Vec::new(),
             },
         )
         .unwrap();
@@ -27649,6 +27885,7 @@ mod tests {
         granny_outside_talking: false,
         granny_inside_talking: false,
         campfire_wait: None,
+        moving_dream_blocks: Vec::new(),
     };
         begin_transition(
             &mut p,
