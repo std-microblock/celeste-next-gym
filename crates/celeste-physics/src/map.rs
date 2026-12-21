@@ -2536,14 +2536,17 @@ fn map_from_binary_inner(
                         )
                     }
                     // `DreamBlock(EntityData data, Vector2 offset)` (`DreamBlock.cs:81-84`)
-                    // forwards `fastMoving` and `oneUse`; the yoyo tween runs only when the
-                    // player owns DreamDash and a `node` exists. `direction` carries
-                    // `(fastMoving, oneUse)` for `sim::initialize_moving_dream_blocks`.
+                    // forwards `fastMoving`, `oneUse` and `below`; the yoyo tween runs only when
+                    // the player owns DreamDash and a `node` exists. `direction.x` carries
+                    // `fastMoving`; `direction.y` carries `oneUse` (1) plus `below` (2)
+                    // (`DreamBlock.cs:67-69`: `below` blocks use depth +5000 instead of -11000,
+                    // which decides whether the block updates before or after the Player).
                     "dreamBlock" => (
                         Rect::new(ex, ey, raw_width, raw_height),
                         Vec2::new(
                             if attr_bool(el, "fastMoving", false) { 1.0 } else { 0.0 },
-                            if attr_bool(el, "oneUse", false) { 1.0 } else { 0.0 },
+                            (if attr_bool(el, "oneUse", false) { 1.0 } else { 0.0 })
+                                + (if attr_bool(el, "below", false) { 2.0 } else { 0.0 }),
                         ),
                     ),
                     _ => (Rect::new(ex, ey, raw_width, raw_height), Vec2::default()),

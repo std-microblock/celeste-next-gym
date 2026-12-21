@@ -633,7 +633,12 @@ impl Simulator {
         far.pos = Vec2::new(-1_000_000.0, -1_000_000.0);
         far.frame_delta_time = delta;
         for _ in 0..updates {
-            advance_moving_dream_blocks(&mut far, &mut self.runtime_map, &mut self.room.moving_dream_blocks);
+            advance_moving_dream_blocks(
+                &mut far,
+                &mut self.runtime_map,
+                &mut self.room.moving_dream_blocks,
+                None,
+            );
         }
         self.snapshot.frame_delta_time = saved;
     }
@@ -6174,13 +6179,21 @@ struct MovingPlatformState {
 
 const MOVING_PLATFORM_TWEEN_DURATION: f32 = 2.0;
 
+/// `DreamBlock.cs:67-69`: `below` blocks keep depth +5000 instead of -11000;
+/// `direction.y` stores `oneUse` (1) plus `below` (2).
+fn dream_block_below(entity: &crate::Entity) -> bool {
+    (entity.direction.y as i32) & 2 != 0
+}
+
 /// One `DreamBlock` with a map node while the player owns the DreamDash
 /// inventory: `DreamBlock.Added` (`DreamBlock.cs:86-118`) installs a
 /// `Tween.TweenMode.YoyoLooping` `Ease.SineInOut` tween of duration
 /// `distance / 12` (`/ 36` when `fastMoving`) whose `OnUpdate` calls
 /// `MoveTo(Vector2.Lerp(start, node, t.Eased))`. `DreamBlock` has depth
-/// `-11000` (`DreamBlock.cs:63`), so its own `Update` (which drives the
-/// `Tween` component) runs before `Player.Update`.
+/// `-11000` (`DreamBlock.cs:63`) or `+5000` when `below` (`:67-69`); the
+/// entity list runs larger depth first, so a normal block's `Update` (which
+/// drives the `Tween` component) lands after `Player.Update` except while the
+/// Player's own depth is lower (DreamDash -12000, intro cutscenes -1000000).
 #[derive(Clone, Copy)]
 struct MovingDreamBlockState {
     entity_index: usize,
@@ -6330,6 +6343,7 @@ fn advance_moving_dream_blocks(
     p: &mut PlayerSnapshot,
     map: &mut Map,
     states: &mut [MovingDreamBlockState],
+    below_only: Option<bool>,
 ) {
     if states.is_empty() {
         return;
@@ -6339,6 +6353,11 @@ fn advance_moving_dream_blocks(
         let entity_index = state.entity_index;
         if entity_index >= map.entities.len() {
             continue;
+        }
+        if let Some(want_below) = below_only {
+            if dream_block_below(&map.entities[entity_index]) != want_below {
+                continue;
+            }
         }
         state.time_left -= dt;
         let mut percent = state.time_left.max(0.0) / state.duration;
@@ -13912,6 +13931,7 @@ fn advance_post_player_entities(
     cassette_freeze_advance: Option<f32>,
     cassette_order: u8,
     clouds_already_advanced: bool,
+    moving_dream_blocks_already_advanced: bool,
 ) {
     // Booster.BoostRoutine runs after Player.Update. It retains
     // BoostingPlayer throughout Dash/RedDash, then releases the player and
@@ -13998,6 +14018,11 @@ fn advance_post_player_entities(
         advance_cassette_blocks(p, map, attachments);
     }
     advance_spinners(p, map, attachments);
+    // `DreamBlock` depth -11000 (`DreamBlock.cs:63`) updates after Player.Update unless the
+    // Player is in DreamDash (depth -12000), in which case `step` already advanced it.
+    if !moving_dream_blocks_already_advanced {
+        advance_moving_dream_blocks(p, map, &mut room.moving_dream_blocks, Some(false));
+    }
     advance_campfire_cutscene(p, &mut room.campfire_wait);
 }
 
@@ -14357,9 +14382,6 @@ fn step(
     // thresholds before its PlayerCollider can fire later in the frame.
     advance_killboxes(p, map);
     advance_badeline_boost_relocation(p);
-    // `DreamBlock` depth -11000 (`DreamBlock.cs:63`): its `Added` yoyo tween
-    // updates (and its `MoveTo` pushes/carries riders) before `Player.Update`.
-    advance_moving_dream_blocks(p, map, &mut room.moving_dream_blocks);
     // `WindController` is a depth-0 entity like the Player and the Bumpers.
     // Where it lands relative to `Player` in the entity list's equal-depth order
     // differs per room visit: it is not a function of the entry kind alone. The
@@ -14399,6 +14421,28 @@ fn step(
             advance_cassette_manager(p, map, attachments);
         }
         _ => {}
+    }
+    // `DreamBlock` depth -11000 (`DreamBlock.cs:63`; `below` blocks sit at +5000, `:69`)
+    // against Player depth 0 (`Player.cs:1121`): `EntityList.CompareDepth` sorts larger
+    // actualDepth first, so the blocks' `Added` yoyo tween updates after `Player.Update`
+    // normally, but before it while `DreamDashBegin`/`DreamDashEnd` hold Player at
+    // depth -12000/0 (`Player.cs:5143,5153`). The state read here is the one the entity
+    // list was sorted with at the start of the frame.
+    // `below` blocks (depth 5000, `DreamBlock.cs:67-69`) always update before
+    // the Player (depth <= 0). Normal blocks (-11000) only precede it while the
+    // Player's depth is lower: DreamDash (-12000, `Player.cs:5143`), the
+    // intro/moon cutscenes (-1000000, `Player.cs:5999,6084,6124`) and the
+    // cassette-fly coroutine (-2000000, `Player.cs:5623`).
+    advance_moving_dream_blocks(p, map, &mut room.moving_dream_blocks, Some(true));
+    let moving_dream_blocks_before_player = matches!(
+        p.state,
+        PlayerState::DreamDash
+            | PlayerState::IntroJump
+            | PlayerState::IntroRespawn
+            | PlayerState::CassetteFly
+    );
+    if moving_dream_blocks_before_player {
+        advance_moving_dream_blocks(p, map, &mut room.moving_dream_blocks, Some(false));
     }
     // `IntroJumpCoroutine` / `IntroRespawnBegin` lower Player's depth to
     // -1000000 (`Player.cs:5999`, `:6124`), below Cloud/Platform (-9000), so
@@ -14665,6 +14709,7 @@ fn step(
         cassette_freeze_advance,
         cassette_order,
         clouds_before_player,
+        moving_dream_blocks_before_player,
     );
             p.on_ground = grounded(p, map);
             return Ok(());
@@ -14875,6 +14920,7 @@ fn step(
         cassette_freeze_advance,
         cassette_order,
         clouds_before_player,
+        moving_dream_blocks_before_player,
     );
     p.on_ground = grounded(p, map);
     // Player.Update's last statement (`Player.cs:1945`): windMovedUp only
