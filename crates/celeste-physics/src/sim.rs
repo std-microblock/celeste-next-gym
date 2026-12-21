@@ -12854,6 +12854,7 @@ fn advance_post_player_entities(
     room: &mut RoomCoroutineState,
     cassette_freeze_advance: Option<f32>,
     cassette_order: u8,
+    clouds_already_advanced: bool,
 ) {
     // Booster.BoostRoutine runs after Player.Update. It retains
     // BoostingPlayer throughout Dash/RedDash, then releases the player and
@@ -12897,7 +12898,9 @@ fn advance_post_player_entities(
     advance_rising_lavas(p, map);
     advance_sandwich_lavas(p, map);
     advance_gliders(p, map);
-    advance_clouds(p, map);
+    if !clouds_already_advanced {
+        advance_clouds(p, map);
+    }
     advance_seekers(p, map, input);
     if p.player_before_bumpers {
         advance_player_seeker(p, map, input);
@@ -13329,6 +13332,17 @@ fn step(
         }
         _ => {}
     }
+    // `IntroJumpCoroutine` / `IntroRespawnBegin` lower Player's depth to
+    // -1000000 (`Player.cs:5999`, `:6124`), below Cloud/Platform (-9000), so
+    // during those states the cloud updates before Player.Update rather than
+    // after it.
+    let clouds_before_player = matches!(
+        p.state,
+        PlayerState::IntroJump | PlayerState::IntroRespawn
+    );
+    if clouds_before_player {
+        advance_clouds(p, map);
+    }
     // Player.Update checks the force-move timer before subtracting DeltaTime,
     // and keeps the forced direction for that whole frame even when the
     // subtraction reaches zero.
@@ -13564,7 +13578,16 @@ fn step(
         advance_star_jump_blocks(p, map, attachments, &mut room.star_jump_blocks);
             advance_crumble_blocks(p, map, crumble_blocks);
         advance_switch_gates(p, map, room, attachments);
-    advance_post_player_entities(p, map, input, attachments, room, cassette_freeze_advance, cassette_order);
+    advance_post_player_entities(
+        p,
+        map,
+        input,
+        attachments,
+        room,
+        cassette_freeze_advance,
+        cassette_order,
+        clouds_before_player,
+    );
             p.on_ground = grounded(p, map);
             return Ok(());
         }
@@ -13758,7 +13781,16 @@ fn step(
         advance_star_jump_blocks(p, map, attachments, &mut room.star_jump_blocks);
         advance_crumble_blocks(p, map, crumble_blocks);
     advance_switch_gates(p, map, room, attachments);
-    advance_post_player_entities(p, map, input, attachments, room, cassette_freeze_advance, cassette_order);
+    advance_post_player_entities(
+        p,
+        map,
+        input,
+        attachments,
+        room,
+        cassette_freeze_advance,
+        cassette_order,
+        clouds_before_player,
+    );
     p.on_ground = grounded(p, map);
     // Player.Update's last statement (`Player.cs:1945`): windMovedUp only
     // describes the current frame's WindMover push.
