@@ -5226,3 +5226,16 @@ classes (`worklist-r4a-202.md`): `pos+speed|StNormal` 46, `pos|StNormal` 20, `po
 `dashes+speed|StNormal` 7, `speed|StNormal` 6, `pos|StClimb` 5, ... Known leads: CassetteBlockManager chapter
 beat phase (several classes), Seeker AI (MirrorTemple c-*/d-*/e-*), AngryOshiro chase, PlayerSeeker (void x2),
 StPickup carryOffset/Sprite.CarryYOffset, LiftBoost/timing residuals, MoveBlock/Cloud/FinalBoss rooms.
+
+### Round 5 FINAL (merged into master `2a5384f`)
+
+After reverting posnormal5's `b3ec755` (`6dbc4ce`: MoveBlock fast/canSteer attrs, squish pusher, DreamBlock depth order, inactive gondola JumpThru) on wip, re-cherry-picking the original cassette5 commit (`062bf8c` -> `2a5384f`) and a proper full gate:
+
+| trace | ok | mismatch | unsupported | no_live_window | frames | exact | improved / identical / regressed (vs r4b `2739442`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 202 (v8) | **1274** (+39) | 193 (52 StAttract + 141 actionable) | 0 | 1 | **334,517** (+10,765) | **334,269** (+10,798) | **65 / 1403 / 0** |
+| 100pct (v7) | **777** (+23) | 141 | 0 | 0 | **198,703** (+8,091) | **198,527** (+8,108) | **44 / 874 / 0** |
+| 1a (v7) | **20/20** | 0 | 0 | 0 | 2,423 | 2,423 | unchanged |
+
+`cargo test -p celeste-physics --release --lib`: 382 passed. Reports `r5d-202.json` / `r5d-100pct.json` / `r5d-1a.json`, `segdiff-r5d-*.json`.
+Notes: reverting `b3ec755` cost 10 ok relative to the `9f62d40` tip (1284) but removed the 02b x2 / g-02 regressions (both were caused by its DreamBlock state-dependent depth order; the last "02b 324/323 tail" was an artifact of a slice combining two far-apart segments - single-segment slices are 323/323 and 325/325 ok on both master and wip). Its other pieces (MoveBlock fast/canSteer, squish pusher, inactive gondola JumpThru) should be re-tried separately later. `wip-round5` and master both point at `2a5384f`.
