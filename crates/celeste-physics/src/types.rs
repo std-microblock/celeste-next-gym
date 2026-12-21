@@ -1150,6 +1150,16 @@ pub struct PlayerSnapshot {
     /// when a downward dash lands on the `colorSwitch` solid: `Celeste.Freeze(0.2f)`,
     /// `BePressed()`'s 10 px drop and the colour's `ClutterBlockBase.Deactivate`.
     pub clutter_press_pending: Option<Rect>,
+    /// Index into the runtime `Map::solids` of the `ClutterSwitch` solid the
+    /// harness armed with `Simulator::press_clutter_switch`, so `OnCollideV` can
+    /// drop that exact runtime rectangle (whose `y` may already be sunk by
+    /// `ClutterSwitch.Update`) instead of searching for the entity's original
+    /// editor position.
+    pub clutter_press_solid: Option<usize>,
+    /// Index into `Map::solids` of the `ClutterSwitch` solid `OnDashed`'s
+    /// `BePressed()` dropped during this step; `advance_clutter_switches` folds
+    /// it into the switch's `pressed`/`atY` state after `Player.Update`.
+    pub clutter_pressed_solid: Option<usize>,
     /// Colour whose `ClutterBlockBase` solids the collision pass deactivated; the
     /// `Simulator::step` wrapper folds it into `clutter_cleared`.
     pub clutter_cleared_pending: Option<u8>,
@@ -1376,6 +1386,8 @@ impl Default for PlayerSnapshot {
             ascend_from: Vec2::default(),
             ascend_shake: None,
             clutter_press_pending: None,
+            clutter_press_solid: None,
+            clutter_pressed_solid: None,
             clutter_cleared_pending: None,
             temple_fall_landed: false,
             temple_fall_wait_frames: 0,

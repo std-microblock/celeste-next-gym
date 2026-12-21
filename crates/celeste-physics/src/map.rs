@@ -736,7 +736,7 @@ pub(crate) fn encode_celeste_rooms(
                 EntityKind::BadelineBoost => Some(element(
                     "badelineBoost",
                     [
-                        ("canSkip", BinaryValue::Bool(false)),
+                        ("canSkip", BinaryValue::Bool(entity.shielded)),
                         ("id", BinaryValue::Int(id)),
                         ("lockCamera", BinaryValue::Bool(false)),
                         ("x", BinaryValue::Int(x + width / 2)),
@@ -2418,6 +2418,15 @@ fn map_from_binary_inner(
                     variant: attr_text(el, "type").map(str::to_owned),
                     ..EntityVisual::default()
                 },
+                // `Level.LoadLevel` dispatches `npc` to `NPC(data, offset)` and the concrete
+                // behaviour is chosen by the `npc` attribute string (`granny_09_outside`,
+                // `granny_09_inside`, `theo_06_plateau`, ...). Keep it in `variant` so the
+                // simulator can run `NPC09_Granny_Outside/Inside.Update`'s cutscene trigger
+                // and recognise the `CS06_Campfire` room.
+                "npc" => EntityVisual {
+                    variant: attr_text(el, "npc").map(str::to_owned),
+                    ..EntityVisual::default()
+                },
                 _ => EntityVisual {
                     tile: match kind {
                         EntityKind::FallingBlock => Some(attr_char(el, "tiletype").unwrap_or('3')),
@@ -2477,7 +2486,12 @@ fn map_from_binary_inner(
                     // A-side ascent rooms). Only non-emptiness is physical, so
                     // it rides the otherwise-unused `shielded` slot.
                     || (kind == EntityKind::SummitBackgroundManager
-                        && attr_text(el, "cutscene").is_some_and(|s| !s.is_empty())),
+                        && attr_text(el, "cutscene").is_some_and(|s| !s.is_empty()))
+                    // `BadelineBoost(EntityData, offset)` forwards `data.Bool("canSkip")`
+                    // to its constructor (`BadelineBoost.cs:76-77`). `Update` uses it for
+                    // the 100 px look-ahead relocation (`:360`); no other reader of
+                    // `shielded` sees a BadelineBoost.
+                    || (kind == EntityKind::BadelineBoost && attr_bool(el, "canSkip", false)),
                 single_use: match kind {
                     EntityKind::RisingLava => attr_bool(el, "intro", false),
                     EntityKind::Refill => attr_bool(el, "oneUse", false),

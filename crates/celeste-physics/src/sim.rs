@@ -317,6 +317,7 @@ impl Simulator {
         position_moving_solids(&mut runtime_map, snapshot.moving_solid_time);
         sync_all_platform_static_movers(&snapshot, &mut runtime_map, &static_mover_attachments);
         ascend_manager_resume_anchor(&mut snapshot, &runtime_map);
+        resume_campfire_cutscene(&snapshot, &runtime_map, &mut room);
         Ok(Self {
             snapshot,
             runtime_map,
@@ -632,18 +633,20 @@ impl Simulator {
     /// `ClutterSwitch.BePressed`'s ten-pixel drop (`ClutterSwitch.cs:86-87`).
     fn clear_clutter_color(&mut self, color: usize) {
         remove_clutter_solids(&mut self.runtime_map, color);
-        for (rect, switch_color) in clutter_switch_rects(&self.runtime_map) {
-            if switch_color != Some(color) {
+        for switch in self.room.clutter_switches.iter_mut() {
+            if switch.color != Some(color) {
                 continue;
             }
-            if let Some(index) = self
-                .runtime_map
-                .solids
-                .iter()
-                .rposition(|solid| *solid == rect)
-            {
-                self.runtime_map.solids[index] =
-                    Rect::new(rect.x, rect.y + PRESSED_SWITCH_OFFSET, rect.width, rect.height);
+            // `ClutterSwitch.Added` (`ClutterSwitch.cs:70-81`) calls `BePressed()` when the
+            // room is loaded with the colour's flag already set: `pressed = true; atY += 10f;
+            // base.Y += 10f;` (`:83-93`). The runtime solid has not moved yet at anchor restore.
+            if switch.pressed {
+                continue;
+            }
+            switch.pressed = true;
+            switch.at_y += PRESSED_SWITCH_OFFSET;
+            if let Some(rect) = self.runtime_map.solids.get_mut(switch.solid_index) {
+                rect.y += PRESSED_SWITCH_OFFSET;
             }
         }
     }
@@ -1137,21 +1140,44 @@ impl Simulator {
     /// rest of `OnCollideV` (the falling-dash landing correction) sees the dropped
     /// switch exactly like the game. Returns the switch colour, if any.
     pub fn press_clutter_switch(&mut self, resting: Rect) -> Option<usize> {
-        let colors: Vec<usize> = clutter_switch_rects(&self.runtime_map)
-            .into_iter()
-            .filter_map(|(rect, color)| {
-                let color = color?;
-                (color < CLUTTER_COLORS
-                    && !self.clutter_cleared[color]
-                    && rect.intersects(resting))
-                .then_some(color)
+        // Resolve the tracked `ClutterSwitch` runtime solid this resting rectangle names, so
+        // the press drops the solid's current rectangle even if `ClutterSwitch.Update` has
+        // already sunk it below its editor position.
+        let tracked = self
+            .room
+            .clutter_switches
+            .iter()
+            .find(|switch| {
+                switch
+                    .color
+                    .is_some_and(|color| color < CLUTTER_COLORS && !self.clutter_cleared[color])
+                    && self
+                        .runtime_map
+                        .solids
+                        .get(switch.solid_index)
+                        .is_some_and(|solid| solid.intersects(resting))
             })
-            .collect();
-        if colors.is_empty() {
-            return None;
-        }
+            .map(|switch| (switch.solid_index, switch.color.unwrap_or(0)));
+        let (solid_index, color) = match tracked {
+            Some((solid_index, color)) => (Some(solid_index), color),
+            None => {
+                let colors: Vec<usize> = clutter_switch_rects(&self.runtime_map)
+                    .into_iter()
+                    .filter_map(|(rect, color)| {
+                        let color = color?;
+                        (color < CLUTTER_COLORS
+                            && !self.clutter_cleared[color]
+                            && rect.intersects(resting))
+                        .then_some(color)
+                    })
+                    .collect();
+                let color = colors.first().copied()?;
+                (None, color)
+            }
+        };
+        self.snapshot.clutter_press_solid = solid_index;
         self.snapshot.clutter_press_pending = Some(resting);
-        colors.first().copied()
+        Some(color)
     }
 
     pub fn run(&mut self, inputs: &[InputState], frames: u32) -> Result<(), SimulationError> {
@@ -2311,6 +2337,17 @@ struct RoomCoroutineState {
     sinking_platforms: Vec<SinkingPlatformState>,
     /// Per-`MovingPlatform` (`movingPlatform`) tween/sink state, in map entity order.
     moving_platforms: Vec<MovingPlatformState>,
+    /// Per-`ClutterSwitch` (`colorSwitch`) `Update` state, in map entity order.
+    clutter_switches: Vec<ClutterSwitchState>,
+    /// `NPC09_Granny_Outside.talking` (`NPC09_Granny_Outside.cs:15,53`): its `Update`
+    /// starts the Core entrance cutscene once, before the frame's `Player.Update`.
+    granny_outside_talking: bool,
+    /// `NPC09_Granny_Inside.talking` (`NPC09_Granny_Inside.cs:28,96`).
+    granny_inside_talking: bool,
+    /// `CS06_Campfire.Cutscene`'s `Coroutine.waitTimer` (`CS06_Campfire.cs:300-315`):
+    /// `Some(0.1 - dt)` after the opening `yield return 0.1f` wait, then `None` while
+    /// the `NaiveMove(UnitX * 32f * dt)` loop runs.
+    campfire_wait: Option<f32>,
 }
 
 /// `FloatySpaceBlock.sinkTimer = 0.3f` (`FloatySpaceBlock.cs:247`): a rider re-arms the sink each
@@ -2432,6 +2469,39 @@ struct SinkingPlatformState {
     remainder_y: f32,
 }
 
+/// One `Celeste.ClutterSwitch` (`colorSwitch`): a `Solid` (`ClutterSwitch.cs:9`) whose own
+/// `Update` sinks while the player is on top and floats back to `atY` otherwise
+/// (`ClutterSwitch.cs:95-129`). The collider is the runtime rectangle `add_clutter_solids`
+/// appends to `Map::solids`; `solid_index` is its position there and the rectangle's `y` is
+/// the switch's current `base.Y`.
+#[derive(Clone, Copy)]
+struct ClutterSwitchState {
+    /// Index into `Map::solids` of this switch's 32x16 `Solid` rectangle.
+    solid_index: usize,
+    /// `ClutterBlock.Colors` (`clutter_switch_color`), including `CLUTTER_COLORS` for Lightning.
+    color: Option<usize>,
+    /// `startY` (`ClutterSwitch.cs:29,53`): the constructor Y before any press.
+    start_y: f32,
+    /// `atY` (`:31`): the resting Y, `startY + 10` once `BePressed` ran (`:86`).
+    at_y: f32,
+    /// `speedY` (`:33`): approaches 70 while ridden and -150 while free.
+    speed_y: f32,
+    /// `pressed` (`:35`): set by `Added` when the colour is already cleared or by `OnDashed`.
+    pressed: bool,
+    /// `playerWasOnTop` (`:45`): only drives audio, kept so the Update branch is complete.
+    player_was_on_top: bool,
+    /// `Platform.movementCounter.Y` (`Platform.cs:11`) of the switch's `MoveTowardsY`.
+    remainder_y: f32,
+    /// `Coroutine.waitTimer` of the `AbsorbRoutine` started by `OnDashed`
+    /// (`ClutterSwitch.cs:152,167-253`): its first `MoveNext` (press frame) sets
+    /// `player.StateMachine.State = 11`, then `yield return 1.5f` holds the coroutine
+    /// for 1.5 s before `player.StateMachine.State = 0`. `None` when no routine runs.
+    absorb_wait_timer: Option<f32>,
+}
+
+/// `yield return 1.5f` before `player.StateMachine.State = 0` (`ClutterSwitch.cs:234-235`).
+const CLUTTER_ABSORB_STATE_WAIT: f32 = 1.5;
+
 /// One `TouchSwitch`'s `Switch` component: `Switch(groundReset: false)`, so it never deactivates.
 #[derive(Clone, Copy)]
 struct TouchSwitchState {
@@ -2526,6 +2596,7 @@ fn initialize_room_coroutines(map: &mut Map) -> RoomCoroutineState {
         })
         .collect();
     let moving_platforms = initialize_moving_platforms(map);
+    let clutter_switches = initialize_clutter_switches(map);
     RoomCoroutineState {
         crumble_blocks,
         floaty_blocks,
@@ -2536,6 +2607,10 @@ fn initialize_room_coroutines(map: &mut Map) -> RoomCoroutineState {
         fling_birds: Vec::new(),
         sinking_platforms,
         moving_platforms,
+        clutter_switches,
+        granny_outside_talking: false,
+        granny_inside_talking: false,
+        campfire_wait: None,
     }
 }
 
@@ -10451,6 +10526,7 @@ fn advance_post_player_entities(
     advance_moving_platforms(p, map, attachments, &mut room.moving_platforms);
     advance_zip_movers(p, map, attachments);
     advance_swap_blocks(p, map, attachments, room);
+    advance_clutter_switches(p, map, &mut room.clutter_switches);
     // `CoreModeToggle` has depth 2000 (`CoreModeToggle.cs:50`), so its own `Update` - the only
     // place its cooldown moves - runs after `Player.Update` in the same frame.
     advance_core_mode_toggles(p);
@@ -10479,6 +10555,7 @@ fn advance_post_player_entities(
     // LiftSpeed for that frame's grounded StarFly Jump.
     advance_cassette_manager(p, map, attachments);
     advance_spinners(p, map, attachments);
+    advance_campfire_cutscene(p, &mut room.campfire_wait);
 }
 
 fn step(
@@ -10832,6 +10909,7 @@ fn step(
     update_climb_hop_wait(p, map);
     prepare_lookout_player(p);
     advance_ascend_manager(p, map);
+    advance_npc_cutscene_trigger(p, map, room);
     // The Lookout and Booster are room entities which update before Player.
     // During DummyWalkToExact, its Booster PlayerCollider therefore observes
     // the preceding player position, unlike ordinary player-side callbacks.
@@ -11149,8 +11227,10 @@ fn step(
         p.speed = Vec2::default();
         update_badeline_boost(p, map);
     }
+    advance_badeline_boost_skips(p, map);
     // The armed ClutterSwitch press evidence belongs to this one frame only.
     p.clutter_press_pending = None;
+    p.clutter_press_solid = None;
     Ok(())
 }
 
@@ -11365,6 +11445,129 @@ fn advance_ascend_manager(p: &mut PlayerSnapshot, map: &Map) {
         }
         _ => {}
     }
+}
+
+/// `StateMachine.State = 11` assigned from a room-entity coroutine that runs *before*
+/// `Player.Update` (the depth-1000 `NPC`s). Runs the previous state's `End` callback and
+/// `DummyBegin`, the same way `Player.force_cutscene_state` and `force_cutscene_state`'s
+/// harness wrapper do.
+fn cutscene_enter_dummy(p: &mut PlayerSnapshot, room: &mut RoomCoroutineState) {
+    if p.state == PlayerState::Dummy {
+        return;
+    }
+    match p.state {
+        PlayerState::Normal => normal_end(p),
+        PlayerState::Dash | PlayerState::RedDash => {
+            if !p.dash_events_called {
+                p.dash_events_called = true;
+                if !p.booster_boosting {
+                    notify_swap_blocks_dash(room);
+                }
+            }
+            if p.state == PlayerState::Dash {
+                p.demo_dashed = false; // DashEnd (`Player.cs:4334-4338`)
+            }
+        }
+        PlayerState::Climb => {
+            p.wall_speed_retention_timer = 0.0; // ClimbEnd (`Player.cs:3911-3924`)
+        }
+        _ => {}
+    }
+    p.state = PlayerState::Dummy;
+    // DummyBegin (`Player.cs:5680-5685`).
+    p.dummy_moving = false;
+    p.dummy_gravity = true;
+}
+
+/// `NPC09_Granny_Outside.Update` (`NPC09_Granny_Outside.cs:44-58`) and
+/// `NPC09_Granny_Inside.Update` (`NPC09_Granny_Inside.cs:76-89`). Both `NPC`s have depth 1000
+/// (`NPC.cs:44`), so they update before the depth-0 Player: their proximity check sees the
+/// previous frame's `Player.Position` and the cutscene's first `TalkRoutine` step sets
+/// `player.StateMachine.State = 11` in time for this frame's `Player.Update` (`DummyUpdate`).
+fn advance_npc_cutscene_trigger(p: &mut PlayerSnapshot, map: &Map, room: &mut RoomCoroutineState) {
+    for (index, entity) in map.entities.iter().enumerate() {
+        if entity.name != "npc" {
+            continue;
+        }
+        let variant = map
+            .entity_visuals
+            .get(index)
+            .and_then(|visual| visual.variant.as_deref());
+        match variant {
+            Some("granny_09_outside") => {
+                // `if (!talking) { player = ...; if (player != null && player.X > base.X - 48f) ... }`
+                if !room.granny_outside_talking && p.pos.x > entity.bounds.x - 48.0 {
+                    room.granny_outside_talking = true;
+                    cutscene_enter_dummy(p, room);
+                }
+            }
+            Some("granny_09_inside") => {
+                // `if (!talking && conversation == 0) { ... Math.Abs(player.X - base.X) < 48f }`
+                // (`:78-84`). The session counter `granny` is 0 at the Core entrance.
+                if !room.granny_inside_talking && (p.pos.x - entity.bounds.x).abs() < 48.0 {
+                    room.granny_inside_talking = true;
+                    cutscene_enter_dummy(p, room);
+                    // `TalkRoutine`: `player.StateMachine.State = 11; player.Dashes = 1;`
+                    // (`NPC09_Granny_Inside.cs:101-103`).
+                    p.dashes = 1;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Rebuild the phase of `CS06_Campfire.Cutscene`'s opening `yield return 0.1f`
+/// (`CS06_Campfire.cs:287,300-315`) when the replay anchors on the chapter's first room.
+///
+/// `NPC06_Theo_Plateau.Awake` adds the cutscene during room load (`NPC06_Theo_Plateau.cs:20-26`),
+/// `OnBegin` puts the player at `level.Bounds.Left - 40` in `StDummy` (`CS06_Campfire.cs:274-275`)
+/// and its coroutine's first `MoveNext` on the anchor frame arms `waitTimer = 0.1`. The trace has
+/// no Level row for the engine frame right after the anchor (f=84101), but the coroutine still
+/// updated on it, so the timer enters the first replayed frame one `dt` further along.
+fn resume_campfire_cutscene(p: &PlayerSnapshot, map: &Map, room: &mut RoomCoroutineState) {
+    if p.state != PlayerState::Dummy {
+        return;
+    }
+    let has_theo_plateau = map.entities.iter().enumerate().any(|(index, entity)| {
+        entity.name == "npc"
+            && map
+                .entity_visuals
+                .get(index)
+                .and_then(|visual| visual.variant.as_deref())
+                == Some("theo_06_plateau")
+    });
+    if !has_theo_plateau || (p.pos.x - (map.bounds.x - 40.0)).abs() > 0.01 {
+        return;
+    }
+    room.campfire_wait = Some(0.1 - p.frame_delta_time);
+}
+
+/// The `CS06_Campfire.Cutscene` tail of `NPC06_Theo_Plateau.Awake`'s cutscene
+/// (`CS06_Campfire.cs:310-315`): once the `yield return 0.1f` wait elapses,
+/// `for (float p = 0f; p < 3.5f; p += Engine.DeltaTime) { player.NaiveMove(new Vector2(32f *
+/// Engine.DeltaTime, 0f)); yield return null; }` moves the player right through
+/// `Actor.NaiveMove` (`Actor.cs:314-321`), which adds to `movementCounter` and commits whole
+/// pixels with `Math.Round`. `CS06_Campfire` is added after the Player at depth 0, so its
+/// update (and this move) runs after `Player.Update`'s movement.
+fn advance_campfire_cutscene(p: &mut PlayerSnapshot, wait: &mut Option<f32>) {
+    // The cutscene (and its walk coroutine) is only live while the script holds the player in
+    // `StDummy`; a skipped or ended cutscene (`StateMachine.State = 0`) stops the `NaiveMove`.
+    if p.state != PlayerState::Dummy {
+        *wait = None;
+        return;
+    }
+    let Some(timer) = *wait else {
+        return;
+    };
+    let dt = p.frame_delta_time;
+    // `Monocle.Coroutine.Update` (`Coroutine.cs:35-82`): only subtracts while positive and
+    // resumes `MoveNext` on a later frame once the timer is no longer positive.
+    if timer > 0.0 {
+        *wait = Some(timer - dt);
+        return;
+    }
+    naive_move(p, Vec2::new(32.0 * dt, 0.0));
 }
 
 fn tick_timers(p: &mut PlayerSnapshot) {
@@ -13298,6 +13501,159 @@ fn clutter_switch_rect(entity: &crate::Entity) -> Rect {
     )
 }
 
+/// Per-`colorSwitch` runtime state for `ClutterSwitch.Update` (`ClutterSwitch.cs:95-129`).
+/// The collider is the runtime rectangle `add_clutter_solids` appended to `Map::solids`
+/// (plus `PRESSED_SWITCH_OFFSET` when the colour was already cleared at room load); the
+/// state only needs to find that rectangle once, at room initialization.
+fn initialize_clutter_switches(map: &Map) -> Vec<ClutterSwitchState> {
+    if !clutter_is_trackable(map) {
+        return Vec::new();
+    }
+    let mut switches = Vec::new();
+    for (index, entity) in map.entities.iter().enumerate() {
+        if entity.name != "colorSwitch" {
+            continue;
+        }
+        let rect = clutter_switch_rect(entity);
+        let pressed_rect = Rect::new(
+            rect.x,
+            rect.y + PRESSED_SWITCH_OFFSET,
+            rect.width,
+            rect.height,
+        );
+        // `add_clutter_solids` appends the switches before the clutter block rectangles;
+        // search from the end so a coincident tile rectangle is not picked.
+        let Some(solid_index) = map
+            .solids
+            .iter()
+            .rposition(|solid| *solid == rect || *solid == pressed_rect)
+        else {
+            continue;
+        };
+        let pressed = map.solids[solid_index].y != rect.y;
+        switches.push(ClutterSwitchState {
+            solid_index,
+            color: clutter_switch_color(map, index),
+            start_y: rect.y,
+            at_y: if pressed {
+                rect.y + PRESSED_SWITCH_OFFSET
+            } else {
+                rect.y
+            },
+            speed_y: 0.0,
+            pressed,
+            player_was_on_top: false,
+            remainder_y: 0.0,
+            absorb_wait_timer: None,
+        });
+    }
+    switches
+}
+
+/// `ClutterSwitch.Update` (`ClutterSwitch.cs:95-129`), run after `Player.Update` because the
+/// switch is a `Solid : Platform` at depth -9000 (`Platform.cs:45`).
+///
+/// * `HasPlayerOnTop()` is `CollideFirst<Player>(Position - Vector2.UnitY)`
+///   (`Solid.cs:111-119`): `player_on_top_of_solid(p, rect)`.
+/// * On top: `speedY = Calc.Approach(speedY, 70f, 200f * dt)` and
+///   `MoveTowardsY(atY + (pressed ? 2 : 4), speedY * dt)`; otherwise
+///   `speedY = Calc.Approach(speedY, -150f, 200f * dt)` and `MoveTowardsY(atY, -speedY * dt)`.
+/// * `MoveTowardsY(target, amount)` is
+///   `Platform.MoveToY(Calc.Approach(ExactPosition.Y, target, amount))` (`Platform.cs:231-263`);
+///   `MoveV(moveV)` sets `LiftSpeed.Y = moveV / dt`, accumulates `movementCounter.Y`
+///   (`remainder_y`) and commits whole pixels through `MoveVExact` (`Platform.cs:190-207`).
+///   `Solid.MoveVExact` carries a riding player with the same whole-pixel move and records
+///   the switch's `LiftSpeed` on it (`Solid.cs:207-250`).
+fn advance_clutter_switches(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    switches: &mut [ClutterSwitchState],
+) {
+    let dt = p.frame_delta_time;
+    // `ClutterSwitch.Update` calls `base.Update()` first, so the entity's components
+    // (the `AbsorbRoutine` `Coroutine`) advance before the sink logic. Monocle's
+    // `Coroutine.Update` only subtracts `waitTimer` while it is positive and resumes
+    // on the following update once it is no longer positive (`Coroutine.cs:35-82`).
+    for switch in switches.iter_mut() {
+        if let Some(timer) = switch.absorb_wait_timer {
+            if timer > 0.0 {
+                switch.absorb_wait_timer = Some(timer - dt);
+            } else {
+                switch.absorb_wait_timer = None;
+                // `AbsorbRoutine`: `player.StateMachine.State = 0;` (`ClutterSwitch.cs:235`).
+                if p.state == PlayerState::Dummy {
+                    enter_normal(p);
+                }
+            }
+        }
+    }
+    if let Some(index) = p.clutter_pressed_solid.take() {
+        if let Some(switch) = switches.iter_mut().find(|switch| switch.solid_index == index) {
+            // `ClutterSwitch.OnDashed` -> `BePressed` (`ClutterSwitch.cs:131-156,83-93`):
+            // `pressed = true; atY += 10f;`. The runtime rectangle itself was already
+            // dropped by the collision pass.
+            if !switch.pressed {
+                switch.pressed = true;
+                switch.at_y += PRESSED_SWITCH_OFFSET;
+            }
+            // `OnDashed` adds `new Coroutine(AbsorbRoutine(player))` (`:152`). Its first
+            // `MoveNext` runs on this press frame: `player.StateMachine.State = 11` (the
+            // harness adopts the exported `StDummy` state) and `yield return 1.5f`.
+            switch.absorb_wait_timer = Some(CLUTTER_ABSORB_STATE_WAIT);
+        }
+    }
+    for switch in switches.iter_mut() {
+        let Some(&rect) = map.solids.get(switch.solid_index) else {
+            continue;
+        };
+        let on_top = player_on_top_of_solid(p, rect);
+        let target;
+        if on_top {
+            if switch.speed_y < 0.0 {
+                switch.speed_y = 0.0;
+            }
+            switch.speed_y = approach(switch.speed_y, 70.0, 200.0 * dt);
+            target = switch.at_y + if switch.pressed { 2.0 } else { 4.0 };
+            switch.player_was_on_top = true;
+        } else {
+            if switch.speed_y > 0.0 {
+                switch.speed_y = 0.0;
+            }
+            switch.speed_y = approach(switch.speed_y, -150.0, 200.0 * dt);
+            target = switch.at_y;
+            switch.player_was_on_top = false;
+        }
+        let exact_y = rect.y + switch.remainder_y;
+        let next_y = approach(exact_y, target, switch.speed_y.abs() * dt);
+        let move_v = next_y - exact_y;
+        let lift_y = if dt == 0.0 { 0.0 } else { move_v / dt };
+        switch.remainder_y += move_v;
+        let whole = switch.remainder_y.round_ties_even();
+        switch.remainder_y -= whole;
+        if whole != 0.0 {
+            let mut bounds = rect;
+            // `Solid.MoveVExact` temporarily clears the moving solid's own `Collidable`
+            // before carrying its riders (`Solid.cs:232-245`), so the rider probe must not
+            // see the old rectangle of this switch.
+            let mut env = solid_collision_env(map, usize::MAX);
+            if switch.solid_index < env.solids.len() {
+                env.solids.remove(switch.solid_index);
+            }
+            move_runtime_solid_exact(
+                p,
+                &mut bounds,
+                &env,
+                false,
+                whole,
+                Vec2::new(0.0, lift_y),
+            );
+            if let Some(solid) = map.solids.get_mut(switch.solid_index) {
+                *solid = bounds;
+            }
+        }
+    }
+}
+
 /// The `ClutterBlock.Colors` of the colour switch a rectangle presses, for
 /// callers outside the simulator that hold only the ground truth's player
 /// rectangle (`ClutterSwitch.cs:65-68,131-156`).
@@ -13361,19 +13717,10 @@ fn add_clutter_solids(map: &mut Map, cleared: &[bool; CLUTTER_COLORS]) {
     if !clutter_is_trackable(map) {
         return;
     }
-    for color in 0..CLUTTER_COLORS {
-        if cleared[color] {
-            continue;
-        }
-        for rect in clutter_rects(&map.entities, color) {
-            map.solids.push(rect);
-        }
-        for room in &mut map.transition_runtime {
-            for rect in clutter_rects(&room.entities, color) {
-                room.solids.push(rect);
-            }
-        }
-    }
+    // Append the `ClutterSwitch` rectangles first: `ClutterSwitch.Update` keeps a state
+    // index into `Map::solids` (and `OnDashed` drops the rectangle in place), while
+    // `ClutterBlockBase.Deactivate` later removes block rectangles by value. Pushing the
+    // blocks after the switches keeps every switch index stable for the life of the room.
     for (rect, color) in clutter_switch_rects(map) {
         let pressed = color.is_some_and(|color| color < CLUTTER_COLORS && cleared[color]);
         map.solids.push(if pressed {
@@ -13391,6 +13738,19 @@ fn add_clutter_solids(map: &mut Map, cleared: &[bool; CLUTTER_COLORS]) {
         for entity in &room.entities {
             if entity.name == "colorSwitch" {
                 room.solids.push(clutter_switch_rect(entity));
+            }
+        }
+    }
+    for color in 0..CLUTTER_COLORS {
+        if cleared[color] {
+            continue;
+        }
+        for rect in clutter_rects(&map.entities, color) {
+            map.solids.push(rect);
+        }
+        for room in &mut map.transition_runtime {
+            for rect in clutter_rects(&room.entities, color) {
+                room.solids.push(rect);
             }
         }
     }
@@ -14843,33 +15203,49 @@ fn move_axis_amount_inner(
                 // of OnCollideV then sees the dropped switch, exactly like the game.
                 if sign > 0 && dash_attacking(p) && p.dash_dir.y > 0.0 {
                     if let Some(resting) = p.clutter_press_pending.take() {
-                        if let Some((switch_rect, color)) = clutter_switch_rects(map)
-                            .into_iter()
-                            .find(|(rect, color)| {
-                                color.is_some_and(|color| color < CLUTTER_COLORS)
-                                    && rect.intersects(resting)
+                        // The armed press names the tracked runtime solid of the switch; fall
+                        // back to the entity rectangle match when the simulator was built
+                        // without tracked switch state.
+                        let mut index = p.clutter_press_solid.take().or_else(|| {
+                            clutter_switch_rects(map).into_iter().find_map(|(rect, color)| {
+                                (color.is_some_and(|color| color < CLUTTER_COLORS)
+                                    && rect.intersects(resting))
+                                .then(|| map.solids.iter().rposition(|solid| *solid == rect))
+                                .flatten()
                             })
-                        {
-                            let color = color.unwrap_or(0);
-                            p.freeze_timer = p.freeze_timer.max(0.2);
-                            if let Some(index) =
-                                map.solids.iter().rposition(|solid| *solid == switch_rect)
-                            {
-                                map.solids[index] = Rect::new(
-                                    switch_rect.x,
-                                    switch_rect.y + PRESSED_SWITCH_OFFSET,
-                                    switch_rect.width,
-                                    switch_rect.height,
-                                );
-                            }
-                            for rect in clutter_rects(&map.entities, color) {
-                                if let Some(index) =
-                                    map.solids.iter().rposition(|solid| *solid == rect)
-                                {
-                                    map.solids.remove(index);
+                        });
+                        if let Some(mut index) = index {
+                            let solid = map.solids[index];
+                            // The switch's colour: a `colorSwitch` entity whose editor X is the
+                            // solid's X and whose Y is the solid's current Y minus the
+                            // BePressed/Sink offsets (0..=14 px, `ClutterSwitch.cs:86,105`).
+                            let color = clutter_switch_rects(map)
+                            .into_iter()
+                            .find_map(|(rect, color)| {
+                                let color = color?;
+                                (color < CLUTTER_COLORS
+                                    && rect.x == solid.x
+                                    && solid.y >= rect.y
+                                    && solid.y <= rect.y + PRESSED_SWITCH_OFFSET + 4.0)
+                                    .then_some(color)
+                            });
+                            if let Some(color) = color {
+                                p.freeze_timer = p.freeze_timer.max(0.2);
+                                // `ClutterSwitch.BePressed`: `base.Y += 10f` (`:87`).
+                                map.solids[index].y += PRESSED_SWITCH_OFFSET;
+                                for rect in clutter_rects(&map.entities, color) {
+                                    if let Some(remove) =
+                                        map.solids.iter().rposition(|solid| *solid == rect)
+                                    {
+                                        map.solids.remove(remove);
+                                        if remove < index {
+                                            index -= 1;
+                                        }
+                                    }
                                 }
+                                p.clutter_pressed_solid = Some(index);
+                                p.clutter_cleared_pending = Some(color as u8);
                             }
-                            p.clutter_cleared_pending = Some(color as u8);
                         }
                     }
                 }
@@ -16485,6 +16861,67 @@ fn advance_badeline_boost_relocation(p: &mut PlayerSnapshot) {
     }
 }
 
+/// `BadelineBoost.Update`'s skip branch (`BadelineBoost.cs:342-368`): a `canSkip` boost whose
+/// `nodeIndex + 1 < nodes.Length` relocates to the next node as soon as the player is 100 px
+/// ahead of its current `Position` (`:360`). `Skip()` (`:291-333`) increments `nodeIndex`,
+/// makes the boost non-collidable and tweens `Position` toward `nodes[nodeIndex]` with
+/// `Ease.SineInOut` over `min(3f, Vector2.Distance(from, to) / 320f)` seconds; the tween's
+/// completion restores `Collidable` and clears `travelling`.
+///
+/// `Skip()` adds the tween before `BadelineBoost.Update` calls `base.Update()`
+/// (`:330,367`), so the tween performs its first `Update` (`Percent = dt / duration`) in the
+/// same frame. This runs after `Player.Update` (the boost has Depth -1000000,
+/// `BadelineBoost.cs:51`), like the entity's own `Update`.
+fn advance_badeline_boost_skips(p: &mut PlayerSnapshot, map: &Map) {
+    for entity in &map.entities {
+        if entity.kind != EntityKind::BadelineBoost || !entity.shielded {
+            continue;
+        }
+        let origin = Vec2::new(
+            entity.bounds.x + entity.bounds.width * 0.5,
+            entity.bounds.y + entity.bounds.height * 0.5,
+        );
+        let tracked = p.badeline_boost_stage > 0 && p.badeline_boost_entity_origin == origin;
+        if tracked && (p.badeline_boost_active || p.badeline_boost_relocating) {
+            // `travelling` (`BadelineBoost.cs:98,254`): the grab/launch/relocation sequence
+            // skips the whole `if (!travelling)` block.
+            continue;
+        }
+        if !tracked && (p.badeline_boost_active || p.badeline_boost_relocating) {
+            continue;
+        }
+        let node_index = p.badeline_boost_stage as usize;
+        // `nodeIndex + 1 < nodes.Length`, where the game's `nodes` array is
+        // `[Position, ...entity.nodes]` (`EntityData.NodesWithPosition`).
+        if node_index >= entity.nodes.len() {
+            continue;
+        }
+        let current = if tracked {
+            p.badeline_boost_current_position
+        } else {
+            origin
+        };
+        if p.pos.x - current.x < 100.0 {
+            continue;
+        }
+        let target = entity.nodes[node_index];
+        p.badeline_boost_entity_origin = origin;
+        p.badeline_boost_stage += 1;
+        p.badeline_boost_collidable = false;
+        p.badeline_boost_relocation_from = current;
+        p.badeline_boost_relocation_to = target;
+        p.badeline_boost_relocation_elapsed = 0.0;
+        p.badeline_boost_relocation_duration = (length(Vec2::new(
+            target.x - current.x,
+            target.y - current.y,
+        )) / 320.0)
+            .min(3.0);
+        p.badeline_boost_relocating = true;
+        // First `Tween.Update` of the newly added tween, inside this frame's `base.Update()`.
+        advance_badeline_boost_relocation(p);
+    }
+}
+
 fn badeline_boost_entity<'a>(p: &PlayerSnapshot, map: &'a Map) -> Option<&'a crate::Entity> {
     map.entities.iter().find(|entity| {
         entity.kind == EntityKind::BadelineBoost
@@ -16822,6 +17259,12 @@ fn load_transition_room(
     let destination_coroutines = initialize_room_coroutines(map);
     room_state.switch_gates = destination_coroutines.switch_gates;
     room_state.touch_switches = destination_coroutines.touch_switches;
+    // `ClutterSwitch` runtime solids are rebuilt from the destination room's appended
+    // rectangles (`add_clutter_solids`), so their indices/state belong to the destination.
+    room_state.clutter_switches = destination_coroutines.clutter_switches;
+    room_state.granny_outside_talking = destination_coroutines.granny_outside_talking;
+    room_state.granny_inside_talking = destination_coroutines.granny_inside_talking;
+    room_state.campfire_wait = destination_coroutines.campfire_wait;
     // A `SinkingPlatform`'s entity index and its speed/riseTimer/startY state belong to the
     // destination room's own entity list and Awake position, like the gates above.
     room_state.sinking_platforms = destination_coroutines.sinking_platforms;
@@ -22384,6 +22827,10 @@ mod tests {
                 swap_blocks: Vec::new(),
                 sinking_platforms: Vec::new(),
                 moving_platforms: Vec::new(),
+                clutter_switches: Vec::new(),
+                granny_outside_talking: false,
+                granny_inside_talking: false,
+                campfire_wait: None,
             },
         );
         assert!(!player.invisible_barriers[0].initialized);
@@ -22405,6 +22852,10 @@ mod tests {
                 swap_blocks: Vec::new(),
                 sinking_platforms: Vec::new(),
                 moving_platforms: Vec::new(),
+                clutter_switches: Vec::new(),
+                granny_outside_talking: false,
+                granny_inside_talking: false,
+                campfire_wait: None,
             },
         )
         .unwrap();
@@ -23222,6 +23673,10 @@ mod tests {
                 swap_blocks: Vec::new(),
                 sinking_platforms: Vec::new(),
                 moving_platforms: Vec::new(),
+                clutter_switches: Vec::new(),
+                granny_outside_talking: false,
+                granny_inside_talking: false,
+                campfire_wait: None,
             },
         )
         .unwrap();
@@ -23256,6 +23711,10 @@ mod tests {
                 swap_blocks: Vec::new(),
                 sinking_platforms: Vec::new(),
                 moving_platforms: Vec::new(),
+                clutter_switches: Vec::new(),
+                granny_outside_talking: false,
+                granny_inside_talking: false,
+                campfire_wait: None,
             },
         )
         .unwrap();
@@ -26737,6 +27196,10 @@ mod tests {
                 swap_blocks: Vec::new(),
                 sinking_platforms: Vec::new(),
                 moving_platforms: Vec::new(),
+                clutter_switches: Vec::new(),
+                granny_outside_talking: false,
+                granny_inside_talking: false,
+                campfire_wait: None,
             },
         );
 
@@ -26766,6 +27229,10 @@ mod tests {
                 swap_blocks: Vec::new(),
                 sinking_platforms: Vec::new(),
                 moving_platforms: Vec::new(),
+                clutter_switches: Vec::new(),
+                granny_outside_talking: false,
+                granny_inside_talking: false,
+                campfire_wait: None,
             },
         )
         .unwrap();
@@ -27061,6 +27528,10 @@ mod tests {
         swap_blocks: Vec::new(),
         sinking_platforms: Vec::new(),
         moving_platforms: Vec::new(),
+        clutter_switches: Vec::new(),
+        granny_outside_talking: false,
+        granny_inside_talking: false,
+        campfire_wait: None,
     };
         begin_transition(
             &mut p,
