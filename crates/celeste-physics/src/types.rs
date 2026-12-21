@@ -1276,6 +1276,11 @@ pub struct PlayerSnapshot {
     pub pending_floaty_dash: Option<(usize, Vec2)>,
     pub explode_launch_boost_timer: f32,
     pub explode_launch_boost_speed: f32,
+    /// `Player.gliderBoostTimer` / `gliderBoostDir` (`Player.cs:533,597`): armed by
+    /// jumps/dashes, ticked down at the top of `Player.Update` (`:1457-1459`), and read by
+    /// `PickupCoroutine` (`:5118-5122`) to launch a freshly picked-up Glider upward.
+    pub glider_boost_timer: f32,
+    pub glider_boost_dir: Vec2,
     pub badeline_boost_active: bool,
     pub badeline_boost_final: bool,
     pub badeline_boost_phase: u8,
@@ -1584,6 +1589,8 @@ impl Default for PlayerSnapshot {
             pending_removed_freeze_timer: 0.0,
             explode_launch_boost_timer: 0.0,
             explode_launch_boost_speed: 0.0,
+            glider_boost_timer: 0.0,
+            glider_boost_dir: Vec2::default(),
             badeline_boost_active: false,
             badeline_boost_final: false,
             badeline_boost_phase: 0,

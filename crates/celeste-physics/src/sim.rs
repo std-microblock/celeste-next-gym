@@ -1453,6 +1453,9 @@ fn validate_snapshot(s: &PlayerSnapshot) -> Result<(), SimulationError> {
         s.pending_bounce_from_y.unwrap_or(0.0),
         s.explode_launch_boost_timer,
         s.explode_launch_boost_speed,
+        s.glider_boost_timer,
+        s.glider_boost_dir.x,
+        s.glider_boost_dir.y,
         s.badeline_boost_start.x,
         s.badeline_boost_start.y,
         s.badeline_boost_target.x,
@@ -4503,6 +4506,7 @@ fn rebound(p: &mut PlayerSnapshot, direction: f32) {
     p.auto_jump = true;
     p.auto_jump_timer = 0.0;
     p.dash_attack_timer = 0.0;
+    p.glider_boost_timer = 0.0; // Player.cs:2769
     p.wall_slide_timer = 1.2;
     p.wall_boost_timer = 0.0;
     p.launched = false;
@@ -9974,8 +9978,17 @@ fn pickup_update(p: &mut PlayerSnapshot, input: InputState) {
     // Player.PickupCoroutine applies the slow-fall holdable branch after
     // restoring oldSpeed. A rising Glider pickup is clamped to at least the
     // normal jump speed even when the cached vertical speed was smaller.
-    if p.holding_glider.is_some() && p.speed.y < 0.0 {
-        p.speed.y = p.speed.y.min(JUMP_SPEED);
+    // `Player.PickupCoroutine` (`Player.cs:5116-5127`): with a SlowFall holdable in
+    // hand, a still-live upward glider boost (from a super/wall jump, dash, or red
+    // dash) launches at `-240 * |gliderBoostDir.Y|`; otherwise a rising speed is only
+    // clamped to the ordinary jump speed.
+    if holding_slow_fall(p) {
+        if p.glider_boost_timer > 0.0 && p.glider_boost_dir.y < 0.0 {
+            p.glider_boost_timer = 0.0;
+            p.speed.y = p.speed.y.min(-240.0 * p.glider_boost_dir.y.abs());
+        } else if p.speed.y < 0.0 {
+            p.speed.y = p.speed.y.min(JUMP_SPEED);
+        }
     }
     // Player.cs:5116-5131: on the frame the tween completes, a grounded player
     // still holding down with a slow-fall holdable in hand sets `holdCannotDuck`,
@@ -14326,6 +14339,10 @@ fn advance_campfire_cutscene(p: &mut PlayerSnapshot, wait: &mut Option<f32>) {
 }
 
 fn tick_timers(p: &mut PlayerSnapshot) {
+    // `Player.Update` (`Player.cs:1457-1459`): `if (gliderBoostTimer > 0f) gliderBoostTimer -= DeltaTime;`
+    if p.glider_boost_timer > 0.0 {
+        p.glider_boost_timer -= p.frame_delta_time;
+    }
     if p.auto_jump_timer > 0.0 {
         if p.auto_jump {
             p.auto_jump_timer = (p.auto_jump_timer - p.frame_delta_time).max(0.0);
@@ -14752,6 +14769,7 @@ fn normal_update(
             add_lift_boost(p);
             p.auto_jump = false;
             p.dash_attack_timer = 0.0;
+            p.glider_boost_timer = 0.0; // Player.cs:2443
             p.wall_slide_timer = WALL_SLIDE_TIME;
             p.wall_boost_timer = 0.0;
             p.var_jump_speed = p.speed.y;
@@ -14783,6 +14801,7 @@ fn normal_update(
                     add_lift_boost(p);
                     p.auto_jump = false;
                     p.dash_attack_timer = 0.0;
+                    p.glider_boost_timer = 0.0; // Player.cs:2443
                     p.wall_slide_timer = WALL_SLIDE_TIME;
                     p.wall_boost_timer = 0.0;
                     p.var_jump_speed = p.speed.y;
@@ -14832,6 +14851,7 @@ fn begin_dash(
     p.dash_end_pending = false;
     p.dash_events_called = false; // Player.cs:4278 DashBegin
     p.dash_swap_cancel = Vec2::new(1.0, 1.0);
+    p.glider_boost_timer = 0.55; // Player.cs:4297
     p.speed = Vec2::default();
     p.state = PlayerState::Dash;
     // Player.cs DashCoroutine yields once before applying dash speed.
@@ -14990,6 +15010,7 @@ fn dash_update(
         // delta the unpublished marker was armed with.
         p.state_timer = DASH_TIME;
         p.dash_dir = p.last_aim;
+        p.glider_boost_dir = p.dash_dir; // Player.cs:4489 gliderBoostDir = (DashDir = value)
         // `Player.DashCoroutine` (`Player.cs:4491-4493`): once `DashDir` is published from the aim,
         // `if (DashDir.X != 0f) Facing = (Facings)Math.Sign(DashDir.X);`. The red-dash path already
         // does this; the ordinary dash path did not, so the facing landed a frame late.
@@ -15219,10 +15240,18 @@ fn super_jump(p: &mut PlayerSnapshot) {
         JUMP_SPEED,
     );
     add_lift_boost(p);
+    p.glider_boost_timer = 0.55; // Player.cs:2493
     if p.ducking {
         p.ducking = false;
         p.speed.x *= 1.25;
         p.speed.y *= 0.5;
+        // Player.cs:2501: Calc.AngleToVector(-3*PI/16, 1)
+        let angle = -3.0 * std::f32::consts::PI / 16.0;
+        p.glider_boost_dir = Vec2::new(angle.cos(), angle.sin());
+    } else {
+        // Player.cs:2505: Calc.AngleToVector(-PI/4, 1)
+        let angle = -std::f32::consts::PI / 4.0;
+        p.glider_boost_dir = Vec2::new(angle.cos(), angle.sin());
     }
     p.var_jump_speed = p.speed.y;
     p.launched = true;
@@ -15246,6 +15275,8 @@ fn super_wall_jump(p: &mut PlayerSnapshot, dir: i8) {
     p.wall_boost_timer = 0.0;
     p.speed = Vec2::new(170.0 * dir as f32, -160.0);
     add_lift_boost(p);
+    p.glider_boost_timer = 0.55; // Player.cs:2615
+    p.glider_boost_dir = Vec2::new(0.0, -1.0); // Player.cs:2616
     p.var_jump_speed = p.speed.y;
     p.launched = true;
 }
@@ -15441,6 +15472,7 @@ fn wall_jump(p: &mut PlayerSnapshot, dir: i8, map: &Map, room: &RoomCoroutineSta
     p.var_jump_timer = VAR_JUMP_TIME; // Player.cs:2553 (0.2f)
     p.auto_jump = false; // Player.cs:2554
     p.dash_attack_timer = 0.0; // Player.cs:2555
+    p.glider_boost_timer = 0.0; // Player.cs:2556
     p.wall_slide_timer = WALL_SLIDE_TIME; // Player.cs:2557
     p.wall_boost_timer = 0.0; // Player.cs:2558
     if holding_slow_fall(p) {
@@ -15484,6 +15516,7 @@ fn climb_jump(p: &mut PlayerSnapshot, wall: i8) {
     p.jump_grace_timer = 0.0;
     p.auto_jump = false;
     p.dash_attack_timer = 0.0;
+    p.glider_boost_timer = 0.0; // Player.ClimbJump calls Jump(), Player.cs:2443
     p.wall_slide_timer = WALL_SLIDE_TIME;
     p.wall_boost_timer = 0.0;
     p.speed.x += p.move_x as f32 * JUMP_H_BOOST;
@@ -15710,6 +15743,7 @@ fn swim_update(p: &mut PlayerSnapshot, input: InputState, map: &Map) {
         p.var_jump_timer = VAR_JUMP_TIME;
         p.auto_jump = false;
         p.dash_attack_timer = 0.0;
+        p.glider_boost_timer = 0.0; // Player.cs:2443 (SwimUpdate's Jump)
         p.wall_slide_timer = WALL_SLIDE_TIME;
         p.wall_boost_timer = 0.0;
         p.speed.x += input.move_x as f32 * JUMP_H_BOOST;
@@ -15830,6 +15864,7 @@ fn try_end_dream_dash(p: &mut PlayerSnapshot, map: &Map, input: InputState) {
         p.speed.x += input.move_x as f32 * JUMP_H_BOOST;
         p.auto_jump = false;
         p.dash_attack_timer = 0.0;
+        p.glider_boost_timer = 0.0; // Player.cs:2443 (DreamDashUpdate's Jump)
         p.wall_slide_timer = WALL_SLIDE_TIME;
         p.wall_boost_timer = 0.0;
         p.var_jump_speed = p.speed.y;
@@ -15922,6 +15957,7 @@ fn begin_red_dash(
     }
     p.state = PlayerState::RedDash;
     p.dash_events_called = false; // Player.cs:4750 RedDashBegin
+    p.glider_boost_timer = 0.55; // Player.cs:4760
     p.speed = Vec2::default();
     p.dash_dir = Vec2::default();
     p.dash_started_on_ground = false;
@@ -15946,6 +15982,7 @@ fn red_dash_update(
     map: &mut Map,
     room: &mut RoomCoroutineState,
 ) {
+    p.glider_boost_timer = 0.05; // Player.cs:4778 RedDashUpdate
     if (input.dash_pressed || input.crouch_dash_pressed)
         && p.dashes > 0
         && p.dash_cooldown_timer <= 0.0
@@ -15960,6 +15997,7 @@ fn red_dash_update(
         p.state_timer = (p.state_timer - p.frame_delta_time).max(0.0);
         if p.state_timer <= 0.0 {
             p.dash_dir = p.last_aim;
+            p.glider_boost_dir = p.dash_dir; // Player.cs:4851 gliderBoostDir = (DashDir = lastAim)
         // `Player.DashCoroutine` (`Player.cs:4491-4493`): once `DashDir` is published from the aim,
         // `if (DashDir.X != 0f) Facing = (Facings)Math.Sign(DashDir.X);`. The red-dash path already
         // does this; the ordinary dash path did not, so the facing landed a frame late.
@@ -16041,6 +16079,7 @@ fn ground_jump(p: &mut PlayerSnapshot) {
     p.var_jump_timer = VAR_JUMP_TIME;
     p.auto_jump = false;
     p.dash_attack_timer = 0.0;
+    p.glider_boost_timer = 0.0; // Player.cs:2443
     p.wall_slide_timer = WALL_SLIDE_TIME;
     p.wall_boost_timer = 0.0;
     p.speed.x += 40.0 * p.move_x as f32;
@@ -17355,26 +17394,28 @@ fn star_fly_update(p: &mut PlayerSnapshot, input: InputState, map: &Map) {
             // and then consumes the current or retained LiftBoost; preserve
             // that order for a grounded Feather exit on a moving/reforming
             // CassetteBlock.
-            add_lift_boost(p);
-            p.auto_jump = false;
-            p.dash_attack_timer = 0.0;
-            p.wall_slide_timer = WALL_SLIDE_TIME;
-            p.wall_boost_timer = 0.0;
-            p.var_jump_speed = p.speed.y;
-            p.var_jump_timer = VAR_JUMP_TIME;
-            return;
-        }
-        let wall = wall_dir(p, map);
-        if wall != 0 {
+        add_lift_boost(p);
+        p.auto_jump = false;
+        p.dash_attack_timer = 0.0;
+        p.glider_boost_timer = 0.0; // Player.cs:2443 (StarFly jump)
+        p.wall_slide_timer = WALL_SLIDE_TIME;
+        p.wall_boost_timer = 0.0;
+        p.var_jump_speed = p.speed.y;
+        p.var_jump_timer = VAR_JUMP_TIME;
+        return;
+    }
+    let wall = wall_dir(p, map);
+    if wall != 0 {
             end_star_fly(p, map);
             if p.state != PlayerState::Normal {
                 p.max_fall = MAX_FALL;
             }
             p.state = PlayerState::Normal;
-            p.speed = Vec2::new(-(wall as f32) * WALL_JUMP_H, JUMP_SPEED);
-            p.auto_jump = false;
-            p.dash_attack_timer = 0.0;
-            p.wall_slide_timer = WALL_SLIDE_TIME;
+        p.speed = Vec2::new(-(wall as f32) * WALL_JUMP_H, JUMP_SPEED);
+        p.auto_jump = false;
+        p.dash_attack_timer = 0.0;
+        p.glider_boost_timer = 0.0; // Player.cs:2556 (StarFly wall jump)
+        p.wall_slide_timer = WALL_SLIDE_TIME;
             p.wall_boost_timer = 0.0;
             if input.move_x != 0 {
                 p.force_move_x = -wall;
@@ -18177,6 +18218,7 @@ fn move_axis_amount_inner(
                 // (`Player.cs:3203`), so a corner pull-back wins over entering
                 // the dash.
                 if dream_dash_check(p, map, Vec2::new(p.speed.x.signum(), 0.0)) {
+                    p.glider_boost_timer = 0.0; // Player.cs:3207
                     enter_dream_dash(p);
                     break;
                 }
@@ -18195,6 +18237,7 @@ fn move_axis_amount_inner(
                     // `Player.OnCollideH` (`Player.cs:3219-3221`) also ends the dash-attack window
                     // for a plain dash, not only for StRedDash's HitSquash transition below.
                     p.dash_attack_timer = 0.0;
+                    p.glider_boost_timer = 0.0; // Player.cs:3221
                 }
                 p.movement_remainder.x = 0.0;
                 if p.state == PlayerState::RedDash {
@@ -18357,6 +18400,7 @@ fn move_axis_amount_inner(
                 // falling landing-correction and the rising ceiling slide above,
                 // and before the diagonal-to-horizontal landing boost below.
                 if dream_dash_check(p, map, Vec2::new(0.0, p.speed.y.signum())) {
+                    p.glider_boost_timer = 0.0; // Player.cs:3315/3398
                     enter_dream_dash(p);
                     break;
                 }
@@ -18379,9 +18423,9 @@ fn move_axis_amount_inner(
                     // gliderBoostTimer = 0f; Speed.Y = 0f;` for BOTH the falling
                     // (landing) and the rising (ceiling) branch - the falling
                     // branch runs through the very same lines after its
-                    // grounded-diagonal conversion. (`gliderBoostTimer` is not
-                    // part of PlayerSnapshot.)
+                    // grounded-diagonal conversion.
                     p.dash_attack_timer = 0.0;
+                    p.glider_boost_timer = 0.0; // Player.cs:3407
                 }
                 p.movement_remainder.y = 0.0;
                 if p.state == PlayerState::RedDash {
@@ -19594,6 +19638,7 @@ fn reset_for_spring_bounce(p: &mut PlayerSnapshot, map: &Map) {
     p.auto_jump = true;
     p.auto_jump_timer = 0.0;
     p.dash_attack_timer = 0.0;
+    p.glider_boost_timer = 0.0; // Player.cs:2729/2769 SuperBounce/SideBounce
     p.wall_slide_timer = WALL_SLIDE_TIME;
     p.wall_boost_timer = 0.0;
     p.launched = false;
@@ -19773,6 +19818,7 @@ fn bounce(p: &mut PlayerSnapshot, map: &Map, from_y: f32) {
     p.auto_jump = true;
     p.auto_jump_timer = 0.1;
     p.dash_attack_timer = 0.0;
+    p.glider_boost_timer = 0.0; // Player.cs:2698 Player.Bounce
     p.wall_slide_timer = WALL_SLIDE_TIME;
     p.wall_boost_timer = 0.0;
     p.var_jump_speed = -140.0;
@@ -19819,6 +19865,7 @@ fn bounce_truncated(p: &mut PlayerSnapshot, map: &Map, from_y: f32) {
     p.auto_jump = true;
     p.auto_jump_timer = 0.1;
     p.dash_attack_timer = 0.0;
+    p.glider_boost_timer = 0.0; // Player.cs:2698 Player.Bounce
     p.wall_slide_timer = WALL_SLIDE_TIME;
     p.wall_boost_timer = 0.0;
     p.var_jump_speed = -140.0;
