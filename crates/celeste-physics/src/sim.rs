@@ -2368,6 +2368,8 @@ struct RoomCoroutineState {
     swap_blocks: Vec<SwapBlockState>,
     /// Per-`SinkingPlatform` (`sinkingPlatform`) runtime state, in map entity order.
     sinking_platforms: Vec<SinkingPlatformState>,
+    /// Per-`StarJumpBlock` (`starJumpBlock`) runtime state, in map entity order.
+    star_jump_blocks: Vec<StarJumpBlockState>,
     /// Per-`MovingPlatform` (`movingPlatform`) tween/sink state, in map entity order.
     moving_platforms: Vec<MovingPlatformState>,
     /// Per-`ClutterSwitch` (`colorSwitch`) `Update` state, in map entity order.
@@ -2504,6 +2506,21 @@ struct SinkingPlatformState {
     remainder_y: f32,
 }
 
+/// One `Celeste.StarJumpBlock` (`starJumpBlock`): a `Solid` (`StarJumpBlock.cs:9`) whose
+/// `Update` sinks 12 px while a player rides it (`:179-203`). `sinks` is `direction.x`.
+#[derive(Clone, Copy)]
+struct StarJumpBlockState {
+    entity_index: usize,
+    /// `StarJumpBlock.startY` (`:15`).
+    start_y: f32,
+    /// `StarJumpBlock.sinkTimer` (`:19`).
+    sink_timer: f32,
+    /// `StarJumpBlock.yLerp` (`:17`).
+    y_lerp: f32,
+    /// `Platform.movementCounter.Y` (`Platform.cs:11`).
+    remainder_y: f32,
+}
+
 /// One `Celeste.ClutterSwitch` (`colorSwitch`): a `Solid` (`ClutterSwitch.cs:9`) whose own
 /// `Update` sinks while the player is on top and floats back to `atY` otherwise
 /// (`ClutterSwitch.cs:95-129`). The collider is the runtime rectangle `add_clutter_solids`
@@ -2631,6 +2648,20 @@ fn initialize_room_coroutines(map: &mut Map) -> RoomCoroutineState {
         })
         .collect();
     let moving_platforms = initialize_moving_platforms(map);
+    let star_jump_blocks = map
+        .entities
+        .iter()
+        .enumerate()
+        .filter_map(|(entity_index, entity)| {
+            (entity.name == "starJumpBlock").then_some(StarJumpBlockState {
+                entity_index,
+                start_y: entity.bounds.y,
+                sink_timer: 0.0,
+                y_lerp: 0.0,
+                remainder_y: 0.0,
+            })
+        })
+        .collect();
     let clutter_switches = initialize_clutter_switches(map);
     let moving_dream_blocks = initialize_moving_dream_blocks(map);
     RoomCoroutineState {
@@ -2642,6 +2673,7 @@ fn initialize_room_coroutines(map: &mut Map) -> RoomCoroutineState {
         switches_on: false,
         fling_birds: Vec::new(),
         sinking_platforms,
+        star_jump_blocks,
         moving_platforms,
         clutter_switches,
         granny_outside_talking: false,
@@ -5573,6 +5605,57 @@ fn move_sinking_platform_v(
     if riding {
         p.pos.y += move_y;
         set_lift_speed(p, Vec2::new(0.0, lift_y));
+    }
+}
+
+/// `StarJumpBlock.Update` (`StarJumpBlock.cs:179-203`): a `sinks` block re-arms its 0.1 s
+/// sink timer while a player rides it, ramps `yLerp` towards 1/0 at 1/s, and `MoveToY`s the
+/// `Lerp(startY, startY + 12, Ease.SineInOut(yLerp))` target through `Platform.MoveV` (remainder
+/// + `Solid.MoveVExact` rider carry / push).
+fn advance_star_jump_blocks(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    _attachments: &[Option<StaticMoverAttachment>],
+    states: &mut [StarJumpBlockState],
+) {
+    let dt = p.frame_delta_time;
+    for state in states.iter_mut() {
+        let Some(entity) = map.entities.get(state.entity_index) else {
+            continue;
+        };
+        if entity.direction.x == 0.0 {
+            continue;
+        }
+        let ridden = player_riding_solid(p, entity.bounds);
+        if ridden {
+            state.sink_timer = 0.1;
+        } else if state.sink_timer > 0.0 {
+            state.sink_timer -= dt;
+        }
+        if state.sink_timer > 0.0 {
+            state.y_lerp = approach(state.y_lerp, 1.0, dt);
+        } else {
+            state.y_lerp = approach(state.y_lerp, 0.0, dt);
+        }
+        let target = state.start_y + 12.0 * ease_sine_in_out(state.y_lerp);
+        let bounds = map.entities[state.entity_index].bounds;
+        let exact = bounds.y + state.remainder_y;
+        let move_v = target - exact;
+        let lift = Vec2::new(0.0, if dt != 0.0 { move_v / dt } else { 0.0 });
+        state.remainder_y += move_v;
+        let step = state.remainder_y.round_ties_even();
+        if step != 0.0 {
+            state.remainder_y -= step;
+            let env = solid_collision_env(map, state.entity_index);
+            move_runtime_solid_exact(
+                p,
+                &mut map.entities[state.entity_index].bounds,
+                &env,
+                false,
+                step,
+                lift,
+            );
+        }
     }
 }
 
@@ -11691,6 +11774,7 @@ fn step(
             // tail for this state; only the tween drives it.
             intro_respawn_update(p);
             advance_floaty_blocks(p, map, &mut room.floaty_blocks, attachments);
+        advance_star_jump_blocks(p, map, attachments, &mut room.star_jump_blocks);
             advance_crumble_blocks(p, map, crumble_blocks);
         advance_switch_gates(p, map, room, attachments);
     advance_post_player_entities(p, map, input, attachments, room);
@@ -11884,6 +11968,7 @@ fn step(
     // written by the previous ZipMover update is therefore visible to the
     // player's next action before the platform advances again.
         advance_floaty_blocks(p, map, &mut room.floaty_blocks, attachments);
+        advance_star_jump_blocks(p, map, attachments, &mut room.star_jump_blocks);
         advance_crumble_blocks(p, map, crumble_blocks);
     advance_switch_gates(p, map, room, attachments);
     advance_post_player_entities(p, map, input, attachments, room);
@@ -23714,6 +23799,7 @@ mod tests {
             &mut RoomCoroutineState {
                 crumble_blocks: Vec::new(),
                 floaty_blocks: Vec::new(),
+                star_jump_blocks: Vec::new(),
                 switch_gates: Vec::new(),
                 touch_switches: Vec::new(),
                 switches_on: false,
@@ -23740,6 +23826,7 @@ mod tests {
             &mut RoomCoroutineState {
                 crumble_blocks: Vec::new(),
                 floaty_blocks: Vec::new(),
+                star_jump_blocks: Vec::new(),
                 switch_gates: Vec::new(),
                 touch_switches: Vec::new(),
                 switches_on: false,
@@ -24562,6 +24649,7 @@ mod tests {
             &mut RoomCoroutineState {
                 crumble_blocks: Vec::new(),
                 floaty_blocks: Vec::new(),
+                star_jump_blocks: Vec::new(),
                 switch_gates: Vec::new(),
                 touch_switches: Vec::new(),
                 switches_on: false,
@@ -24601,6 +24689,7 @@ mod tests {
             &mut RoomCoroutineState {
                 crumble_blocks: Vec::new(),
                 floaty_blocks: Vec::new(),
+                star_jump_blocks: Vec::new(),
                 switch_gates: Vec::new(),
                 touch_switches: Vec::new(),
                 switches_on: false,
@@ -28106,6 +28195,7 @@ mod tests {
             &mut RoomCoroutineState {
                 crumble_blocks: Vec::new(),
                 floaty_blocks: Vec::new(),
+                star_jump_blocks: Vec::new(),
                 switch_gates: Vec::new(),
                 touch_switches: Vec::new(),
                 switches_on: false,
@@ -28140,6 +28230,7 @@ mod tests {
             &mut RoomCoroutineState {
                 crumble_blocks: Vec::new(),
                 floaty_blocks: Vec::new(),
+                star_jump_blocks: Vec::new(),
                 switch_gates: Vec::new(),
                 touch_switches: Vec::new(),
                 switches_on: false,
@@ -28440,6 +28531,7 @@ mod tests {
         let mut room = RoomCoroutineState {
             crumble_blocks: Vec::new(),
             floaty_blocks: Vec::new(),
+                star_jump_blocks: Vec::new(),
             switch_gates: Vec::new(),
             touch_switches: Vec::new(),
         switches_on: false,

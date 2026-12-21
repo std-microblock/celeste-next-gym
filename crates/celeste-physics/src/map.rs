@@ -2254,6 +2254,21 @@ fn map_from_binary_inner(
                     // safe: true)` (`BridgeFixed.cs:9-11`) takes the raw rectangle with a fixed 8 px
                     // height. Neither has any state, so the rectangle is the whole model.
                     "plateau" => (Rect::new(ex + 8.0, ey, 104.0, 4.0), Vec2::default()),
+                    // `StarJumpBlock(EntityData, offset) : this(data.Position + offset,
+                    // data.Width, data.Height, data.Bool("sinks"))` (`StarJumpBlock.cs:31-34`):
+                    // raw rectangle; `direction.x` carries `sinks`, the Core space platform
+                    // that sinks 12 px while ridden (`:179-203`).
+                    "starJumpBlock" => (
+                        Rect::new(ex, ey, raw_width, raw_height),
+                        Vec2::new(
+                            if attr_bool(el, "sinks", false) {
+                                1.0
+                            } else {
+                                0.0
+                            },
+                            0.0,
+                        ),
+                    ),
                     // `LockBlock(position, id, ...) : base(position, 32f, 32f, safe: false)`
                     // (`LockBlock.cs:27-28`): the 8x8 map rectangle is only the editor
                     // default; the real collider is 32x32 anchored at the entity position.
