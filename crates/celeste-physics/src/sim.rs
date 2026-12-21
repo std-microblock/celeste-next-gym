@@ -20405,20 +20405,7 @@ fn enforce_level_bounds(
         collider = current_player_rect(p, p.pos.x, p.pos.y);
     }
     let right = bounds.right();
-    // `Level.EnforceBounds` (`Level.cs:2749-2758`): while the room still has a
-    // `TheoCrystal` and the player is not holding anything (`Holding == null ||
-    // !Holding.IsHeld`), the right bound is pulled in by one pixel -
-    // `player.Right = bounds.Right - 1` - instead of running the ordinary
-    // transition/clamp branch. The destination room's
-    // `theoCrystalHoldingBarrier` sits at `bounds.Right`, so throwing Theo on
-    // the last frame before the barrier keeps the player one pixel inside.
-    let theo_bounds_clamp = p.theo_crystals.iter().any(|theo| !theo.dead)
-        && p.holding_theo.is_none()
-        && p.holding_glider.is_none();
-    if theo_bounds_clamp && collider.x + collider.width > right - 1.0 {
-        p.pos.x -= collider.x + collider.width - (right - 1.0);
-        collider = current_player_rect(p, p.pos.x, p.pos.y);
-    } else if collider.x + collider.width > right {
+    if collider.x + collider.width > right {
         let center = Vec2::new(p.pos.x, collider.y + collider.height * 0.5);
         if let Some(next) = transition_room_at(map, p, Vec2::new(center.x + 8.0, center.y)) {
             begin_transition(p, map, next, Vec2::new(1.0, 0.0), attachments, room);
