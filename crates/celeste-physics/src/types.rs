@@ -722,6 +722,23 @@ fn default_frame_delta_time() -> f32 {
     0.016_666_7
 }
 
+/// The handful of `PlayerSprite` animations that carry `carry="..."` frame
+/// metadata in `Content/Graphics/Sprites.xml` (all other player animations
+/// have `CarryYOffset == 0`), plus the two animations whose `CurrentAnimationID`
+/// gates `Player.UpdateSprite`'s body (`"throw"`, `"dreamDashOut"`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CarryAnim {
+    #[default]
+    Other,
+    IdleCarry,
+    RunCarry,
+    JumpCarry,
+    FallCarry,
+    Throw,
+    DreamDashOut,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 #[repr(C)]
@@ -1135,6 +1152,34 @@ pub struct PlayerSnapshot {
     /// sprite animation frame, so replays that anchor while already holding a
     /// Holdable pass the value as a hidden anchor variable.
     pub hold_carry_y_offset: f32,
+    /// `Player.carryOffset` (`Player.cs:515`, `UpdateCarry` `:2941-2954`):
+    /// offset from `Position` at which a held Holdable is carried. Animated
+    /// from `begin = Holding.Entity.Position - Position` to `(0, -12)` by
+    /// the `PickupCoroutine` `SimpleCurve`/`CubeInOut` tween (`:5101-5109`).
+    pub carry_offset: Vec2,
+    /// The `begin` point of the active `PickupCoroutine` tween.
+    pub carry_tween_begin: Vec2,
+    /// Which player sprite animation is current, as far as it affects
+    /// `PlayerSprite.CarryYOffset`. Only the `_carry` animations carry the
+    /// `carry="..."` metadata in `Sprites.xml`.
+    pub carry_anim: CarryAnim,
+    /// Current frame index inside the animation's `carry` table.
+    pub carry_anim_frame: u8,
+    /// `Monocle.Sprite.animationTimer`.
+    pub carry_anim_timer: f32,
+    /// `Monocle.Sprite.Animating`.
+    pub carry_anim_playing: bool,
+    /// Whether a replayed segment was anchored while already holding, so the
+    /// hidden constant `hold_carry_y_offset` stands in for the unknown
+    /// animation frame until the animation is observed to change.
+    pub carry_anim_anchored: bool,
+    /// First `Sprite.Play` after the anchor: adopt the animation it selects
+    /// without restarting it (the game was already mid-animation).
+    pub carry_anim_anchor_pending: bool,
+    /// `Player.Sprite.Scale.Y` (`PlayerSprite.CarryYOffset` multiplies by it).
+    pub sprite_scale_y: f32,
+    /// `Monocle.Sprite.Rate` (0.5 in space, 1 otherwise, `Player.cs:2239-2249`).
+    pub sprite_rate: f32,
     pub dummy_gravity: bool,
     pub dummy_friction: bool,
     pub dummy_maxspeed: bool,
@@ -1392,6 +1437,16 @@ impl Default for PlayerSnapshot {
             badeline_boost_collidable: false,
         dummy_moving: false,
         hold_carry_y_offset: 0.0,
+        carry_offset: Vec2::new(0.0, -12.0),
+        carry_tween_begin: Vec2::default(),
+        carry_anim: CarryAnim::Other,
+        carry_anim_frame: 0,
+        carry_anim_timer: 0.0,
+        carry_anim_playing: false,
+        carry_anim_anchored: false,
+        carry_anim_anchor_pending: false,
+        sprite_scale_y: 1.0,
+        sprite_rate: 1.0,
             dummy_gravity: true,
             dummy_friction: true,
             dummy_maxspeed: true,

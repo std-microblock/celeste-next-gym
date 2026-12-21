@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::types::CarryAnim;
 use crate::{EntityKind, InputState, Map, PlayerSnapshot, PlayerState, Rect, Vec2};
 
 // FNA's fixed GameTime uses a 100 ns TimeSpan tick. A 60 Hz target is thus
@@ -750,9 +751,14 @@ impl Simulator {
         if self.snapshot.theo_crystals.is_empty() {
             return false;
         }
+        // The trace cannot export the sprite animation frame; the harness's
+        // hidden `hold_carry_y_offset` stands in for `Sprite.CarryYOffset`
+        // until an animation change is observed.
+        self.snapshot.carry_anim_anchored = true;
+        self.snapshot.carry_anim_anchor_pending = true;
         let held_position = Vec2::new(
-            self.snapshot.pos.x,
-            self.snapshot.pos.y - 12.0 + self.snapshot.hold_carry_y_offset,
+            self.snapshot.pos.x + self.snapshot.carry_offset.x,
+            self.snapshot.pos.y + self.snapshot.carry_offset.y + self.snapshot.hold_carry_y_offset,
         );
         self.snapshot.holding_theo = Some(0);
         {
@@ -784,9 +790,11 @@ impl Simulator {
         if index >= self.snapshot.gliders.len() {
             return false;
         }
+        self.snapshot.carry_anim_anchored = true;
+        self.snapshot.carry_anim_anchor_pending = true;
         let held_position = Vec2::new(
-            self.snapshot.pos.x,
-            self.snapshot.pos.y - 12.0 + self.snapshot.hold_carry_y_offset,
+            self.snapshot.pos.x + self.snapshot.carry_offset.x,
+            self.snapshot.pos.y + self.snapshot.carry_offset.y + self.snapshot.hold_carry_y_offset,
         );
         self.snapshot.holding_glider = Some(index as u16);
         let glider = &mut self.snapshot.gliders[index];
@@ -7986,11 +7994,19 @@ fn try_pickup_theo(p: &mut PlayerSnapshot) -> bool {
         return false;
     };
     let theo = &mut p.theo_crystals[index];
+    let carry_begin = Vec2::new(theo.position.x - p.pos.x, theo.position.y - p.pos.y);
     theo.held = true;
     theo.speed = Vec2::default();
     p.holding_theo = Some(index as u16);
     p.min_hold_timer = 0.35;
     p.ducking = false;
+    // `PickupCoroutine` (`Player.cs:5101-5109`): carryOffset starts at the
+    // creature's actual position relative to the player and is tweened to
+    // `CarryOffsetTarget = (0, -12)` over 0.16 s.
+    p.carry_tween_begin = carry_begin;
+    p.carry_offset = carry_begin;
+    p.carry_anim_anchored = false;
+    p.carry_anim_anchor_pending = false;
     p.pickup_old_speed = p.speed;
     p.pickup_old_var_jump_timer = p.var_jump_timer;
     // `PickupCoroutine` starts a 0.16 s `Tween` (`Player.cs:5105`) and waits on
@@ -8051,6 +8067,7 @@ fn try_pickup_glider(p: &mut PlayerSnapshot) -> bool {
         return false;
     };
     let glider = &mut p.gliders[index];
+    let carry_begin = Vec2::new(glider.position.x - p.pos.x, glider.position.y - p.pos.y);
     glider.held = true;
     // `Glider.OnPickup` (`Glider.cs:410`): a bubbled glider stops hovering.
     glider.bubble = false;
@@ -8059,6 +8076,10 @@ fn try_pickup_glider(p: &mut PlayerSnapshot) -> bool {
     p.holding_glider = Some(index as u16);
     p.min_hold_timer = 0.35;
     p.ducking = false;
+    p.carry_tween_begin = carry_begin;
+    p.carry_offset = carry_begin;
+    p.carry_anim_anchored = false;
+    p.carry_anim_anchor_pending = false;
     p.pickup_old_speed = p.speed;
     p.pickup_old_var_jump_timer = p.var_jump_timer;
     p.pickup_timer = 0.16;
@@ -8092,11 +8113,80 @@ fn release_glider(p: &mut PlayerSnapshot, input: InputState) {
     }
 }
 
-fn release_holdable(p: &mut PlayerSnapshot, input: InputState) {
+/// `Holdable.Release` (`Holdable.cs:112-146`): a held entity whose collider
+/// overlaps a Solid when released is pushed out first - horizontally (up to
+/// 10 px) in the direction of the release force when `force.X != 0`, then
+/// down one pixel at a time until free.
+fn holdable_release_clear_solids(
+    position: &mut Vec2,
+    collides: impl Fn(Vec2) -> bool,
+    force_x: f32,
+) {
+    if !collides(*position) {
+        return;
+    }
+    if force_x != 0.0 {
+        let dir = force_x.signum();
+        let mut flag = false;
+        let mut num2 = 0i32;
+        let mut shift = 0i32;
+        while !flag && num2 < 10 {
+            num2 += 1;
+            let candidate = Vec2::new(position.x + dir * num2 as f32, position.y);
+            if !collides(candidate) {
+                flag = true;
+                shift = num2;
+            }
+        }
+        if flag {
+            position.x += dir * shift as f32;
+        }
+    }
+    let mut guard = 0;
+    while collides(*position) && guard < 512 {
+        position.y += 1.0;
+        guard += 1;
+    }
+}
+
+fn release_holdable(p: &mut PlayerSnapshot, input: InputState, map: &Map) {
+    let held_theo = p.holding_theo.map(usize::from);
+    let held_glider = p.holding_glider.map(usize::from);
     if p.holding_theo.is_some() {
         release_theo(p, input);
     } else {
         release_glider(p, input);
+    }
+    // `Holdable.Release` (`Holdable.cs:112-137`).
+    let force_x = if input.move_y > 0 {
+        0.0
+    } else if p.facing {
+        1.0
+    } else {
+        -1.0
+    };
+    if let Some(index) = held_theo {
+        if let Some(theo) = p.theo_crystals.get_mut(index) {
+            let mut position = theo.position;
+            holdable_release_clear_solids(&mut position, |pos| map.solid_at(theo_body_rect(pos)), force_x);
+            theo.position = position;
+        }
+    }
+    if let Some(index) = held_glider {
+        if let Some(glider) = p.gliders.get_mut(index) {
+            let mut position = glider.position;
+            holdable_release_clear_solids(&mut position, |pos| map.solid_at(glider_body_rect(pos)), force_x);
+            glider.position = position;
+        }
+    }
+    // `Player.Throw` (`Player.cs:2977-2995`): releasing upwards plays the
+    // `throw` animation (which has no `carry="..."` metadata and also gates
+    // `UpdateSprite`'s body while it runs). `Drop` (`:2997-3005`) leaves the
+    // current animation alone.
+    p.carry_anim_anchored = false;
+    p.carry_anim_anchor_pending = false;
+    if input.move_y <= 0 {
+        sprite_play(p, CarryAnim::Throw);
     }
 }
 
@@ -8134,6 +8224,261 @@ fn pickup_update(p: &mut PlayerSnapshot, input: InputState) {
     if p.on_ground && holding_slow_fall(p) && input.move_y == 1 {
         p.hold_cannot_duck = true;
     }
+}
+
+/// `Content/Graphics/Sprites.xml` `carry="..."` frame metadata. Only the
+/// `idle_carry`, `run_carry` and `jump_carry` texture paths carry entries; the
+/// `jumpSlow_carry` / `fallSlow_carry` animations pick frames 0..1 / 2..3 of
+/// `jump_carry` (`-3,-3` / `-1,-1`).
+const IDLE_CARRY_META: [i8; 9] = [-1, -1, -1, 0, 0, 0, 0, 0, -1];
+const RUN_CARRY_META: [i8; 12] = [-1, 0, 0, 0, -3, -2, -1, 0, 0, 0, -3, -1];
+const CARRY_OFFSET_TARGET: Vec2 = Vec2 { x: 0.0, y: -12.0 };
+const CARRY_TWEEN_DURATION: f32 = 0.16;
+
+/// `Monocle.Sprite` animation properties (`Sprites.xml` player animations).
+fn carry_anim_delay(anim: CarryAnim) -> f32 {
+    match anim {
+        CarryAnim::IdleCarry => 0.1,
+        CarryAnim::RunCarry => 0.07,
+        CarryAnim::JumpCarry => 0.1,
+        CarryAnim::FallCarry => 0.1,
+        CarryAnim::Throw => 0.06,
+        CarryAnim::DreamDashOut => 0.04,
+        CarryAnim::Other => 0.0,
+    }
+}
+
+fn carry_anim_frame_count(anim: CarryAnim) -> u8 {
+    match anim {
+        CarryAnim::IdleCarry => 9,
+        CarryAnim::RunCarry => 12,
+        CarryAnim::JumpCarry => 2, // jumpSlow_carry frames="0,1" of jump_carry
+        CarryAnim::FallCarry => 2, // fallSlow_carry frames="2,3" of jump_carry
+        CarryAnim::Throw => 4,
+        CarryAnim::DreamDashOut => 4,
+        CarryAnim::Other => 1,
+    }
+}
+
+/// `PlayerSprite.CarryYOffset` (`PlayerSprite.cs:133-143`): the current
+/// animation frame's `carry` metadata times `Sprite.Scale.Y`.
+fn sprite_carry_y_offset(p: &PlayerSnapshot) -> f32 {
+    if p.carry_anim_anchored {
+        // Hidden anchor for a segment that starts mid-hold: the sprite frame
+        // is not exported by the trace.
+        return p.hold_carry_y_offset;
+    }
+    let value: i8 = match p.carry_anim {
+        CarryAnim::IdleCarry => IDLE_CARRY_META
+            .get(p.carry_anim_frame as usize)
+            .copied()
+            .unwrap_or(0),
+        CarryAnim::RunCarry => RUN_CARRY_META
+            .get(p.carry_anim_frame as usize)
+            .copied()
+            .unwrap_or(0),
+        CarryAnim::JumpCarry => -3,
+        CarryAnim::FallCarry => -1,
+        _ => 0,
+    };
+    value as f32 * p.sprite_scale_y
+}
+
+/// `Monocle.Sprite.Play` (`Sprite.cs:358-381`): switching animation restarts
+/// frame 0 and the frame timer.
+fn sprite_play(p: &mut PlayerSnapshot, anim: CarryAnim) {
+    if p.carry_anim_anchor_pending {
+        p.carry_anim_anchor_pending = false;
+        p.carry_anim = anim;
+        p.carry_anim_frame = 0;
+        p.carry_anim_timer = 0.0;
+        p.carry_anim_playing = carry_anim_delay(anim) > 0.0;
+        return;
+    }
+    if p.carry_anim == anim {
+        return;
+    }
+    p.carry_anim = anim;
+    p.carry_anim_frame = 0;
+    p.carry_anim_timer = 0.0;
+    p.carry_anim_playing = carry_anim_delay(anim) > 0.0;
+    if p.carry_anim_anchored {
+        p.carry_anim_anchored = false;
+    }
+}
+
+/// `Monocle.Sprite.Update` (`Sprite.cs:104-183`): runs in `Player`'s
+/// component pass before `StateMachine.Update`.
+fn advance_sprite_animation(p: &mut PlayerSnapshot) {
+    if !p.carry_anim_playing {
+        return;
+    }
+    let anim = p.carry_anim;
+    let delay = carry_anim_delay(anim);
+    if delay <= 0.0 {
+        return;
+    }
+    p.carry_anim_timer += p.frame_delta_time * p.sprite_rate;
+    if p.carry_anim_timer.abs() < delay {
+        return;
+    }
+    let dir: i32 = if p.carry_anim_timer >= 0.0 { 1 } else { -1 };
+    let len = carry_anim_frame_count(anim) as i32;
+    let frame = p.carry_anim_frame as i32 + dir;
+    p.carry_anim_timer -= dir as f32 * delay;
+    if frame < 0 || frame >= len {
+        match anim {
+            CarryAnim::IdleCarry | CarryAnim::JumpCarry => {
+                // Loop with goto self: wrap to the other end.
+                p.carry_anim_frame = if frame < 0 { (len - 1) as u8 } else { 0 };
+                p.carry_anim_anchored = false;
+            }
+            CarryAnim::Throw => {
+                // `<Anim id="throw" ... goto="idle"/>`: continues as `idle`,
+                // which has no carry metadata.
+                p.carry_anim = CarryAnim::Other;
+                p.carry_anim_frame = 0;
+                p.carry_anim_timer = 0.0;
+            }
+            _ => {
+                // `Anim` without `goto`: clamps the last frame and clears
+                // CurrentAnimationID, stopping the animation.
+                p.carry_anim_frame = if frame < 0 { 0 } else { (len - 1) as u8 };
+                p.carry_anim = CarryAnim::Other;
+                p.carry_anim_playing = false;
+                p.carry_anim_timer = 0.0;
+            }
+        }
+    } else {
+        p.carry_anim_frame = frame as u8;
+    }
+}
+
+/// `Player.UpdateSprite` (`Player.cs:2042-2250`) reduced to the state that
+/// decides `Sprite.CurrentAnimationID` for the four `_carry` animations and
+/// the sprite scale.
+fn update_sprite(p: &mut PlayerSnapshot) {
+    p.sprite_scale_y = approach(p.sprite_scale_y, 1.0, 1.75 * p.frame_delta_time);
+    if player_in_control(p.state)
+        && p.carry_anim != CarryAnim::Throw
+        && !matches!(
+            p.state,
+            PlayerState::TempleFall
+                | PlayerState::ReflectionFall
+                | PlayerState::StarFly
+                | PlayerState::CassetteFly
+        )
+    {
+        if p.state == PlayerState::Attract {
+            sprite_play(p, CarryAnim::Other);
+        } else if p.state == PlayerState::SummitLaunch {
+            sprite_play(p, CarryAnim::Other);
+        } else if p.state == PlayerState::Pickup {
+            sprite_play(p, CarryAnim::Other);
+        } else if p.state == PlayerState::Swim {
+            sprite_play(p, CarryAnim::Other);
+        } else if p.state == PlayerState::DreamDash {
+            sprite_play(p, CarryAnim::Other);
+        } else if p.carry_anim == CarryAnim::DreamDashOut {
+            // `Player.cs:2086`: the normal branches wait for dreamDashOut.
+        } else if dash_attacking(p) {
+            sprite_play(p, CarryAnim::Other);
+        } else if p.state == PlayerState::Climb {
+            sprite_play(p, CarryAnim::Other);
+        } else if p.ducking && p.state == PlayerState::Normal {
+            sprite_play(p, CarryAnim::Other);
+        } else if p.on_ground {
+            if p.speed.x.abs() <= 25.0 && p.move_x == 0 {
+                if holding_holdable(p) {
+                    sprite_play(p, CarryAnim::IdleCarry);
+                } else {
+                    sprite_play(p, CarryAnim::Other);
+                }
+            } else if holding_holdable(p) {
+                sprite_play(p, CarryAnim::RunCarry);
+            } else {
+                sprite_play(p, CarryAnim::Other);
+            }
+        } else if p.wall_slide_dir != 0 && !holding_holdable(p) {
+            sprite_play(p, CarryAnim::Other);
+        } else if p.speed.y < 0.0 {
+            if holding_holdable(p) {
+                sprite_play(p, CarryAnim::JumpCarry);
+            } else {
+                sprite_play(p, CarryAnim::Other);
+            }
+        } else if holding_holdable(p) {
+            sprite_play(p, CarryAnim::FallCarry);
+        } else {
+            sprite_play(p, CarryAnim::Other);
+        }
+    }
+    if p.state != PlayerState::Dummy {
+        p.sprite_rate = if p.in_space { 0.5 } else { 1.0 };
+    }
+}
+
+/// `Player.UpdateCarry` (`Player.cs:2941-2954`): position the held entity at
+/// `Position + carryOffset + (0, CarryYOffset)`.
+fn update_carry(p: &mut PlayerSnapshot) {
+    let y = sprite_carry_y_offset(p);
+    let position = Vec2::new(p.pos.x + p.carry_offset.x, p.pos.y + p.carry_offset.y + y);
+    if let Some(index) = p.holding_theo.map(usize::from) {
+        if let Some(theo) = p.theo_crystals.get_mut(index) {
+            theo.held = true;
+            theo.position = position;
+            theo.speed = Vec2::default();
+        }
+    }
+    if let Some(index) = p.holding_glider.map(usize::from) {
+        if let Some(glider) = p.gliders.get_mut(index) {
+            glider.held = true;
+            glider.position = position;
+            glider.speed = Vec2::default();
+        }
+    }
+}
+
+/// `Monocle.Ease.CubeInOut` (`Ease.cs`).
+fn cube_in_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.5 {
+        4.0 * t * t * t
+    } else {
+        let u = 2.0 * t - 2.0;
+        1.0 + 0.5 * u * u * u
+    }
+}
+
+/// `PickupCoroutine`'s `carryOffset` tween (`Player.cs:5101-5109`):
+/// `SimpleCurve(begin, end = (0,-12), control = (begin.X + Sign(begin.X)*2, -14))`
+/// evaluated at `CubeInOut(Percent)`.
+fn carry_tween_point(begin: Vec2, percent: f32) -> Vec2 {
+    let sign = if begin.x > 0.0 {
+        1.0
+    } else if begin.x < 0.0 {
+        -1.0
+    } else {
+        0.0
+    };
+    let control = Vec2::new(begin.x + sign * 2.0, CARRY_OFFSET_TARGET.y - 2.0);
+    let p = cube_in_out(percent);
+    let n = 1.0 - p;
+    Vec2::new(
+        n * n * begin.x + 2.0 * n * p * control.x + p * p * CARRY_OFFSET_TARGET.x,
+        n * n * begin.y + 2.0 * n * p * control.y + p * p * CARRY_OFFSET_TARGET.y,
+    )
+}
+
+/// `Monocle.Tween.Update` for the PickupCoroutine tween: `TimeLeft -= dt;
+/// Percent = max(0, TimeLeft) / Duration; Percent = 1 - Percent; Eased =
+/// CubeInOut(Percent); carryOffset = curve.GetPoint(Eased)`.
+fn update_carry_tween(p: &mut PlayerSnapshot) {
+    if p.pickup_timer <= 0.0 && p.carry_offset == CARRY_OFFSET_TARGET {
+        return;
+    }
+    let percent = ((CARRY_TWEEN_DURATION - p.pickup_timer.max(0.0)) / CARRY_TWEEN_DURATION).clamp(0.0, 1.0);
+    p.carry_offset = carry_tween_point(p.carry_tween_begin, percent);
 }
 
 fn theo_collides(map: &Map, position: Vec2) -> bool {
@@ -9076,9 +9421,10 @@ fn advance_theo_crystals(p: &mut PlayerSnapshot, map: &mut Map) {
         theo.gravity_timer = (theo.gravity_timer - p.frame_delta_time).max(0.0);
         if p.holding_theo == Some(theo_index as u16) {
             theo.held = true;
-            theo.position = Vec2::new(p.pos.x, p.pos.y - 12.0 + p.hold_carry_y_offset);
+            // Position was already written by `Player.UpdateCarry` during
+            // `Player.Update` (`Player.cs:1860`); a held crystal stays there.
+            theo.position = p.theo_crystals[theo_index].position;
             theo.speed = Vec2::default();
-            theo.remainder = Vec2::default();
         } else {
             theo.held = false;
             let on_ground = theo_collides(map, Vec2::new(theo.position.x, theo.position.y + 1.0));
@@ -9946,9 +10292,9 @@ fn advance_gliders(p: &mut PlayerSnapshot, map: &mut Map) {
         }
         if p.holding_glider == Some(glider_index as u16) {
             glider.held = true;
-            glider.position = Vec2::new(p.pos.x, p.pos.y - 12.0 + p.hold_carry_y_offset);
+            // Position was written by `Player.UpdateCarry` (`Player.cs:1860`).
+            glider.position = p.gliders[glider_index].position;
             glider.speed = Vec2::default();
-            glider.remainder = Vec2::default();
         } else if glider.bubble {
             // `Glider.Update` (`Glider.cs:244-247`): a non-held bubbled glider
             // ignores gravity and hovers around its spawn position.
@@ -10907,6 +11253,8 @@ fn step(
             p.pos = map.spawn;
             p.speed = Vec2::default();
             p.state = PlayerState::IntroRespawn;
+            // `Player.IntroRespawnBegin` (`Player.cs:6142`): Sprite.Scale = (1.5, 0.5).
+            p.sprite_scale_y = 0.5;
             // Player.IntroRespawnBegin creates a 0.6-second tween whose
             // OnComplete changes StateMachine.State back to StNormal
             // (Player.cs:6131-6144). The tween's `Timer` starts at zero and is
@@ -11232,6 +11580,9 @@ fn step(
         advance_fireballs(p);
     }
     let dash_events_called_before_state_change = p.dash_events_called;
+    // `Monocle.Sprite.Update` runs in `Player`'s component list before
+    // `StateMachine.Update` (`Player.cs:1128-1172` adds the Sprite first).
+    advance_sprite_animation(p);
     match p.state {
         PlayerState::Normal => normal_update(p, input, map, was_on_ground, room),
         PlayerState::Dash => dash_update(p, input, map, room),
@@ -11321,6 +11672,7 @@ fn step(
     // from its `TimeLeft` here (`Tween.cs:122-125`).
     if was_pickup && p.state == PlayerState::Pickup {
         p.pickup_timer -= p.frame_delta_time;
+        update_carry_tween(p);
     }
     // `StateMachine.Update` runs `CassetteFlyCoroutine` (`Player.cs:5617-5638`)
     // through `base.Update()` after `CassetteFlyUpdate` returned 21.
@@ -11383,6 +11735,12 @@ fn step(
     if p.state != PlayerState::DreamDash {
         move_axis(p, map, false);
     }
+    // `Player.UpdateSprite` (`Player.cs:1859`) and `Player.UpdateCarry`
+    // (`Player.cs:1860`) run after the state callback and the MoveH/MoveV
+    // pass; they decide the current sprite animation (and therefore
+    // `Sprite.CarryYOffset`) and place the held Holdable.
+    update_sprite(p);
+    update_carry(p);
     // `Player.Update`'s trigger pass (`Player.cs:1863-1882`) runs after the state
     // callback and the MoveH/MoveV pass and before the camera update and the
     // `PlayerCollider` pass. `WindAttackTrigger` is a `Trigger`, which is polled
@@ -11980,7 +12338,7 @@ fn normal_update(
             return;
         }
     } else if !input.grab_held && p.min_hold_timer <= 0.0 {
-        release_holdable(p, input);
+        release_holdable(p, input, map);
     }
     if !holding_holdable(p)
         && (input.dash_pressed || input.crouch_dash_pressed)
@@ -12065,10 +12423,14 @@ fn normal_update(
     if p.ducking {
         if p.on_ground && input.move_y != 1 && can_unduck(p, map) {
             p.ducking = false;
+            // `Player.cs:3620`: Sprite.Scale = (0.8, 1.2).
+            p.sprite_scale_y = 1.2;
         }
     } else if p.on_ground && input.move_y == 1 && p.speed.y >= 0.0 {
         if !(holding_holdable(p) && p.hold_cannot_duck) {
             p.ducking = true;
+            // `Player.cs:3643` / `:3656`: Sprite.Scale = (1.4, 0.6).
+            p.sprite_scale_y = 0.6;
         }
     }
     if p.on_ground && input.move_y != 1 && p.hold_cannot_duck {
@@ -12131,7 +12493,22 @@ fn normal_update(
         );
     }
     if move_x != 0 {
-        p.facing = move_x > 0;
+        let new_facing = move_x > 0;
+        if new_facing != p.facing
+            && p.ducking
+            && player_in_control(p.state)
+            && !matches!(
+                p.state,
+                PlayerState::Climb
+                    | PlayerState::Pickup
+                    | PlayerState::RedDash
+                    | PlayerState::HitSquash
+            )
+        {
+            // `Player.Update` (`Player.cs:1659-1662`): turning while ducked.
+            p.sprite_scale_y = 1.2;
+        }
+        p.facing = new_facing;
     }
 
     // `Player.cs:2904-2908`: the space multiplier scales both fall caps *before* the
@@ -12259,6 +12636,8 @@ fn normal_update(
         if p.jump_grace_timer > 0.0 {
             p.jump_buffer_timer = 0.0;
             p.jump_grace_timer = 0.0;
+            // `Player.Jump` (`Player.cs:2466`): Sprite.Scale = (0.6, 1.4).
+            p.sprite_scale_y = 1.4;
             p.speed.y = JUMP_SPEED;
             p.speed.x += p.move_x as f32 * JUMP_H_BOOST;
             add_lift_boost(p);
@@ -12288,6 +12667,8 @@ fn normal_update(
                 if map.water_at(current_player_rect(p, p.pos.x, p.pos.y + 2.0)) {
                     p.jump_buffer_timer = 0.0;
                     p.jump_grace_timer = 0.0;
+                    // `Player.Jump` (`Player.cs:2466`): Sprite.Scale = (0.6, 1.4).
+                    p.sprite_scale_y = 1.4;
                     p.speed.y = JUMP_SPEED;
                     p.speed.x += p.move_x as f32 * JUMP_H_BOOST;
                     add_lift_boost(p);
@@ -12682,6 +13063,8 @@ impl PlayerSnapshot {
 
 fn super_jump(p: &mut PlayerSnapshot) {
     p.state = PlayerState::Normal;
+    // `Player.SuperJump` (`Player.cs:2510`): Sprite.Scale = (0.6, 1.4).
+    p.sprite_scale_y = 1.4;
     p.jump_buffer_timer = 0.0;
     p.jump_grace_timer = 0.0;
     p.var_jump_timer = VAR_JUMP_TIME;
@@ -12710,6 +13093,8 @@ fn super_jump(p: &mut PlayerSnapshot) {
 /// `Player.SuperWallJump(int dir)` (`Player.cs:2607-2622`).
 fn super_wall_jump(p: &mut PlayerSnapshot, dir: i8) {
     p.state = PlayerState::Normal;
+    // `Player.SuperWallJump` (`Player.cs:2626`): Sprite.Scale = (0.6, 1.4).
+    p.sprite_scale_y = 1.4;
     p.ducking = false;
     p.jump_buffer_timer = 0.0;
     p.jump_grace_timer = 0.0;
@@ -12905,6 +13290,8 @@ fn solid_lift_speed_at(
 /// source has beyond them - `Holding.SlowFall`'s 0.26 s forceMoveX window
 /// (`Player.cs:2560-2564`) and `LaunchedBoostCheck` (`Player.cs:2582`).
 fn wall_jump(p: &mut PlayerSnapshot, dir: i8, map: &Map, room: &RoomCoroutineState) {
+    // `Player.WallJump` (`Player.cs:2595`): Sprite.Scale = (0.6, 1.4).
+    p.sprite_scale_y = 1.4;
     p.ducking = false; // Player.cs:2550
     p.jump_buffer_timer = 0.0; // Player.cs:2551 Input.Jump.ConsumeBuffer()
     p.jump_grace_timer = 0.0; // Player.cs:2552
@@ -13287,6 +13674,8 @@ fn try_end_dream_dash(p: &mut PlayerSnapshot, map: &Map, input: InputState) {
         // DreamDashEnd restores horizontal-exit grace. That callback ordering
         // is why a buffered Dream Jump can jump a second time.
         enter_normal(p);
+        // `Player.Jump` (`Player.cs:2466`): Sprite.Scale = (0.6, 1.4).
+        p.sprite_scale_y = 1.4;
         p.jump_buffer_timer = 0.0;
         p.speed.y = JUMP_SPEED;
         p.speed.x += input.move_x as f32 * JUMP_H_BOOST;
@@ -13315,6 +13704,10 @@ fn try_end_dream_dash(p: &mut PlayerSnapshot, map: &Map, input: InputState) {
         p.auto_jump = true;
         p.auto_jump_timer = 0.0;
     }
+    // `Player.UpdateSprite` (`Player.cs:2082-2085`): after DreamDash the
+    // `dreamDashOut` animation plays (CurrentAnimationID gates the ordinary
+    // animation branches for its 4 frames at 0.04 s each).
+    sprite_play(p, CarryAnim::DreamDashOut);
     p.jump_grace_timer = if horizontal_exit { JUMP_GRACE } else { 0.0 };
     // Player.DreamDashEnd: `if (!Inventory.NoRefills) RefillDash();` (Player.cs).
     if !p.no_refills {
@@ -16941,6 +17334,8 @@ fn super_bounce(p: &mut PlayerSnapshot, map: &Map, from_y: f32) {
     p.speed.x = 0.0;
     p.speed.y = SUPER_BOUNCE_SPEED;
     p.var_jump_speed = p.speed.y;
+    // `Player.SuperBounce` (`Player.cs:2737`): Sprite.Scale = (0.5, 1.5).
+    p.sprite_scale_y = 1.5;
 }
 
 fn side_bounce(p: &mut PlayerSnapshot, map: &Map, dir: i8, spring: Rect) -> bool {
@@ -16965,6 +17360,8 @@ fn side_bounce(p: &mut PlayerSnapshot, map: &Map, dir: i8, spring: Rect) -> bool
     p.speed.x = SIDE_BOUNCE_SPEED * dir as f32;
     p.speed.y = BOUNCE_SPEED;
     p.var_jump_speed = p.speed.y;
+    // `Player.SideBounce` (`Player.cs:2779`): Sprite.Scale = (1.5, 0.5).
+    p.sprite_scale_y = 0.5;
     true
 }
 
@@ -17072,6 +17469,8 @@ fn bounce(p: &mut PlayerSnapshot, map: &Map, from_y: f32) {
     p.var_jump_speed = -140.0;
     p.speed.y = -140.0;
     p.launched = false;
+    // `Player.Bounce` (`Player.cs:2704`): Sprite.Scale = (0.6, 1.4).
+    p.sprite_scale_y = 1.4;
 }
 
 /// `Player.Bounce(float fromY)` (`Player.cs:2677-2706`), the top-bounce used by
@@ -17113,6 +17512,8 @@ fn bounce_truncated(p: &mut PlayerSnapshot, map: &Map, from_y: f32) {
     p.var_jump_speed = -140.0;
     p.speed.y = -140.0;
     p.launched = false;
+    // `Player.Bounce` (`Player.cs:2704`): Sprite.Scale = (0.6, 1.4).
+    p.sprite_scale_y = 1.4;
 }
 
 /// A `BadelineBoost` whose `PlayerCollider` overlapped the player during this frame's
@@ -20555,7 +20956,12 @@ mod tests {
         assert_eq!(trace.states[102].state, PlayerState::Normal);
         assert_eq!(trace.states[102].pos, Vec2::new(126.0, 460.0));
         assert_eq!(trace.states[102].speed, Vec2::new(0.0, MAX_FALL));
-        assert_eq!(regrab, 103);
+        // With the source carry model the released Glider keeps the
+        // `movementCounter` it had before pickup and its release point
+        // follows `carryOffset + Sprite.CarryYOffset`; the rising jelly's
+        // pickup rect reaches the player three frames later than the old
+        // constant-offset approximation predicted.
+        assert_eq!(regrab, 106);
         assert!(regrab > spring);
     }
 
@@ -26460,12 +26866,21 @@ mod tests {
         assert_eq!(pickup.pos, Vec2::new(371.0, 496.0));
         assert_eq!(pickup.speed, Vec2::default());
         assert_eq!(pickup.holding_theo, Some(0));
-        assert_eq!(pickup.theo_crystals[0].position, Vec2::new(371.0, 484.0));
+        // `PickupCoroutine` sets `carryOffset = Holding.Entity.Position - Position`
+        // (`Player.cs:5101-5104`) on the pickup frame; the tween's first
+        // `OnUpdate` only runs on the following frame (`UpdateCarry`).
+        assert_eq!(pickup.theo_crystals[0].position, Vec2::new(360.0, 496.0));
 
         let tween = &trace.states[170];
         assert_eq!(tween.state, PlayerState::Pickup);
         assert_eq!(tween.holding_theo, Some(0));
-        assert_eq!(tween.theo_crystals[0].position, Vec2::new(371.0, 484.0));
+        let offset = carry_tween_point(
+            Vec2::new(-11.0, 0.0),
+            tween.frame_delta_time / CARRY_TWEEN_DURATION,
+        );
+        let expected = Vec2::new(371.0 + offset.x, 496.0 + offset.y);
+        assert!((tween.theo_crystals[0].position.x - expected.x).abs() < 1e-3);
+        assert!((tween.theo_crystals[0].position.y - expected.y).abs() < 1e-3);
     }
 
     #[test]
@@ -31188,5 +31603,75 @@ mod tests {
         assert!(!solid_is_collidable(&map.entities[0]));
         assert!((p.pending_removed_freeze_timer - 0.05).abs() < 0.000_001);
         assert!(!env_solid_at(&env, probe, None));
+    }
+
+    #[test]
+    fn carry_offset_tween_and_sprite_carry_metadata_follow_source() {
+        // `PickupCoroutine` `SimpleCurve` ends at `CarryOffsetTarget = (0,-12)`.
+        let begin = Vec2::new(8.0, 15.0);
+        let start = carry_tween_point(begin, 0.0);
+        assert_eq!((start.x, start.y), (begin.x, begin.y));
+        let end = carry_tween_point(begin, 1.0);
+        assert_eq!((end.x, end.y), (0.0, -12.0));
+        // `CubeInOut(0.25) = 4 * 0.25^3 = 0.0625`; the control point is
+        // `(begin.X + Sign(begin.X)*2, -14)`.
+        let point = carry_tween_point(begin, 0.25);
+        let e = 0.0625f32;
+        let n = 1.0f32 - e;
+        let expected_x = n * n * 8.0 + 2.0 * n * e * 10.0;
+        let expected_y = n * n * 15.0 + 2.0 * n * e * -14.0 + e * e * -12.0;
+        assert!((point.x - expected_x).abs() < 1e-5);
+        assert!((point.y - expected_y).abs() < 1e-5);
+
+        // `Sprites.xml` `carry="..."` metadata for the four `_carry` animations.
+        let mut p = PlayerSnapshot {
+            frame_delta_time: 1.0 / 60.0,
+            ..PlayerSnapshot::default()
+        };
+        for (anim, frame, expected) in [
+            (CarryAnim::IdleCarry, 0u8, -1.0f32),
+            (CarryAnim::IdleCarry, 3, 0.0),
+            (CarryAnim::IdleCarry, 8, -1.0),
+            (CarryAnim::RunCarry, 0, -1.0),
+            (CarryAnim::RunCarry, 4, -3.0),
+            (CarryAnim::RunCarry, 5, -2.0),
+            (CarryAnim::RunCarry, 6, -1.0),
+            (CarryAnim::JumpCarry, 0, -3.0),
+            (CarryAnim::JumpCarry, 1, -3.0),
+            (CarryAnim::FallCarry, 0, -1.0),
+            (CarryAnim::FallCarry, 1, -1.0),
+            (CarryAnim::Other, 0, 0.0),
+        ] {
+            p.carry_anim = anim;
+            p.carry_anim_frame = frame;
+            p.carry_anim_anchored = false;
+            p.sprite_scale_y = 1.0;
+            assert_eq!(sprite_carry_y_offset(&p), expected, "{anim:?} frame {frame}");
+        }
+        // `PlayerSprite.CarryYOffset` scales the metadata by `Sprite.Scale.Y`.
+        p.carry_anim = CarryAnim::JumpCarry;
+        p.carry_anim_frame = 0;
+        p.sprite_scale_y = 1.2;
+        assert!((sprite_carry_y_offset(&p) + 3.6).abs() < 1e-5);
+
+        // `UpdateCarry` carries the held crystal at `Position + carryOffset + CarryYOffset`.
+        p.holding_theo = Some(0);
+        p.holding_glider = None;
+        p.pos = Vec2::new(100.0, 100.0);
+        p.carry_offset = Vec2::new(0.0, -12.0);
+        p.carry_anim = CarryAnim::FallCarry;
+        p.carry_anim_frame = 0;
+        p.sprite_scale_y = 1.0;
+        p.theo_crystals = vec![crate::TheoCrystalSnapshot {
+            position: Vec2::new(100.0, 80.0),
+            held: true,
+            remainder: Vec2::new(0.25, -0.5),
+            ..crate::TheoCrystalSnapshot::default()
+        }];
+        update_carry(&mut p);
+        assert_eq!(p.theo_crystals[0].position, Vec2::new(100.0, 87.0));
+        // `Actor.movementCounter` is private to `Actor`; `Holding.Carry`
+        // writing `Entity.Position` does not clear it.
+        assert_eq!(p.theo_crystals[0].remainder, Vec2::new(0.25, -0.5));
     }
 }
