@@ -502,6 +502,7 @@ restored_fields! {
     camera_anchor_lerp: Vec2 = "CameraAnchorLerp",
     camera_anchor_ignore_x: bool = "CameraAnchorIgnoreX",
     camera_anchor_ignore_y: bool = "CameraAnchorIgnoreY",
+    force_camera_update: bool = "ForceCameraUpdate",
     movement_remainder: Vec2 = "movementCounter",
     current_lift_speed: Vec2 = "currentLiftSpeed",
     last_lift_speed: Vec2 = "lastLiftSpeed",

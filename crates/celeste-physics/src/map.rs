@@ -290,6 +290,10 @@ pub struct RoomRuntime {
     /// (`Level.cs:1509`) and therefore re-seeds `Calc.Random` (`:386`) from *its* name.
     #[serde(default)]
     pub load_seed: i32,
+    #[serde(default)]
+    pub camera_offset: Vec2,
+    #[serde(default)]
+    pub camera_offset_triggers: Vec<CameraOffsetTrigger>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Map {
@@ -364,6 +368,9 @@ pub struct Map {
     /// `Level.LoadLevel` adds them (the order `Player.Update`'s trigger pass walks).
     #[serde(default)]
     pub camera_triggers: Vec<CameraTrigger>,
+    /// `CameraOffsetTrigger`s of the room (`CameraOffsetTrigger.cs:5-21`), in map order.
+    #[serde(default)]
+    pub camera_offset_triggers: Vec<CameraOffsetTrigger>,
 }
 
 /// One camera-positioning trigger: `CameraTargetTrigger` (`CameraTargetTrigger.cs`) or
@@ -390,6 +397,15 @@ pub struct CameraTrigger {
     pub position_mode_y: u8,
     pub x_only: bool,
     pub y_only: bool,
+}
+
+/// One `CameraOffsetTrigger`: `CameraOffset = new Vector2(data.Float("cameraX"), data.Float("cameraY"))`
+/// scaled by `(48f, 32f)` (`CameraOffsetTrigger.cs:9-15`). `OnEnter` writes that vector to
+/// `Level.CameraOffset` (`:17-20`), which `Player.CameraTarget` adds to the target (`Player.cs:815`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CameraOffsetTrigger {
+    pub rect: Rect,
+    pub offset: Vec2,
 }
 
 /// `Trigger.PositionModes` (`Trigger.cs:11-20`) by the name `EntityData.Enum` matches.
@@ -440,6 +456,7 @@ impl Default for Map {
             wind_attack_triggers: vec![],
             camera_offset: Vec2::default(),
             camera_triggers: vec![],
+            camera_offset_triggers: vec![],
         }
     }
 }
@@ -2625,6 +2642,22 @@ fn map_from_binary_inner(
                 ));
                 continue;
             }
+            if trigger.name == "cameraOffsetTrigger" {
+                let offset = Vec2::new(
+                    48.0 * attr_f32(trigger, "cameraX", 0.0),
+                    32.0 * attr_f32(trigger, "cameraY", 0.0),
+                );
+                map.camera_offset_triggers.push(CameraOffsetTrigger {
+                    rect: Rect::new(
+                        x + attr_f32(trigger, "x", 0.0),
+                        y + attr_f32(trigger, "y", 0.0),
+                        attr_f32(trigger, "width", 8.0),
+                        attr_f32(trigger, "height", 8.0),
+                    ),
+                    offset,
+                });
+                continue;
+            }
             if trigger.name == "cameraTargetTrigger" || trigger.name == "cameraAdvanceTargetTrigger" {
                 let target_trigger = trigger.name == "cameraTargetTrigger";
                 let rect = Rect::new(
@@ -2769,6 +2802,8 @@ fn map_from_binary_inner(
                     solids: decoded.solids,
                     entities: decoded.entities,
                     load_seed: decoded.load_seed,
+                    camera_offset: decoded.camera_offset,
+                    camera_offset_triggers: decoded.camera_offset_triggers,
                 })
             })
             .collect::<Result<Vec<_>, MapError>>()?;

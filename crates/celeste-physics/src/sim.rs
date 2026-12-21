@@ -375,6 +375,8 @@ impl Simulator {
         fresh.transition_target = old.transition_target;
         fresh.camera = old.camera;
         fresh.camera_initialized = old.camera_initialized;
+        fresh.camera_offset = old.camera_offset;
+        fresh.camera_offset_triggers_inside = old.camera_offset_triggers_inside;
         fresh.core_mode = old.core_mode;
         fresh.time_rate = old.time_rate;
         fresh.moving_solid_time = old.moving_solid_time;
@@ -6758,6 +6760,8 @@ fn initialize_camera(p: &mut PlayerSnapshot, map: &Map) {
     if p.camera_initialized {
         return;
     }
+    p.camera_offset = map.camera_offset;
+    p.camera_offset_triggers_inside.clear();
     p.camera = camera_target(p, map);
     p.camera_initialized = true;
 }
@@ -6769,8 +6773,8 @@ fn camera_target(p: &PlayerSnapshot, map: &Map) -> Vec2 {
     // the optional `CameraAnchor` lerp, then clamped to the level bounds.
     let mut vector = Vec2::new(p.pos.x - 160.0, p.pos.y - 90.0);
     if p.state != PlayerState::ReflectionFall {
-        vector.x += map.camera_offset.x;
-        vector.y += map.camera_offset.y;
+        vector.x += p.camera_offset.x;
+        vector.y += p.camera_offset.y;
     }
     match p.state {
         PlayerState::StarFly => {
@@ -8830,9 +8834,10 @@ fn open_temple_gate(
 ///
 /// `TheoCrystal(Vector2 position)` puts `Hitbox(8f, 10f, -4f, -10f)` on that position
 /// (`TheoCrystal.cs:47-52`), and the decoded room stores the *hitbox* rectangle, so
-/// `TheoCrystalSnapshot::position` is `Entity.Position`: `Entity.X` is four pixels left of it and
-/// `Entity.Center` five pixels above it (`Monocle.Entity.CenterX/CenterY`, which add the
-/// collider's own offset-and-half-size centre).
+/// `TheoCrystalSnapshot::position` is `Entity.Position`. `Entity.X` is that `position.x` (the source
+/// compares `entity.X` in `TempleGate.TheoIsNearby`); `entity.Left` is `position.x - 4` (the source
+/// compares `entity2.Left` in `CloseBehindPlayerAndTheo`); and `Entity.Center` is
+/// `position + (0, -5)` (the collider's `(-4, -10) + (4, 5)` centre).
 ///
 /// A crystal the player is carrying is not at its decoded position: `TheoCrystal.Update` parks it
 /// at `Player.Position + (0, -12)` (`advance_theo_crystals`), and `initialize_theo_crystals` has
@@ -8851,10 +8856,10 @@ fn theo_entity_x_and_center(p: &PlayerSnapshot, map: &Map) -> Option<(f32, Vec2)
         .map(|(slot, _)| slot)?;
     if p.holding_theo == Some(slot as u16) {
         let position = Vec2::new(p.pos.x, p.pos.y - 12.0);
-        return Some((position.x - 4.0, Vec2::new(position.x, position.y - 5.0)));
+        return Some((position.x, Vec2::new(position.x, position.y - 5.0)));
     }
     let position = p.theo_crystals[slot].position;
-    Some((position.x - 4.0, Vec2::new(position.x, position.y - 5.0)))
+    Some((position.x, Vec2::new(position.x, position.y - 5.0)))
 }
 
 /// `TempleGate.TheoIsNearby` (`TempleGate.cs:214-222`):
@@ -8880,7 +8885,9 @@ fn theo_is_nearby(
         return true;
     };
     if theo_x > gate_position.x + 10.0 {
-        return false;
+        // `TheoIsNearby` (`TempleGate.cs:214-222`): a crystal to the right of
+        // `base.X + 10` skips the distance test and falls through to `return true`.
+        return true;
     }
     let check_x = gate_position.x + 4.0;
     let check_y = gate_position.y + closed_height * 0.5;
@@ -8895,7 +8902,9 @@ fn theo_is_nearby(
 /// crystal is *also* past `base.Right + 4f`, and a removed one leaves the loop spinning forever -
 /// so a room without a live Theo never closes that gate.
 fn theo_passed_gate(p: &PlayerSnapshot, map: &Map, gate_right_plus_four: f32) -> bool {
-    theo_entity_x_and_center(p, map).is_some_and(|(theo_x, _)| theo_x > gate_right_plus_four)
+    // `CloseBehindPlayerAndTheo` tests `entity2.Left > base.Right + 4f`
+    // (`TempleGate.cs:187`); the crystal's hitbox is 4 px left of `Entity.X`.
+    theo_entity_x_and_center(p, map).is_some_and(|(theo_x, _)| theo_x - 4.0 > gate_right_plus_four)
 }
 
 fn initialize_temple_gates(p: &mut PlayerSnapshot, map: &mut Map) {
@@ -9196,6 +9205,13 @@ fn update_camera(p: &mut PlayerSnapshot, map: &Map) {
         .iter()
         .any(|lookout| lookout.interacting && !lookout.removed && lookout.phase >= 4)
     {
+        return;
+    }
+    // `Player.Update` only follows the camera while `InControl || ForceCameraUpdate`
+    // (`Player.cs:1884`). `InControl` is false for the cutscene/intro states
+    // (`Player.cs:934-954`); without this gate the camera drifts during them and
+    // spinners see the wrong viewport.
+    if !(player_in_control(p.state) || p.force_camera_update) {
         return;
     }
     let target = camera_target(p, map);
@@ -10785,6 +10801,17 @@ fn advance_post_player_entities(
     // timer) later in that same frame.
     advance_crush_and_dash_blocks(p, map);
     advance_move_blocks(p, map, input, attachments);
+    // In a room whose `WindController` ticks after the persistent Player, it was
+    // added by `Level.LoadLevel` before the freshly loaded room entities
+    // (`Level.cs:440` vs `:468`), so same-depth map entities such as
+    // `FallingBlock` observe the post-wind position. Negative-depth entities
+    // still update before the wind, which is why the push is only brought
+    // forward to here rather than to the top of this pass.
+    let wind_before_falling_blocks = wind_controller_precedes_falling_blocks(p, map);
+    if wind_before_falling_blocks {
+        advance_wind_controller(p);
+        apply_wind_movement(p, map);
+    }
     advance_falling_blocks(p, map, attachments);
     advance_exit_blocks(p, map);
     advance_theo_crystals(p, map);
@@ -11433,7 +11460,7 @@ fn step(
     // Player.Update's last statement (`Player.cs:1945`): windMovedUp only
     // describes the current frame's WindMover push.
     p.wind_moved_up = false;
-    if wind_after_player {
+    if wind_after_player && !wind_controller_precedes_falling_blocks(p, map) {
         // This room's entity order puts the WindController after
         // `Player.Update` (see the ordering comment near the top of `step`). `WindMove`
         // therefore sees the post-Player position, `Speed`, state and
@@ -11482,6 +11509,17 @@ fn step(
     p.clutter_press_pending = None;
     p.clutter_press_solid = None;
     Ok(())
+}
+
+/// Whether this room's `WindController` runs before its `FallingBlock`s in the
+/// same frame: only the after-Player placement exists in rooms that have any,
+/// and those controllers were appended before the freshly loaded room entities.
+fn wind_controller_precedes_falling_blocks(p: &PlayerSnapshot, map: &Map) -> bool {
+    p.wind_after_player
+        && map
+            .entities
+            .iter()
+            .any(|entity| entity.kind == EntityKind::FallingBlock)
 }
 
 /// `Player.RefillDash()` (`Player.cs`):
@@ -16634,11 +16672,35 @@ fn interact(
 /// `p` fields, so the pass has to maintain them here - otherwise a lerp restored from an
 /// anchor row stays active after the game's trigger has already cleared it.
 fn update_camera_triggers(p: &mut PlayerSnapshot, map: &Map) {
-    if map.camera_triggers.is_empty() || p.state == PlayerState::ReflectionFall {
+    if (map.camera_triggers.is_empty() && map.camera_offset_triggers.is_empty())
+        || p.state == PlayerState::ReflectionFall
+    {
         return;
     }
     let player = current_player_rect(p, p.pos.x, p.pos.y);
     let center = Vec2::new(player.x + player.width * 0.5, player.y + player.height * 0.5);
+    if p.camera_offset_triggers_inside.len() != map.camera_offset_triggers.len() {
+        p.camera_offset_triggers_inside
+            .resize(map.camera_offset_triggers.len(), false);
+    }
+    // `CameraOffsetTrigger.OnEnter` (`CameraOffsetTrigger.cs:17-20`) writes its own offset
+    // to the persistent `Level.CameraOffset`; it has no `OnLeave`, so leaving the trigger
+    // only clears `Trigger.Triggered` and the offset stays until another trigger is entered
+    // or the room reloads.
+    for index in 0..map.camera_offset_triggers.len() {
+        let trigger = &map.camera_offset_triggers[index];
+        if trigger.rect.intersects(player) {
+            if !p.camera_offset_triggers_inside[index] {
+                p.camera_offset_triggers_inside[index] = true;
+                p.camera_offset = trigger.offset;
+            }
+        } else {
+            p.camera_offset_triggers_inside[index] = false;
+        }
+    }
+    if map.camera_triggers.is_empty() {
+        return;
+    }
     if p.camera_triggers_inside.len() != map.camera_triggers.len() {
         p.camera_triggers_inside
             .resize(map.camera_triggers.len(), false);
@@ -17506,6 +17568,10 @@ fn load_transition_room(
     // The destination room's own `LoadSeed`: `Level.LoadLevel` re-pushes `Calc.Random` from it
     // (`Level.cs:386`), so `FloatySpaceBlock`'s constructor draws differ from the source room's.
     map.load_seed = room.load_seed;
+    map.camera_offset = room.camera_offset;
+    map.camera_offset_triggers = room.camera_offset_triggers;
+    p.camera_offset = room.camera_offset;
+    p.camera_offset_triggers_inside.clear();
     *attachments = initialize_static_mover_attachments(map);
 
     // Level.LoadLevel constructs every destination room entity before the
@@ -23148,6 +23214,8 @@ mod tests {
                 solids: vec![],
                 entities: vec![barrier],
                 load_seed: 0,
+                camera_offset: Vec2::default(),
+                camera_offset_triggers: vec![],
             }],
             ..Map::default()
         };
@@ -26789,6 +26857,8 @@ mod tests {
                     solids: vec![],
                     entities: vec![],
                     load_seed: 0,
+                    camera_offset: Vec2::default(),
+                    camera_offset_triggers: vec![],
                 },
                 crate::RoomRuntime {
                     bounds: upper,
@@ -26796,6 +26866,8 @@ mod tests {
                     solids: vec![],
                     entities: vec![falling_block.clone()],
                     load_seed: 0,
+                    camera_offset: Vec2::default(),
+                    camera_offset_triggers: vec![],
                 },
             ],
             ..Map::default()
@@ -26830,6 +26902,8 @@ mod tests {
                     solids: vec![],
                     entities: vec![],
                     load_seed: 0,
+                    camera_offset: Vec2::default(),
+                    camera_offset_triggers: vec![],
                 },
                 crate::RoomRuntime {
                     bounds: upper,
@@ -26848,6 +26922,8 @@ mod tests {
                         name: "bubsdropJumpThru".to_owned(),
                     }],
                     load_seed: 0,
+                    camera_offset: Vec2::default(),
+                    camera_offset_triggers: vec![],
                 },
             ],
             ..Map::default()
@@ -27513,6 +27589,8 @@ mod tests {
                 },
             ],
             load_seed: 0,
+            camera_offset: Vec2::default(),
+            camera_offset_triggers: vec![],
         }];
         let mut p = PlayerSnapshot {
             pos: Vec2::new(250.0, -172.0),
@@ -29137,7 +29215,7 @@ mod tests {
         let mut map = typed_temple_gate_map("HoldingTheo");
         map.entities.push(crate::Entity {
             kind: EntityKind::TheoCrystal,
-            bounds: Rect::new(296.0, 130.0, 8.0, 10.0),
+            bounds: Rect::new(16.0, 130.0, 8.0, 10.0),
             direction: Vec2::default(),
             shielded: false,
             single_use: false,
@@ -29154,7 +29232,7 @@ mod tests {
         initialize_temple_gates(&mut p, &mut map);
         assert!(
             !p.temple_gates[0].open,
-            "Theo starts 190 px from the gate's holding point"
+            "Theo starts left of the gate and outside its 64 px holding radius"
         );
         assert_eq!(
             map.entities[0].bounds.width, 16.0,
@@ -29177,7 +29255,7 @@ mod tests {
 
         // Theo leaves: the wait has to expire *and* the 200 px/s draw animation has to release
         // `lockState` before the toggle may close the gate again.
-        p.theo_crystals[0].position = Vec2::new(300.0, 140.0);
+        p.theo_crystals[0].position = Vec2::new(20.0, 140.0);
         for _ in 0..12 {
             advance_temple_gate_alarms(&mut p, &mut map, &mut room);
         }
@@ -30837,10 +30915,13 @@ mod tests {
             camera_offset: Vec2::new(72.0, 0.0),
             ..Map::default()
         };
-        let p = PlayerSnapshot {
+        let mut p = PlayerSnapshot {
             pos: Vec2::new(500.0, 200.0),
             ..PlayerSnapshot::default()
         };
+        // `Level.CameraOffset` is initialized from the level data at load
+        // (`Level.LoadLevel`, `Level.cs:438`); `camera_target` reads the live field.
+        initialize_camera(&mut p, &map);
         assert_eq!(camera_target(&p, &map), Vec2::new(412.0, 110.0));
     }
 

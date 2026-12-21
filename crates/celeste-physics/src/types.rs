@@ -801,6 +801,18 @@ pub struct PlayerSnapshot {
     /// for the camera triggers). `Player.Update`'s trigger pass flips it and runs the
     /// trigger's `OnStay`/`OnLeave`, which is what writes the `camera_anchor*` fields above.
     pub camera_triggers_inside: Vec<bool>,
+    /// `Level.CameraOffset` (`Level.cs:111`, written by `CameraOffsetTrigger.OnEnter`,
+    /// `CameraOffsetTrigger.cs:17-20`, and reset by `Level.LoadLevel`, `Level.cs:438`).
+    /// Not exported by the trace, so it starts at the room's decoded default and follows
+    /// the trigger entries replayed from the anchor.
+    pub camera_offset: Vec2,
+    /// Per-`Map::camera_offset_triggers` `Trigger.Triggered` flag. An entering trigger sets
+    /// `camera_offset` once; leaving only clears the flag (`CameraOffsetTrigger` has no
+    /// `OnLeave`), so the offset persists until another trigger is entered or the room loads.
+    pub camera_offset_triggers_inside: Vec<bool>,
+    /// `Player.ForceCameraUpdate` (`Player.cs:421`), set by cutscene scripts to keep the camera
+    /// following while `InControl` is false (`CameraTargetTrigger.cs` / `Player.cs:1884`).
+    pub force_camera_update: bool,
     /// Session.CoreMode observed by CoreModeListener entities.
     pub core_mode: CoreMode,
     /// `Level.InSpace` (`Level.cs:449`, set from `LevelData.Space` at load): the Core's
@@ -1230,6 +1242,9 @@ impl Default for PlayerSnapshot {
             camera_anchor_ignore_x: false,
             camera_anchor_ignore_y: false,
             camera_triggers_inside: vec![],
+            camera_offset: Vec2::default(),
+            camera_offset_triggers_inside: vec![],
+            force_camera_update: false,
             core_mode: CoreMode::None,
             in_space: false,
             just_respawned: false,
