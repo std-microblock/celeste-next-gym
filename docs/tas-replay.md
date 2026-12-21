@@ -5100,3 +5100,73 @@ needs a recorded shake offset), `pos|StDash` 25, `pos+speed+stamina|StNormal` 18
 `on_ground+pos+speed|StNormal` 11, plus long tails. Other round-2 leads: MovingPlatform (Unknown), CrushBlock in
 other rooms, FireBall orbit (non-notCoreMode), Seeker AI, unmodelled "extra solid" family (roof02/03, 3H19,
 a-00b phantom floor), Bridge/BridgeTile, carried Glider across rooms.
+
+## Round 3 (2026-12-21 late morning): master `257e538` - 202 ok 1033 -> 1198, 0 regressions
+
+Round 3 ran 9 workstreams (`w4-<name>` worktrees, branches `fix4-<name>`), plus a camera follow-up.
+Final full gates on `257e538` (202 trace is now the re-recorded **v8** `trace-202-v8.jsonl` which adds an
+append-only `"shake":[[x,y],...]` field from a MonoMod hook on `Monocle.Calc.ShakeVector`; 100pct/1a still v7):
+
+| trace | ok | mismatch | unsupported | no_live_window | frames | exact | improved / identical / regressed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 202 (v8) | **1198** (was 1033, +165) | 267 | 2 | 1 | **314,657** (+32,797) | **314,342** (+32,961) | **196 / 1272 / 0** vs r2d |
+| 100pct (v7) | **732** (was 649, +83) | 184 | 2 | 0 | **185,214** (+17,765) | **185,002** (+17,847) | **111 / 807 / 0** vs r2d |
+| 1a (v7) | **19** | 1 | 0 | 0 | 2,379 | 2,378 | unchanged |
+
+`cargo test -p celeste-physics --release --lib` on `257e538`: **379 passed, 0 failed**.
+Reports: `r2d-*.json` (round-2 end), `r3a-*.json` (intermediate, had regressions), `r3b-*.json`,
+`r3c-*.json` (after reverts, 1175 ok, 0 regressions), `r3d-*.json` = `master-257e538-*.json`; `segdiff-r3d-*.json`;
+`worklist-r3d-202.md`. Round-3 brief: `SUBAGENT_BRIEF_ROUND3.md`.
+
+### Landed in round 3 (commit -> mechanism)
+
+- **camera** `77785ad`: cameraTargetTrigger/cameraAdvanceTargetTrigger decode + OnStay/OnLeave lifecycle
+  (`PlayerSnapshot::camera_triggers_inside`), CameraAnchor lerp re-enabled, Killbox Y clamp; fixes the
+  LostLevels h-04 regression (stale CameraAnchorLerp) that had forced the `727c1cf` workaround.
+- **posnormal3** `23f35c7` Solid.MoveHExact nudge (raw Input.MoveX, non-rider, same-direction, destination-1px)
+  for every runtime Solid; `2d4c463` Player.IsRiding(Solid) climbTriggerDir probe; `905ee2d` ice BounceBlock
+  winding/break + per-entity CoreModeToggle cooldown slot; `50f8874` live collider after the nudge;
+  `f5ea909` tests; `277aee7` drop the duplicate nudge in crush_block_move_h (it regressed 5 CrushBlock rooms);
+  `1a45857` Player.IsRiding(JumpThru) never rides while Climbing. pos|StNormal slice: 32 of 53 now ok.
+- **dashcount3** `99f14f4`: FloatySpaceBlock static movers; MovingPlatform (movingPlatform -> JumpThru 5px,
+  YoyoLooping 2 s SineInOut Tween + sink addY, JumpThru rider carry, static-mover springs, tween priming).
+- **misc3** `72c511e` AscendManager.Routine modelled (wait 96/118/155 -> 60-frame CubeInOut loop with
+  `Calc.Random.ShakeVector()` + 30-frame SineIn loop -> SummitLaunch) and trace `shake` consumed (v8 trace);
+  exporter `tools/celestetas-trace/TasFrameTrace.cs` hooks Calc.ShakeVector. On the 26 pos|StDummy slice:
+  23 ok with v8. `4188f08` ClutterSwitch.OnDashed applied inside OnCollideV (press pending consumed in the
+  vertical collision branch, BePressed +10px, clutter deactivate before the landing correction).
+- **stamina3** `bc22e16`: BadelineBoost takeover from StNormal runs Player.NormalEnd (clears wallBoostTimer).
+- **statemix3** `7f4c390` **Decal.MakeSolid invisible solids** decoded from fg/bgdecals (3-resort roofcenter/
+  roofedge etc.) - the "phantom 8px floor" mystery; `c750d60` MapData.Filler cells (no measured effect).
+- **death3** `257e538`: real spinner phase from `Calc.PushRandom(LoadSeed)` with corrected construction draw
+  table (floatingDebris 3, swapBlock 0, Dust/StarTrack/StarRotate area-10 variants) + `Map.area_id/room_name`
+  + reconstructed `Scene.TimeActive` (Level row clocks, frozen/paused frames excluded) -> spinner
+  Visible/Collidable tick schedule matches diag toggles 6706/6706; BounceBlock carries all attached StaticMovers.
+- **dashstate3** `751d781` FireBall orbits/ice bounce/hot contact for every fireBall (amount clones, GetPercentPosition,
+  speedMult approach, integer-truncated Bounce(center.y-2), broken re-arm on wrap); `5efd09b` FireBarrier Hot-mode
+  solid + lethal contact; `d23e7c9` moving DreamBlock tween; `3fcba44` HeartGemDoor runtime solids.
+- **posspeed3** `ae3bf30` (FireBall/fireBarrier/iceBlock - mostly superseded by dashstate3); its harness
+  "level-load stall rows" idea was tried and reverted.
+
+### Reverted again (regressed, kept as documented leads)
+
+`7750a22` level-load stall rows (collect-timer reset + DoNotLoad change + player unmoved => stalled) regressed
+14 Summit StIntroJump segments; `bb550fe` statemix3's ClutterSwitch press-after-step regressed Resort
+10-d/10-x/12-x (misc3's in-OnCollideV press is the one that stays); `aa845a5` HeartGemDoor runtime solids
+regressed LostLevels f-door|247801; `36efd7a` moving DreamBlock tween regressed OldSite 10 x2 and
+MirrorTemple e-00. Re-applying these needs the specific edge cases fixed first.
+`r3b` also exposed: FireBall/DreamBlock/HeartGemDoor, ClutterSwitch ordering, stall-row heuristics.
+
+### Remaining at `257e538`
+
+267 mismatch on 202 = **52 StAttract** (excluded) + **215 actionable**; 2 `unsupported` (StCassetteFly:
+`1-ForsakenCity|0|11z|11498`, `6-Reflection|0|04e|87037`); 1 `no_live_window` (`LostLevels|0|end-granny|458833`:
+19 identical rows of the granny cutscene, zero live Player.Update frames). Top actionable classes
+(`worklist-r3d-202.md`): `pos+speed|StNormal` 50, `pos|StNormal` 19, `pos+speed+state|StDash` 11,
+`pos|StDash` 9, `dashes+pos+speed+state|StDash` 9, `dashes+pos+speed|StNormal` 9, `pos+speed+state|StNormal` 9,
+`speed|StNormal` 8, `dashes+speed|StNormal` 7, `pos|StDummy` 6 (the remaining StDummy determinism after
+AscendManager is implemented), `pos|StClimb` 6, `dead+speed|StNormal` 5, plus long tails.
+Known leads not landed: moving DreamBlock tween (dashstate3/dash3 rebased), HeartGemDoor closed-door flag,
+level-load stall-row rows, StPickup carryOffset/per-animation CarryYOffset, Seeker AI (Idle/Patrol/Spotted/
+Attack/Pathfinder), MovingPlatform spring/timing residuals, CassetteBlockManager chapter beat phase, ZipMover
+travel, CrushBlock in remaining rooms, Booster reuse timer, PlayerSeeker, Bridge/BridgeTile, moving vehicles.
