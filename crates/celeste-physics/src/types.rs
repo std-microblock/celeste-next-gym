@@ -138,6 +138,15 @@ pub struct BounceBlockSnapshot {
     pub static_movers_enabled: bool,
     pub attached_spike_index: Option<u16>,
     pub attached_spike_position: Vec2,
+    /// `BounceBlock.iceMode` (`BounceBlock.cs:159`): Cold core mode makes the
+    /// block wind up straight down by 16 px with speed 35*0.333 and break
+    /// instead of bouncing.
+    #[serde(default)]
+    pub ice_mode: bool,
+    /// `BounceBlock.iceModeNext` (`:160`): written by the CoreModeListener
+    /// (`:247-250`) and latched by `CheckModeChange` (`:252-259`).
+    #[serde(default)]
+    pub ice_mode_next: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

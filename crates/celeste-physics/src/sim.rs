@@ -4800,6 +4800,7 @@ fn initialize_bounce_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
         .filter_map(|(index, entity)| (entity.kind == EntityKind::BounceBlock).then_some(index))
         .collect();
     p.bounce_blocks.truncate(block_indices.len());
+    let cold = p.core_mode == crate::CoreMode::Cold;
     for (block_index, entity_index) in block_indices.into_iter().enumerate() {
         if block_index == p.bounce_blocks.len() {
             let block_bounds = map.entities[entity_index].bounds;
@@ -4840,6 +4841,8 @@ fn initialize_bounce_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
                 static_movers_enabled: true,
                 attached_spike_index,
                 attached_spike_position,
+                ice_mode: cold,
+                ice_mode_next: cold,
                 ..crate::BounceBlockSnapshot::default()
             });
         }
@@ -6805,6 +6808,10 @@ fn advance_bounce_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
         .collect();
     for (block_index, entity_index) in block_indices.into_iter().enumerate() {
         let mut state = p.bounce_blocks[block_index].clone();
+        // `CoreModeListener(OnChangeMode)` (`BounceBlock.cs:198,247-250`): the
+        // pending mode follows `Level.CoreMode`; `CheckModeChange` latches it
+        // in Waiting / when the broken block reforms.
+        state.ice_mode_next = p.core_mode == crate::CoreMode::Cold;
         let old_position = state.position;
         let mut started_reform_alarm = false;
         let reform_blocked = if state.phase == 4 && state.respawn_timer <= 0.0 {
@@ -6843,6 +6850,9 @@ fn advance_bounce_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
         let entity = &mut map.entities[entity_index];
         match state.phase {
             0 => {
+                if state.ice_mode_next != state.ice_mode {
+                    state.ice_mode = state.ice_mode_next;
+                }
                 state.move_speed = approach(state.move_speed, 100.0, 400.0 * p.frame_delta_time);
                 let exact = bounce_block_exact_position(&state);
                 let desired =
@@ -6862,13 +6872,17 @@ fn advance_bounce_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
                         entity.bounds.x + entity.bounds.width * 0.5,
                         entity.bounds.y + entity.bounds.height * 0.5,
                     );
-                    state.bounce_dir = safe_normalize(
-                        Vec2::new(
-                            player_center.x - block_center.x,
-                            player_center.y - block_center.y,
-                        ),
-                        1.0,
-                    );
+                    state.bounce_dir = if state.ice_mode {
+                        Vec2::new(0.0, -1.0)
+                    } else {
+                        safe_normalize(
+                            Vec2::new(
+                                player_center.x - block_center.x,
+                                player_center.y - block_center.y,
+                            ),
+                            1.0,
+                        )
+                    };
                     state.phase = 1;
                 }
             }
@@ -6883,23 +6897,37 @@ fn advance_bounce_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
                         entity.bounds.x + entity.bounds.width * 0.5,
                         entity.bounds.y + entity.bounds.height * 0.5,
                     );
-                    state.bounce_dir = safe_normalize(
-                        Vec2::new(
-                            player_center.x - block_center.x,
-                            player_center.y - block_center.y,
-                        ),
-                        1.0,
-                    );
+                    state.bounce_dir = if state.ice_mode {
+                        Vec2::new(0.0, -1.0)
+                    } else {
+                        safe_normalize(
+                            Vec2::new(
+                                player_center.x - block_center.x,
+                                player_center.y - block_center.y,
+                            ),
+                            1.0,
+                        )
+                    };
                 }
-                state.move_speed = approach(state.move_speed, 40.0, 600.0 * p.frame_delta_time);
+                state.move_speed = approach(
+                    state.move_speed,
+                    if state.ice_mode { 35.0 } else { 40.0 },
+                    600.0 * p.frame_delta_time,
+                );
+                let num = if state.ice_mode { 0.333 } else { 1.0 };
+                let wind_up_distance = if state.ice_mode { 16.0 } else { 10.0 };
                 let target = Vec2::new(
-                    state.start.x - state.bounce_dir.x * 10.0,
-                    state.start.y - state.bounce_dir.y * 10.0,
+                    state.start.x - state.bounce_dir.x * wind_up_distance,
+                    state.start.y - state.bounce_dir.y * wind_up_distance,
                 );
                 let exact = bounce_block_exact_position(&state);
-                let desired = approach_vec(exact, target, state.move_speed * p.frame_delta_time);
+                let desired = approach_vec(
+                    exact,
+                    target,
+                    state.move_speed * num * p.frame_delta_time,
+                );
                 let delta = Vec2::new(desired.x - exact.x, desired.y - exact.y);
-                let mut lift = safe_normalize(delta, state.move_speed);
+                let mut lift = safe_normalize(delta, state.move_speed * num);
                 lift.x *= 0.75;
                 move_bounce_block_to(p, entity, &mut state, &env, desired, lift);
                 let remaining = Vec2::new(
@@ -6907,7 +6935,18 @@ fn advance_bounce_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
                     bounce_block_exact_position(&state).y - target.y,
                 );
                 if remaining.x * remaining.x + remaining.y * remaining.y <= 2.0 {
-                    state.phase = 2;
+                    if state.ice_mode {
+                        // `BounceBlock.cs:353-363`: an ice block breaks instead
+                        // of bouncing (`Break()` at `:488`).
+                        state.phase = 4;
+                        state.respawn_timer = 1.6;
+                        state.reform_timer = 0.0;
+                        state.static_movers_enabled = false;
+                        entity.bounds.x = -1_000_000.0;
+                        entity.bounds.y = -1_000_000.0;
+                    } else {
+                        state.phase = 2;
+                    }
                     state.move_speed = 0.0;
                 }
             }
@@ -6952,6 +6991,9 @@ fn advance_bounce_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
                 if state.respawn_timer > 0.0 {
                     state.respawn_timer -= p.frame_delta_time;
                 } else if reform_blocked == Some(false) {
+                    // `BounceBlock.cs:410`: CheckModeChange runs as the broken
+                    // block reforms and returns to Waiting.
+                    state.ice_mode = state.ice_mode_next;
                     entity.bounds.x = state.start.x;
                     entity.bounds.y = state.start.y;
                     state.position = state.start;
@@ -14269,6 +14311,16 @@ fn interact(
         } else {
             None
         };
+        // `CoreModeToggle` cooldowns are per map entity, so the slot has to be
+        // assigned in map order before the intersection skip below - a frame
+        // that overlaps a later toggle must not charge the first one's timer.
+        let current_core_toggle = if entity.kind == EntityKind::CoreModeToggle {
+            let index = core_toggle_index;
+            core_toggle_index += 1;
+            Some(index)
+        } else {
+            None
+        };
     // Seeker PlayerColliders run from the dynamic Seeker update after
     // Player.Update, using its live StateMachine collider selection.
     if entity.kind == EntityKind::Seeker {
@@ -14470,8 +14522,7 @@ fn interact(
                 // `(!onlyFire || iceMode) && (!onlyIce || !iceMode)` (`:24-38`) with the toggle's own
                 // `iceMode` mirroring `Level.CoreMode` through its `CoreModeListener` (`:65-69`), and
                 // a flip is refused for one second after the previous one (`:105`, `:124`).
-                let slot = core_toggle_index;
-                core_toggle_index += 1;
+                let slot = current_core_toggle.unwrap_or(0);
                 let ice = p.core_mode == crate::CoreMode::Cold;
                 let only_fire = entity.direction.x != 0.0;
                 let only_ice = entity.direction.y != 0.0;
