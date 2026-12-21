@@ -14970,6 +14970,17 @@ fn try_begin_badeline_boost(
     } else {
         offset_x.signum()
     };
+    // `BadelineBoost.BoostRoutine` assigns `player.StateMachine.State = 11`
+    // (`BadelineBoost.cs:142`). `Monocle.StateMachine`'s setter runs
+    // `ends[PreviousState]` before `DummyBegin` (`StateMachine.cs:47-54`), so
+    // leaving `StNormal` runs `Player.NormalEnd` (`Player.cs:3536-3541`) and
+    // clears the wall-boost / wall-speed-retention windows and `hopWaitX`.
+    // This takeover happens after `Player.Update` (and after the post-step
+    // `was_normal` check below), so without it a pending wall boost survived
+    // into StDummy and later paid its +27.5 stamina refund.
+    if p.state == PlayerState::Normal {
+        normal_end(p);
+    }
     p.state = PlayerState::Dummy;
     // `StateMachine.State = 11` runs `DummyBegin` (`DummyMoving = false; DummyGravity = true;
     // DummyAutoAnimate = true`, Player.cs:5680-5685); `BoostRoutine` then sets
@@ -27071,6 +27082,38 @@ mod tests {
         assert_eq!(trace.states[27].state, PlayerState::Launch);
         assert_eq!(trace.states[27].speed, Vec2::new(0.0, -330.0));
         assert_eq!(trace.states[27].launch_approach_x, Some(320.0));
+    }
+
+    #[test]
+    fn badeline_boost_takeover_runs_normal_end_and_drops_the_pending_wall_boost() {
+        // `BadelineBoost.BoostRoutine` assigns `StateMachine.State = 11` to a
+        // player that was in StNormal (`BadelineBoost.cs:142`); the state setter
+        // runs `Player.NormalEnd` (`StateMachine.cs:47-54`, `Player.cs:3536-3541`),
+        // which clears the wall-boost refund and wall-speed-retention windows.
+        // A player jumping into the boost with a live wallBoostTimer must not
+        // keep it into StDummy (that paid a phantom +27.5 stamina later).
+        let p = PlayerSnapshot {
+            pos: Vec2::new(320.0, 400.0),
+            speed: Vec2::new(100.0, -50.0),
+            wall_boost_timer: 0.2,
+            wall_boost_dir: 1,
+            wall_speed_retention_timer: 0.06,
+            hop_wait_x: -1,
+            ..PlayerSnapshot::default()
+        };
+        let trace = simulate_trace(
+            p,
+            &[InputState::default(); 2],
+            &badeline_boost_map(false),
+            2,
+        )
+        .unwrap();
+        let after = &trace.states[1];
+        assert_eq!(after.state, PlayerState::Dummy);
+        assert_eq!(after.wall_boost_timer, 0.0);
+        assert_eq!(after.wall_speed_retention_timer, 0.0);
+        assert_eq!(after.hop_wait_x, 0);
+        assert_eq!(after.stamina, 110.0);
     }
 
     #[test]
