@@ -5239,3 +5239,29 @@ After reverting posnormal5's `b3ec755` (`6dbc4ce`: MoveBlock fast/canSteer attrs
 
 `cargo test -p celeste-physics --release --lib`: 382 passed. Reports `r5d-202.json` / `r5d-100pct.json` / `r5d-1a.json`, `segdiff-r5d-*.json`.
 Notes: reverting `b3ec755` cost 10 ok relative to the `9f62d40` tip (1284) but removed the 02b x2 / g-02 regressions (both were caused by its DreamBlock state-dependent depth order; the last "02b 324/323 tail" was an artifact of a slice combining two far-apart segments - single-segment slices are 323/323 and 325/325 ok on both master and wip). Its other pieces (MoveBlock fast/canSteer, squish pusher, inactive gondola JumpThru) should be re-tried separately later. `wip-round5` and master both point at `2a5384f`.
+
+### Round 6 FINAL (merged into master `f681fc4`)
+
+Round-6 commits cherry-picked on master (from ebb5ad5): misc6 clouds-before-Player in IntroJump/IntroRespawn
+(`44a096e`) + Normal->Swim runs NormalEnd (`088b8fc`+test), posnormal6 MoveBlock fast/canSteer (`f707314`),
+inactive gondola JumpThru (`14187ad`), posnormal6 OnSquish wiggle (reverted: regressed 6-Reflection 02b 100pct
++ 202 x2), dash6 seeker->TouchSwitch/swapCancel/campfire FlyFeather (`9074915`), dash6 SpaceController wrap
+(`9c14f93`), posspeed6 gliderBoostTimer/Dir (`d9ce16e`), posspeed6 IntroCar/WaveDashTutorialMachine/dream-exit
+ClimbCheck (`b2a5688`+map fix `2690e69`), posspeed6 LiftBoost on dream-exit jump/swim jump/StarFly wall jump
+(`74873ba`), statemix6 carried-in Persistent holdables + carryOffset anchor (`a2f4392`), statemix6 conditionBlock
+Key->ExitBlock (`b06f9a3`), dashcount6 booster OnPlayerDashed respawn + LightningBreakerBox (`9ccae11`),
+dashcount6 AngryOshiro (reverted `f681fc4`: regressed 3-CelestialResort roof00 x2 / x1), death6 StCassetteFly
+skips PlayerCollider poll + prime_floaty_blocks + Grid/RectToLine seeker sight (`307b90d`).
+Also reverted: posnormal6 Theo right-bound clamp `22f2535` -> `322350d` (regressed 5-MirrorTemple|1|d-04 x2
+202 & 100pct); dash6 DashCoroutine swapCancel speed zeroing disabled in `319ea04` (regressed
+5-MirrorTemple|2|00 x2; 5X room 00 has 6 swapBlocks; sim SwapBlock `swapping`/direction state differs).
+
+Final gate on `f681fc4` (vs r5d `2a5384f`): **202 v8 ok 1274 -> 1304 (+30), mismatch 163 (52 StAttract +
+111 actionable), unsupported 0, no_live_window 1, frames +7,216, exact +7,246, improved 41 / identical 1427 /
+regressed 0**; **100pct ok 777 -> 799 (+22), mismatch 119, regressed 0, frames +5,341, exact +5,363**;
+1a 20/20 ok; `cargo test -p celeste-physics --release --lib` 383 passed. Reports `r6d-202.json` /
+`r6d-100pct.json` / `segdiff-r6d-*.json` / `worklist-r6d-202.md`; intermediate `r6a` (1284, 2 reg), `r6b` (1287,
+5 reg: MT d-04 x2 from Theo clamp, MT 2|00 x2 from swapCancel), `r6c` (1307, 2 reg: roof00 x2 from Oshiro).
+Remaining top actionable classes (worklist-r6d-202.md): pos+speed|StNormal 36, pos|StNormal 15,
+speed|StNormal 11 (mostly Floaty lift float / StPickup residuals), pos|StDash 10, pos+speed+state|StDash 7,
+pos+speed+state|StNormal 7, dashes+pos+speed+state|StDash 4, pos|StDreamDash 3, dashes+speed|StNormal 3, ...
