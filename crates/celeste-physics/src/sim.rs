@@ -9429,34 +9429,46 @@ fn advance_move_blocks(
                 // vertical block follows only a Player climbing its side.
                 // Treating a rider atop a vertical block as a steering player
                 // spends noSteerTimer and turns the block a frame early.
-                let steering_player = if horizontal_source {
-                    player_on_top_of_solid(p, map.entities[entity_index].bounds)
-                } else {
-                    player_climbing_solid(p, map.entities[entity_index].bounds)
-                };
                 let mut target_angle = home_angle;
-                if steering_player {
-                    if state.no_steer_timer > 0.0 {
-                        state.no_steer_timer -= p.frame_delta_time;
+                // `MoveBlock.Controller`: the whole steering block is gated on
+                // `canSteer` (`MoveBlock.cs:393-419`). `Entity.shielded` stores
+                // `!canSteer`.
+                if !map.entities[entity_index].shielded {
+                    let steering_player = if horizontal_source {
+                        player_on_top_of_solid(p, map.entities[entity_index].bounds)
+                    } else {
+                        player_climbing_solid(p, map.entities[entity_index].bounds)
+                    };
+                    if steering_player {
+                        if state.no_steer_timer > 0.0 {
+                            state.no_steer_timer -= p.frame_delta_time;
+                        }
+                        if state.no_steer_timer <= 0.0 {
+                            let steer = if horizontal_source {
+                                input.move_y
+                            } else {
+                                input.move_x
+                            };
+                            let sign = if source_direction.x < 0.0 || source_direction.y > 0.0 {
+                                -1.0
+                            } else {
+                                1.0
+                            };
+                            target_angle =
+                                home_angle + std::f32::consts::FRAC_PI_4 * sign * steer as f32;
+                        }
+                    } else {
+                        state.no_steer_timer = 0.2;
                     }
-                    if state.no_steer_timer <= 0.0 {
-                        let steer = if horizontal_source {
-                            input.move_y
-                        } else {
-                            input.move_x
-                        };
-                        let sign = if source_direction.x < 0.0 || source_direction.y > 0.0 {
-                            -1.0
-                        } else {
-                            1.0
-                        };
-                        target_angle =
-                            home_angle + std::f32::consts::FRAC_PI_4 * sign * steer as f32;
-                    }
-                } else {
-                    state.no_steer_timer = 0.2;
                 }
-                state.speed = approach(state.speed, 60.0, 300.0 * p.frame_delta_time);
+                // `targetSpeed = (fast ? 75f : 60f)` (`MoveBlock.cs:384`);
+                // `Entity.single_use` stores the map's `fast` flag.
+                let target_speed = if map.entities[entity_index].single_use {
+                    75.0
+                } else {
+                    60.0
+                };
+                state.speed = approach(state.speed, target_speed, 300.0 * p.frame_delta_time);
                 state.angle = approach(
                     state.angle,
                     target_angle,

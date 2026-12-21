@@ -1106,9 +1106,11 @@ pub(crate) fn encode_celeste_rooms(
                     Some(element(
                         "moveBlock",
                         [
-                            ("canSteer", BinaryValue::Bool(true)),
+                            // `Entity.shielded` is inverted to carry `!canSteer` so the
+                            // existing fixture value `false` keeps the source default.
+                            ("canSteer", BinaryValue::Bool(!entity.shielded)),
                             ("direction", BinaryValue::String(direction.to_owned())),
-                            ("fast", BinaryValue::Bool(false)),
+                            ("fast", BinaryValue::Bool(entity.single_use)),
                             ("height", BinaryValue::Int(height)),
                             ("id", BinaryValue::Int(id)),
                             ("originX", BinaryValue::Int(0)),
@@ -2572,7 +2574,13 @@ fn map_from_binary_inner(
                     // to its constructor (`BadelineBoost.cs:76-77`). `Update` uses it for
                     // the 100 px look-ahead relocation (`:360`); no other reader of
                     // `shielded` sees a BadelineBoost.
-                    || (kind == EntityKind::BadelineBoost && attr_bool(el, "canSkip", false)),
+                    || (kind == EntityKind::BadelineBoost && attr_bool(el, "canSkip", false))
+                    // `MoveBlock(EntityData, offset)` forwards `data.Bool("canSteer",
+                    // defaultValue: true)` (`MoveBlock.cs:358-361`). The controller skips
+                    // the whole steering block when false (`:393-419`). Stored inverted in
+                    // the otherwise-unused `shielded` slot so existing fixtures keep
+                    // steering enabled by default.
+                    || (kind == EntityKind::MoveBlock && !attr_bool(el, "canSteer", true)),
                 single_use: match kind {
                     EntityKind::RisingLava => attr_bool(el, "intro", false),
                     EntityKind::Refill => attr_bool(el, "oneUse", false),
@@ -2594,6 +2602,10 @@ fn map_from_binary_inner(
                     // the intro takes the `FadeSnapTo(1f) ... yield return 2.3f`
                     // arm instead of the `FadeTo` / `CS07_Ascend` one.
                     EntityKind::SummitBackgroundManager => attr_bool(el, "intro_launch", false),
+                    // `MoveBlock(EntityData, offset)` forwards `data.Bool("fast")`
+                    // (`MoveBlock.cs:358-361`): controller target speed 75 instead of 60
+                    // (`:384`).
+                    EntityKind::MoveBlock => attr_bool(el, "fast", false),
                     _ => attr_bool(el, "singleUse", false),
                 },
                 nodes: el
