@@ -297,6 +297,7 @@ impl Simulator {
         initialize_camera(&mut snapshot, &runtime_map);
         initialize_seekers(&mut snapshot, &mut runtime_map);
         initialize_puffers(&mut snapshot, &mut runtime_map);
+        initialize_fireballs(&mut snapshot, &runtime_map);
         initialize_temple_gates(&mut snapshot, &mut runtime_map);
         initialize_core_mode_toggles(&mut snapshot, &runtime_map);
         initialize_cassette_blocks(&mut snapshot, &mut runtime_map);
@@ -391,6 +392,7 @@ impl Simulator {
         fresh.clouds = old.clouds;
         fresh.seekers = old.seekers;
         fresh.puffers = old.puffers;
+        fresh.fireballs = old.fireballs;
         fresh.temple_gates = old.temple_gates;
         fresh.core_mode_toggle_cooldowns = old.core_mode_toggle_cooldowns;
         fresh.refills = old.refills;
@@ -680,6 +682,15 @@ impl Simulator {
 
     pub fn snapshot(&self) -> &PlayerSnapshot {
         &self.snapshot
+    }
+
+    /// Advance the room's `FireBall`s for the live `Update` frames that
+    /// elapsed between the room build and the trace anchor row. The trace
+    /// exports neither `percent` nor `speedMult`/`broken`.
+    pub fn prime_fireballs(&mut self, updates: u32) {
+        for _ in 0..updates {
+            advance_fireballs(&mut self.snapshot);
+        }
     }
 
     /// Restore the one piece of `Player.Holding` a trace row does not carry.
@@ -7929,6 +7940,136 @@ fn initialize_puffers(p: &mut PlayerSnapshot, map: &mut Map) {
     }
 }
 
+/// `FireBall(EntityData data, ...)` reads `data.Int("amount", 1)` (`FireBall.cs:92`);
+/// the binary decoder stores it in the owner entity's name (`map.rs`).
+fn fire_ball_owner_amount(entity: &crate::Entity) -> usize {
+    entity
+        .name
+        .strip_prefix("fireBall:")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// `FireBall.GetPercentPosition` (`FireBall.cs:235-255`).
+fn fire_ball_position(nodes: &[Vec2], lengths: &[f32], percent: f32) -> Vec2 {
+    if nodes.is_empty() {
+        return Vec2::default();
+    }
+    if percent <= 0.0 {
+        return nodes[0];
+    }
+    if percent >= 1.0 {
+        return nodes[nodes.len() - 1];
+    }
+    let total = *lengths.last().unwrap_or(&0.0);
+    if total <= 0.0 {
+        return nodes[0];
+    }
+    let target = total * percent;
+    let mut i = 0usize;
+    while i + 1 < nodes.len() && !(lengths[i + 1] > target) {
+        i += 1;
+    }
+    if i + 1 >= nodes.len() {
+        return nodes[nodes.len() - 1];
+    }
+    let min = lengths[i] / total;
+    let max = lengths[i + 1] / total;
+    let t = ((percent - min) / (max - min)).clamp(0.0, 1.0);
+    let a = nodes[i];
+    let b = nodes[i + 1];
+    Vec2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+}
+
+/// `FireBall` construction (`FireBall.cs:52-89`) plus the `Added` spawn loop
+/// (`:96-114`): every map `fireBall` owns `amount` balls on one node polyline.
+fn initialize_fireballs(p: &mut PlayerSnapshot, map: &Map) {
+    let owners: Vec<usize> = map
+        .entities
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entity)| (entity.kind == EntityKind::IceBall).then_some(index))
+        .collect();
+    let expected: usize = owners
+        .iter()
+        .map(|&index| fire_ball_owner_amount(&map.entities[index]))
+        .sum();
+    if p.fireballs.len() == expected {
+        return;
+    }
+    p.fireballs.clear();
+    for entity_index in owners {
+        let entity = &map.entities[entity_index];
+        let amount = fire_ball_owner_amount(entity).max(1);
+        let center = Vec2::new(
+            entity.bounds.x + entity.bounds.width * 0.5,
+            entity.bounds.y + entity.bounds.height * 0.5,
+        );
+        let mut nodes = Vec::with_capacity(entity.nodes.len() + 1);
+        nodes.push(center);
+        nodes.extend(entity.nodes.iter().copied());
+        let mut lengths = vec![0.0_f32; nodes.len()];
+        for i in 1..nodes.len() {
+            let dx = nodes[i].x - nodes[i - 1].x;
+            let dy = nodes[i].y - nodes[i - 1].y;
+            lengths[i] = lengths[i - 1] + (dx * dx + dy * dy).sqrt();
+        }
+        let total = *lengths.last().unwrap_or(&0.0);
+        let speed = if total > 0.0 {
+            60.0 / total * entity.direction.y
+        } else {
+            0.0
+        };
+        let offset = entity.direction.x;
+        let not_core_mode = entity.single_use;
+        let ice_mode = p.core_mode == crate::CoreMode::Cold || not_core_mode;
+        let speed_mult = if ice_mode { 0.0 } else { 1.0 };
+        for index in 0..amount {
+            let mut percent = if index == 0 {
+                0.0
+            } else {
+                index as f32 / amount as f32
+            };
+            percent += 1.0 / amount as f32 * offset;
+            percent %= 1.0;
+            let position = fire_ball_position(&nodes, &lengths, percent);
+            p.fireballs.push(crate::FireBallSnapshot {
+                owner: entity_index as u32,
+                nodes: nodes.clone(),
+                lengths: lengths.clone(),
+                speed,
+                percent,
+                speed_mult,
+                ice_mode,
+                broken: false,
+                position,
+            });
+        }
+    }
+}
+
+/// `FireBall.Update` (`FireBall.cs:116-142`). Its `Depth` is the default 0, so
+/// whether it runs before or after `Player.Update` in the same frame follows
+/// the same persistent-vs-fresh player ordering as the room's Bumpers.
+fn advance_fireballs(p: &mut PlayerSnapshot) {
+    let dt = p.frame_delta_time;
+    for ball in p.fireballs.iter_mut() {
+        let target = if ball.ice_mode { 0.5 } else { 1.0 };
+        ball.speed_mult = approach(ball.speed_mult, target, 2.0 * dt);
+        ball.percent += ball.speed * ball.speed_mult * dt;
+        if ball.percent >= 1.0 {
+            ball.percent %= 1.0;
+            let wraps_open_path = ball.nodes.len() > 1
+                && ball.nodes[ball.nodes.len() - 1] != ball.nodes[0];
+            if ball.broken && wraps_open_path {
+                ball.broken = false;
+            }
+        }
+        ball.position = fire_ball_position(&ball.nodes, &ball.lengths, ball.percent);
+    }
+}
+
 fn initialize_seekers(p: &mut PlayerSnapshot, map: &mut Map) {
     let seeker_indices: Vec<usize> = map
         .entities
@@ -10359,6 +10500,12 @@ fn step(
     let was_normal = p.state == PlayerState::Normal;
     let was_dash = p.state == PlayerState::Dash;
     let was_red_dash = p.state == PlayerState::RedDash;
+    if !p.player_before_bumpers {
+        // A freshly loaded room constructs the Player after its entities, so
+        // every depth-0 room entity (FireBall) updates before `Player.Update`
+        // and its `PlayerCollider` pass sees this frame's orbit position.
+        advance_fireballs(p);
+    }
     let dash_events_called_before_state_change = p.dash_events_called;
     match p.state {
         PlayerState::Normal => normal_update(p, input, map, was_on_ground),
@@ -10531,6 +10678,8 @@ fn step(
         attachments,
         &mut room.moving_platforms,
     );
+        advance_fireballs(p);
+    }
     // Snowball has Depth -12500 (`Snowball.cs:45`), so its own Update (sine bob
     // plus the 200 px/s leftward drift) runs after `Player.Update` in the same
     // frame. Its collision therefore uses the position left over from the
@@ -14639,11 +14788,34 @@ fn interact(
                 player_box,
             ),
             EntityKind::IceBall => {
-                let center = Vec2::new(
-                    entity.bounds.x + entity.bounds.width * 0.5,
-                    entity.bounds.y + entity.bounds.height * 0.5,
-                );
-                Rect::new(center.x - 8.0, center.y - 3.0, 16.0, 6.0).intersects(player_box)
+                if p.fireballs.is_empty() {
+                    // Portable callers that never ran `initialize_fireballs`
+                    // (the direct `interact` unit fixtures) keep the old
+                    // stateless top-hitbox test.
+                    let center = Vec2::new(
+                        entity.bounds.x + entity.bounds.width * 0.5,
+                        entity.bounds.y + entity.bounds.height * 0.5,
+                    );
+                    Rect::new(center.x - 8.0, center.y - 3.0, 16.0, 6.0).intersects(player_box)
+                } else {
+                    // `FireBall` registers `PlayerCollider(OnPlayer)` against
+                    // its `Circle(6f)` collider and a second
+                    // `PlayerCollider(OnBounce, Hitbox(16f, 6f, -8f, -3f))`
+                    // (`FireBall.cs:55`, `:79-80`). A ball that bounced the
+                    // player has `Collidable = false` (`:210`).
+                    p.fireballs.iter().any(|ball| {
+                        ball.owner == entity_index as u32
+                            && !ball.broken
+                            && (circle_rect_intersects(ball.position, 6.0, player_box)
+                                || Rect::new(
+                                    ball.position.x - 8.0,
+                                    ball.position.y - 3.0,
+                                    16.0,
+                                    6.0,
+                                )
+                                .intersects(player_box))
+                    })
+                }
             }
             EntityKind::CrystalStaticSpinner => {
                 let center = Vec2::new(
@@ -14779,6 +14951,15 @@ fn interact(
                     } else {
                         crate::CoreMode::Cold
                     };
+                    // `Level.CoreMode`'s setter dispatches every
+                    // `CoreModeListener.OnChange` synchronously (`Level.cs`),
+                    // and `FireBall.OnChangeMode` sets
+                    // `iceMode = mode == Session.CoreModes.Cold`
+                    // (`FireBall.cs:216-233`).
+                    let cold = p.core_mode == crate::CoreMode::Cold;
+                    for ball in p.fireballs.iter_mut() {
+                        ball.ice_mode = cold;
+                    }
                     // `Celeste.Freeze(0.05f)` (`CoreModeToggle.cs:123`) raises
                     // `Engine.FreezeTimer` only when it is currently smaller.
                     if p.freeze_timer < CORE_TOGGLE_FREEZE_TIME {
@@ -14985,21 +15166,64 @@ fn interact(
                 }
             }
             EntityKind::IceBall => {
-                let target = Vec2::new(
-                    entity.bounds.x + entity.bounds.width * 0.5,
-                    entity.bounds.y + entity.bounds.height * 0.5,
-                );
-                if (p.bounce_reuse_timer <= 0.0 || p.last_bounce_target != target)
-                    && p.speed.y >= 0.0
-                    && current_player_hurt_rect(p).bottom() <= target.y + 4.0
-                {
-                    p.last_bounce_target = target;
-                    // A cold FireBall becomes non-collidable after the bounce.
-                    p.bounce_reuse_timer = f32::MAX;
-                    // Player.Update runs PlayerCollider checks after its
-                    // movement pass. FireBall.OnBounce therefore corrects the
-                    // just-moved position and changes state on this same frame.
-                    bounce(p, map, target.y - 2.0);
+                if p.fireballs.is_empty() {
+                    let target = Vec2::new(
+                        entity.bounds.x + entity.bounds.width * 0.5,
+                        entity.bounds.y + entity.bounds.height * 0.5,
+                    );
+                    if (p.bounce_reuse_timer <= 0.0 || p.last_bounce_target != target)
+                        && p.speed.y >= 0.0
+                        && current_player_hurt_rect(p).bottom() <= target.y + 4.0
+                    {
+                        p.last_bounce_target = target;
+                        // A cold FireBall becomes non-collidable after the bounce.
+                        p.bounce_reuse_timer = f32::MAX;
+                        // Player.Update runs PlayerCollider checks after its
+                        // movement pass. FireBall.OnBounce therefore corrects the
+                        // just-moved position and changes state on this same frame.
+                        bounce(p, map, target.y - 2.0);
+                    }
+                } else {
+                    // `Player.Update`'s `PlayerCollider` pass runs every collider
+                    // against the live hurtbox (`Player.cs:1898-1914`). FireBall
+                    // registers `OnPlayer` (circle 6) before `OnBounce`
+                    // (hitbox 16x6 at -8,-3) (`FireBall.cs:79-80`).
+                    let count = p.fireballs.len();
+                    for ball_index in 0..count {
+                        // Collect `Entity.Position` (`base.Y` is part of it).
+                        let owner = p.fireballs[ball_index].owner;
+                        if owner != entity_index as u32 || p.fireballs[ball_index].broken {
+                            continue;
+                        }
+                        let position = p.fireballs[ball_index].position;
+                        let ice_mode = p.fireballs[ball_index].ice_mode;
+                        let hurt = current_player_hurt_rect(p);
+                        let bottom = hurt.bottom();
+                        // `FireBall.OnPlayer` (`FireBall.cs:181-191`): hot balls
+                        // always kill; cold balls kill only when the player's
+                        // hurtbox bottom is more than 4 px below the centre.
+                        if circle_rect_intersects(position, 6.0, hurt)
+                            && (!ice_mode || bottom > position.y + 4.0)
+                        {
+                            p.dead = true;
+                            p.speed = Vec2::default();
+                            p.death_freeze_pending = true;
+                            p.respawn_frames = 95;
+                            return;
+                        }
+                        // `FireBall.OnBounce` (`FireBall.cs:203-214`).
+                        let bounce_box =
+                            Rect::new(position.x - 8.0, position.y - 3.0, 16.0, 6.0);
+                        if bounce_box.intersects(hurt)
+                            && ice_mode
+                            && bottom <= position.y + 4.0
+                            && p.speed.y >= 0.0
+                        {
+                            p.fireballs[ball_index].broken = true;
+                            let from_y = (position.y - 2.0) as i32 as f32;
+                            bounce(p, map, from_y);
+                        }
+                    }
                 }
             }
             EntityKind::Puffer => {
@@ -15975,6 +16199,7 @@ fn load_transition_room(
     p.crush_blocks.clear();
     p.dash_blocks.clear();
     p.cassettes.clear();
+    p.fireballs.clear();
     // A held actor is a follower that vanilla LoadLevel omits from the new
     // room's EntityData loop. The portable map-order representation cannot yet
     // carry that persistent actor across rooms, so clear the stale index rather
@@ -15995,6 +16220,7 @@ fn load_transition_room(
     initialize_clouds(p, map);
     initialize_seekers(p, map);
     initialize_puffers(p, map);
+    initialize_fireballs(p, map);
     initialize_temple_gates(p, map);
     initialize_core_mode_toggles(p, map);
     initialize_cassette_blocks(p, map);

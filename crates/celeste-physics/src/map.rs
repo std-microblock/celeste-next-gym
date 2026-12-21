@@ -1844,7 +1844,11 @@ fn map_from_binary_inner(
                 "redBooster" => EntityKind::RedBooster,
                 "infiniteStar" | "flyFeather" => EntityKind::FlyFeather,
                 "bigSpinner" => EntityKind::Bumper,
-                "fireBall" if attr_bool(el, "notCoreMode", false) => EntityKind::IceBall,
+                // Both the Core's hot/cold fireballs and the `notCoreMode`
+                // (always-ice) variants are `FireBall`; `sim.rs` models the
+                // full orbit and gate on `FireBall.iceMode` (`FireBall.cs:99`,
+                // `:181-233`). `single_use` carries `notCoreMode`.
+                "fireBall" => EntityKind::IceBall,
                 "puffer" => EntityKind::Puffer,
                 "eyebomb" => EntityKind::Puffer,
                 // Vanilla names the Puffer `eyebomb` (`Level.cs:677-679`); every one of the 19
@@ -1974,8 +1978,23 @@ fn map_from_binary_inner(
                         Vec2::new(-1.0, 0.0),
                     ),
                     "spikesRight" => (Rect::new(ex, ey, 3.0, raw_height), Vec2::new(1.0, 0.0)),
+                    // `FireBall` constructor (`FireBall.cs:52-89`): `data.Float("offset")`
+                    // and `data.Float("speed", 1f)` are the only tunables besides
+                    // the node polyline; `direction` carries `(offset, speed)`.
+                    "fireBall" => (
+                        Rect::new(
+                            ex - raw_width * 0.5,
+                            ey - raw_height * 0.5,
+                            raw_width,
+                            raw_height,
+                        ),
+                        Vec2::new(
+                            attr_f32(el, "offset", 0.0),
+                            attr_f32(el, "speed", 1.0),
+                        ),
+                    ),
                     "booster" | "redBooster" | "infiniteStar" | "flyFeather" | "bigSpinner"
-                    | "fireBall" | "badelineBoost" | "strawberry" | "puffer" | "oshiroBoss"
+                    | "badelineBoost" | "strawberry" | "puffer" | "oshiroBoss"
                     | "seeker" | "snowball" => (
                         Rect::new(
                             ex - raw_width * 0.5,
@@ -2419,6 +2438,10 @@ fn map_from_binary_inner(
                     EntityKind::Refill => attr_bool(el, "oneUse", false),
                     EntityKind::CoreModeToggle => attr_bool(el, "persistent", false),
                     EntityKind::DashSwitch => attr_bool(el, "persistent", false),
+                    // `FireBall(EntityData data, Vector2 offset)` forwards
+                    // `data.Bool("notCoreMode")` (`FireBall.cs:92`): such a ball
+                    // always starts in `iceMode` regardless of `Level.CoreMode`.
+                    EntityKind::IceBall => attr_bool(el, "notCoreMode", false),
                     // `FlingBird(EntityData data, Vector2 offset)` forwards
                     // `data.Bool("waiting")` as the constructor's `skippable` (`FlingBird.cs:80-84`),
                     // which lands in `SegmentsWaiting`; it is the only per-kind bool left.
@@ -2441,7 +2464,16 @@ fn map_from_binary_inner(
                         Vec2::new(x + attr_f32(node, "x", 0.0), y + attr_f32(node, "y", 0.0))
                     })
                     .collect(),
-                name: el.name.clone(),
+                // `FireBall(EntityData data, ...)` reads `data.Int("amount", 1)`
+                // (`FireBall.cs:92`) and `Added` spawns `amount - 1` further
+                // balls (`:102-108`). `Entity` has no int attribute slot left,
+                // so the owner's name carries it; fixtures without the suffix
+                // default to one ball.
+                name: if kind == EntityKind::IceBall {
+                    format!("fireBall:{}", attr_f32(el, "amount", 1.0) as i32)
+                } else {
+                    el.name.clone()
+                },
             });
             map.entity_visuals.push(visual);
         }

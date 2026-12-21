@@ -2026,6 +2026,10 @@ fn replay(
     // Bumper above, the live frames that elapsed between the room build and the anchor already
     // advanced it.
     simulator.prime_moving_platforms(bumper_updates_before_anchor, anchor_frame_dt);
+    // `FireBall.Update` runs on exactly the same live (non-transition,
+    // non-frozen) frames as `Bumper.Update`; its `percent`/`speedMult`/
+    // `broken` state is not exported by the trace.
+    simulator.prime_fireballs(bumper_updates_before_anchor);
 
     let mut exact_prefix = 0u64;
     let mut replayed = 0u64;

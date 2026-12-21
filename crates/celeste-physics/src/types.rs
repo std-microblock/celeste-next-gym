@@ -333,6 +333,39 @@ pub struct PufferSnapshot {
     pub hit_speed: Vec2,
 }
 
+/// One live `FireBall` (`FireBall.cs:6-256`). `Added` (`:96-114`) keeps the
+/// map's `index == 0` ball and spawns `amount - 1` further balls in the same
+/// scene, all sharing the `nodes` polyline but starting at different
+/// `percent` phases. Every frame `Update` (`:116-142`) advances `percent`
+/// along the polyline and publishes `Position`, which is what the two
+/// `PlayerCollider`s test against.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FireBallSnapshot {
+    /// Index into `Map.entities` of the map's owner `fireBall` element.
+    pub owner: u32,
+    /// `nodes` from the constructor (`data.NodesWithPosition(offset)`): the
+    /// map position plus the `node` children.
+    pub nodes: Vec<Vec2>,
+    /// Cumulative `lengths[i] = lengths[i - 1] + |nodes[i] - nodes[i - 1]|`.
+    pub lengths: Vec<f32>,
+    /// `FireBall.speed = 60f / lengths[last] * mult`.
+    pub speed: f32,
+    /// `FireBall.percent`.
+    pub percent: f32,
+    /// `FireBall.speedMult` (`0` for a freshly-added ice ball, approaching
+    /// `0.5`; `1` for a hot ball).
+    pub speed_mult: f32,
+    /// `FireBall.iceMode`.
+    pub ice_mode: bool,
+    /// `FireBall.broken`: a cold ball that bounced the player is
+    /// non-collidable until its orbit wraps around at the end of an open
+    /// path (`nodes[last] != nodes[0]`).
+    pub broken: bool,
+    /// `FireBall.Position` (the circle-6 centre).
+    pub position: Vec2,
+}
+
 /// One runtime-spawned `Snowball` (`Snowball.cs:34-110`), the cliffside wind-attack hazard.
 /// `WindAttackTrigger.OnEnter` (`WindAttackTrigger.cs:13-21`) adds it to the scene; from then
 /// on it drifts left at 200 px/s along a sine bob and top-bounces the player through its second
@@ -916,6 +949,10 @@ pub struct PlayerSnapshot {
     pub seekers: Vec<SeekerSnapshot>,
     /// Per-entity Puffer state, in map entity order.
     pub puffers: Vec<PufferSnapshot>,
+    /// Per-ball `FireBall` state: every map `fireBall` owner expands to
+    /// `amount` entries (its own `index == 0` ball plus the clones its
+    /// `Added` spawns).
+    pub fireballs: Vec<FireBallSnapshot>,
     /// Dynamic `Snowball` actors spawned by the room's `windAttackTrigger`s. Unlike map
     /// entities they are constructed at runtime (`WindAttackTrigger.OnEnter`), one per room
     /// load at most (`Scene.Entities.FindFirst<Snowball>() == null`). Empty for every room
@@ -1231,6 +1268,7 @@ impl Default for PlayerSnapshot {
             clouds: vec![],
             seekers: vec![],
             puffers: Vec::new(),
+            fireballs: Vec::new(),
             snowballs: vec![],
             snowball_triggered: false,
             temple_gates: vec![],

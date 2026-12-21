@@ -51,4 +51,4 @@ pub use types::{
     RefillSnapshot, RisingLavaSnapshot, SandwichLavaSnapshot, SeekerSnapshot, SpinnerSnapshot,
     TempleGateSnapshot, TheoCrystalSnapshot, Vec2, ZipMoverSnapshot,
 
-    PufferSnapshot, SnowballState,};
+    FireBallSnapshot, PufferSnapshot, SnowballState,};
