@@ -45,6 +45,21 @@ const END_DASH_SPEED: f32 = 160.0;
 const DASH_TIME: f32 = 0.15;
 const DASH_COOLDOWN: f32 = 0.2;
 const DASH_ATTACK_TIME: f32 = 0.3;
+/// Engine frames between the pause-menu `Retry` confirmation (`Level.Retry`:
+/// `RetryPlayerCorpse = player.Die(Vector2.Zero, evenIfInvincible: true)`,
+/// `Level.cs:2188`) and the first row of the fresh `StIntroRespawn` Player created by
+/// `Level.Reload` -> `LoadLevel(IntroTypes.Respawn)`.
+///
+/// The chain is `PlayerDeadBody.DeathRoutine` (`PlayerDeadBody.cs:75-114`, zero-bounce
+/// branch: death effect, `yield return deathEffect.Duration * 0.65f` = 0.5421 s with
+/// `DeathEffect.Duration = 0.834f`, `DeathEffect.cs:15`) -> `End` ->
+/// `Level.DoScreenWipe(false, level.Reload)` (`PlayerDeadBody.cs:116-127`) -> wipe
+/// completion -> `Reload` -> `LoadLevel(Respawn)` (`Level.cs:1400-1423`). The trace
+/// carries no Player rows for the removed Player during that window; every one of the
+/// seven pause-Retry gaps in `trace-202-v8` (`n = 5138, 31731, 52590, 69099, 88598,
+/// 109458, 270464` Start rows) has exactly 33 Player-less frames followed by
+/// `StIntroRespawn` at the room's respawn point.
+const RETRY_RELOAD_FRAMES: u16 = 33;
 /// `Celeste.Freeze(0.05f)` in `Player.DashBegin` (`Player.cs:4282-4285`).
 const DASH_FREEZE_TIME: f32 = 0.05;
 /// `Player.SpacePhysicsMult` (`Player.cs:673`), the 0.6 scale the Core's zero-gravity
@@ -12826,6 +12841,93 @@ fn advance_post_player_entities(
     advance_campfire_cutscene(p, &mut room.campfire_wait);
 }
 
+/// Fresh `Player` built by `Level.Reload` -> `LoadLevel(Player.IntroTypes.Respawn)`
+/// (`Level.cs:1315-1326`, `Player.cs:1277-1331`) at the end of the pause-menu Retry
+/// reload gap: `Player(position, spriteMode)` with `IntroType = Respawn` sets
+/// `StateMachine.State = 14` (`StIntroRespawn`, whose begin callback
+/// `IntroRespawnBegin` starts the 0.6 s respawn tween) and `JustRespawned = true`.
+/// `Player.Added` also refills `Dashes = MaxDashes`, faces left when the spawn lies
+/// right of the room centre (unless a `SpawnFacingTrigger` overrides it), and the
+/// constructor fields are all back at their initial values.
+fn respawn_after_retry(p: &mut PlayerSnapshot, map: &Map) {
+    let bounds = p.current_room_bounds.unwrap_or(map.bounds);
+    p.dead = false;
+    p.death_freeze_pending = false;
+    p.respawn_frames = 0;
+    p.freeze_timer = 0.0;
+    p.pos = map.spawn;
+    p.speed = Vec2::default();
+    p.movement_remainder = Vec2::default();
+    p.state = PlayerState::IntroRespawn;
+    p.previous_state = PlayerState::Normal;
+    p.state_timer = 0.0;
+    // `Player.Added` (`Player.cs:1281-1286`): `Facing = Facings.Left` when the new
+    // Player starts right of the room centre and the intro type is not `None`.
+    p.facing = !(p.pos.x > bounds.x + bounds.width * 0.5);
+    // `Player.Added`: `lastDashes = (Dashes = MaxDashes)` (`Player.cs:1280`).
+    refill_dash(p);
+    p.stamina = 110.0;
+    p.ducking = false;
+    p.was_ducking = false;
+    p.hold_cannot_duck = false;
+    p.just_respawned = true;
+    // Row snapshot of the load frame: the new Player has not run `Player.Update` yet,
+    // so the source-private `onGround` is still its constructor value `false`.
+    p.on_ground = false;
+    p.player_on_ground = false;
+    p.player_on_ground_initialized = true;
+    p.jump_buffer_timer = 0.0;
+    p.jump_grace_timer = 0.0;
+    p.dash_buffer_timer = 0.0;
+    p.crouch_dash_buffer_timer = 0.0;
+    p.dash_cooldown_timer = 0.0;
+    p.dash_refill_cooldown_timer = 0.0;
+    p.dash_attack_timer = 0.0;
+    p.dash_dir = Vec2::default();
+    p.before_dash_speed = Vec2::default();
+    p.dash_end_pending = false;
+    p.demo_dashed = false;
+    p.dash_events_called = false;
+    p.auto_jump = false;
+    p.auto_jump_timer = 0.0;
+    p.var_jump_timer = 0.0;
+    p.var_jump_speed = 0.0;
+    p.max_fall = 160.0;
+    p.wall_slide_timer = WALL_SLIDE_TIME;
+    p.wall_slide_dir = 0;
+    // The fresh `Player` constructor leaves every one of these at its zero
+    // initialiser; they are not restored from the pre-Retry Player.
+    p.move_x = 0;
+    p.raw_input_move_x = 0;
+    p.climb_trigger_dir = 0;
+    p.climb_no_move_timer = 0.0;
+    p.last_climb_move = 0;
+    p.wall_boosting = false;
+    p.force_move_x = 0;
+    p.force_move_x_timer = 0.0;
+    p.neutral_wall_jump_friction_delay = 0;
+    p.wall_speed_retention_timer = 0.0;
+    p.wall_speed_retained = 0.0;
+    p.wall_boost_timer = 0.0;
+    p.wall_boost_dir = 0;
+    p.hop_wait_x = 0;
+    p.hop_wait_x_speed = 0.0;
+    p.current_lift_speed = Vec2::default();
+    p.last_lift_speed = Vec2::default();
+    p.lift_speed_timer = 0.0;
+    p.last_aim = Vec2::new(1.0, 0.0);
+    p.strawberry_collect_timer = 0.0;
+    p.strawberry_collect_index = 0;
+    p.strawberry_collect_reset_timer = 0.0;
+    p.launched = false;
+    // `IntroRespawnBegin` (`Player.cs:6131-6145`): `Sprite.Scale = (1.5, 0.5)` once the
+    // tween completes, and the tween itself starts at Timer 0 on this load frame.
+    p.sprite_scale_y = 0.5;
+    p.intro_phase = INTRO_PHASE_RESPAWN;
+    p.intro_timer = 0.0;
+    p.intro_phase_ready = true;
+}
+
 fn step(
     p: &mut PlayerSnapshot,
     mut input: InputState,
@@ -12933,6 +13035,69 @@ fn step(
         }
         return Ok(());
     }
+    // ------------------------------------------------------------------
+    // Pause menu / Retry (`Level.Pause`, `Level.cs:2141-2360`).
+    //
+    // `Level.Update` checks `CanPause && Input.Pause.Pressed` before choosing its
+    // update branch and opens a `TextMenu` (`Resume` first, `Retry` second). While
+    // `Paused` the `FrozenOrPaused` branch updates only `Tags.PauseUpdate` entities
+    // (the menu); `Player.Update` does not run. Both facts happen before the Engine
+    // freeze gate below, so the pause state is handled ahead of it: the harness's
+    // `skip_engine_frame` freeze marker for a stalled row must not swallow the
+    // `Start` press or a menu frame.
+    // ------------------------------------------------------------------
+    if p.pause_menu_open {
+        p.freeze_timer = 0.0;
+        // `TextMenu.Update` (`TextMenu.cs:936-961`): `Input.MenuDown.Pressed` moves the
+        // selection before `Input.MenuConfirm.Pressed` activates the new current item.
+        // The TAS `Down` action feeds `MoveY` (`in.my`) and `Jump` feeds
+        // `Input.MenuConfirm.Pressed` (`in.jumpP`), which is why a single row carrying
+        // both already selects and confirms `Retry`.
+        let down = input.move_y > 0 && p.pause_menu_move_y <= 0;
+        let up = input.move_y < 0 && p.pause_menu_move_y >= 0;
+        p.pause_menu_move_y = input.move_y;
+        if down && p.pause_menu_selection < 1 {
+            p.pause_menu_selection += 1;
+        }
+        if up && p.pause_menu_selection > 0 {
+            p.pause_menu_selection -= 1;
+        }
+        if input.jump_pressed {
+            if p.pause_menu_selection == 1 {
+                // Retry button (`Level.cs:2178-2199`): `Engine.TimeRate = 1f`,
+                // `RetryPlayerCorpse = player.Die(Vector2.Zero, evenIfInvincible: true)`,
+                // `Paused = false`. The removed Player's death/reload gap follows.
+                p.pause_menu_open = false;
+                p.pause_menu_selection = 0;
+                p.pause_menu_move_y = 0;
+                p.retry_timer = RETRY_RELOAD_FRAMES;
+                return Ok(());
+            }
+            // Resume: the focused button calls `menu.OnCancel()` which clears `Paused`,
+            // but `Level.Update` already chose the `FrozenOrPaused` branch for this
+            // frame, so `Player.Update` still did not run.
+            p.pause_menu_open = false;
+            p.pause_menu_selection = 0;
+            p.pause_menu_move_y = 0;
+            return Ok(());
+        }
+        return Ok(());
+    }
+    if p.retry_timer > 0 {
+        p.freeze_timer = 0.0;
+        p.retry_timer -= 1;
+        if p.retry_timer == 0 {
+            respawn_after_retry(p, map);
+        }
+        return Ok(());
+    }
+    if input.start_pressed && p.transition_timer <= 0.0 {
+        p.pause_menu_open = true;
+        p.pause_menu_selection = 0;
+        p.pause_menu_move_y = 0;
+        p.freeze_timer = 0.0;
+        return Ok(());
+    }
     // Monocle.Engine still counts frames during a Celeste.Freeze, but skips
     // Scene.Update entirely. Freeze uses RawDeltaTime and therefore must be
     // part of the portable snapshot for engine-frame-accurate replay.
@@ -12975,9 +13140,6 @@ fn step(
         if p.freeze_timer < time {
             p.freeze_timer = time;
         }
-    }
-    if p.just_respawned && p.speed != Vec2::default() {
-        p.just_respawned = false;
     }
     // `Scene.BeforeUpdate` (`Scene.cs:63-70`) advances `TimeActive` by
     // `Engine.DeltaTime` = `RawDeltaTime * TimeRate` (`Engine.cs:226-227`),
@@ -13036,6 +13198,14 @@ fn step(
     if !wind_after_player {
         advance_wind_controller(p);
         apply_wind_movement(p, map);
+    }
+    // `Player.Update`'s own first-pass statement (`Player.cs:1494-1497`):
+    // `if (JustRespawned && Speed != Vector2.Zero) JustRespawned = false;`. It runs when the
+    // persistent Player updates: after any depth-0 `WindController` that precedes it in the
+    // entity list (so `WindMove` still sees the previous frame's `JustRespawned`), and before
+    // the state callback can change Speed this frame.
+    if p.just_respawned && p.speed != Vec2::default() {
+        p.just_respawned = false;
     }
     advance_cassette_blocks(p, map, attachments);
     // Player.Update checks the force-move timer before subtracting DeltaTime,
@@ -20202,7 +20372,13 @@ fn advance_wind_controller(p: &mut PlayerSnapshot) {
 }
 
 fn apply_wind_movement(p: &mut PlayerSnapshot, map: &mut Map) {
-    if !player_in_control(p.state)
+    // `Player.WindMove` (`Player.cs:3083-3086`): `if (JustRespawned || !(noWindTimer <= 0f)
+    // || !InControl || StateMachine.State == 4 || ... || StateMachine.State == 10) return;`.
+    // The freshly constructed Player after `LoadLevel(Respawn)` carries `JustRespawned = true`
+    // until the first update whose starting `Speed` is non-zero, so the wind does not push it
+    // on that update even though the state callback already set Speed.
+    if p.just_respawned
+        || !player_in_control(p.state)
         || p.no_wind_timer > 0.0
         || matches!(
             p.state,

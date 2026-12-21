@@ -74,6 +74,13 @@ pub struct InputState {
     pub grab_held: bool,
     #[serde(default)]
     pub talk_pressed: bool,
+    /// `StudioCommunication.Actions.Start` (bit 10) press edge: the pause button.
+    /// `Level.Update` opens the pause `TextMenu` when `CanPause && Input.Pause.Pressed`
+    /// (`Level.cs:1796-1805`), before `base.Update()` runs, so the Start frame itself
+    /// and every following paused frame skip `Player.Update`. Portable scenarios
+    /// leave this false and never enter the pause menu.
+    #[serde(default)]
+    pub start_pressed: bool,
     /// Exact `Engine.DeltaTime` bits captured from a real Everest frame. This
     /// is diagnostic replay data only, so portable scenario inputs omit it.
     #[serde(skip)]
@@ -1372,6 +1379,20 @@ pub struct PlayerSnapshot {
     pub intro_phase_ready: bool,
     /// Monocle-style sub-pixel remainder required for deterministic axis movement.
     pub movement_remainder: Vec2,
+    /// `Level.Paused` pause-menu overlay open (`Level.Pause`, `Level.cs:2141`): while
+    /// true `Level.Update` takes the `FrozenOrPaused` branch, which updates only
+    /// `Tags.PauseUpdate` entities (the `TextMenu`) and never calls `Player.Update`.
+    pub pause_menu_open: bool,
+    /// `TextMenu.Selection` in the pause menu: 0 = Resume, 1 = Retry.
+    pub pause_menu_selection: u8,
+    /// Previous frame's `Input.MoveY`, used for the `Input.MenuDown`/`MenuUp` press edge.
+    pub pause_menu_move_y: i8,
+    /// Frames left in the pause-menu Retry reload gap: `Level.Retry` calls
+    /// `player.Die(Vector2.Zero, evenIfInvincible: true)` and installs the corpse as
+    /// `Level.RetryPlayerCorpse`; `RetryPlayerCorpse.Update()` -> `End` ->
+    /// `DoScreenWipe(false, Reload)` -> `Reload` -> `LoadLevel(Respawn)` yields a
+    /// fresh `StIntroRespawn` Player. Zero means no retry is pending.
+    pub retry_timer: u16,
 }
 
 impl Default for PlayerSnapshot {
@@ -1596,6 +1617,10 @@ impl Default for PlayerSnapshot {
             intro_sprite_frame: 0,
             intro_phase_ready: false,
             movement_remainder: Vec2::default(),
+            pause_menu_open: false,
+            pause_menu_selection: 0,
+            pause_menu_move_y: 0,
+            retry_timer: 0,
         }
     }
 }

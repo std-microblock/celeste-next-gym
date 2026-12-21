@@ -135,6 +135,7 @@ impl InputRec {
                 .talk_pressed_0
                 .or(self.talk_pressed)
                 .unwrap_or(self.talk),
+            start_pressed: false,
             glider_move_y: Some(self.gly.clamp(-1, 1) as i8),
             frame_delta_time_bits: Some(frame_delta_time_bits),
             // `*P0` is `Monocle.VirtualButton.Pressed`, i.e. the buffered level the
@@ -288,6 +289,9 @@ struct Frame {
     /// `CassetteBlockManager` at all (`Level.cs:278-288`, gating `:657` and `:1355-1358`) and its
     /// cassette blocks are never collidable (`CassetteBlock.cs:70-76`, `:392-394`).
     cassette: Option<bool>,
+    /// Raw TAS `StudioCommunication.Actions` bitmask for this row (`a` in the trace):
+    /// bit 10 is `Start` (`Input.Pause`), the pause-menu button.
+    actions: i64,
     n: u64,
     f: i64,
     dt: f64,
@@ -400,6 +404,37 @@ fn stalled_row_mutates_player(frames: &[Frame], truth: &[Truth], index: usize) -
         || before.dead != after.dead
         || frames[previous].state_name != frames[index].state_name
         || frames[previous].ducking != frames[index].ducking
+}
+
+/// Whether the only `Player` fields that differ between row `index - 1` and row
+/// `index` are the two a newly constructed `Player` resets and `Strawberry.OnCollect`
+/// writes (`Strawberry.cs:337-339`: `StrawberryCollectIndex++`,
+/// `StrawberryCollectResetTimer = 2.5f`). `Player.Update` ticks other fields every
+/// live frame (`framesAlive`, `idleTimer`, `dashCooldownTimer`, `hairFlashTimer`,
+/// `windHairTimer`, ...), so a row where any of them moved is a live
+/// `Player.Update` capture and never a post-load stall row - even though collecting
+/// a strawberry sets the same `2.5f` sentinel and adds its `DoNotLoad` key.
+fn only_strawberry_bookkeeping_changed(frames: &[Frame], index: usize) -> bool {
+    let (Some(before), Some(after)) = (
+        frames
+            .get(index.wrapping_sub(1))
+            .and_then(|frame| frame.fields.as_ref()),
+        frames.get(index).and_then(|frame| frame.fields.as_ref()),
+    ) else {
+        return false;
+    };
+    let bookkeeping = |key: &str| {
+        matches!(
+            key,
+            "StrawberryCollectIndex" | "StrawberryCollectResetTimer"
+        )
+    };
+    before
+        .iter()
+        .all(|(key, value)| bookkeeping(key) || after.get(key) == Some(value))
+        && after
+            .iter()
+            .all(|(key, value)| bookkeeping(key) || before.get(key) == Some(value))
 }
 
 fn vector_field(fields: &JsonMap<String, Value>, name: &str) -> Option<[f64; 2]> {
@@ -1604,6 +1639,7 @@ fn replay(
             && segment.frames[index - 1].do_not_load.as_ref()
                 != segment.frames[index].do_not_load.as_ref()
             && !stalled_row_mutates_player(&segment.frames, &truth, index)
+            && only_strawberry_bookkeeping_changed(&segment.frames, index)
         {
             stalled[index] = true;
         }
@@ -2303,7 +2339,15 @@ fn replay(
                 .collect();
             simulator.set_do_not_load(ids);
         }
-        let input = frame.input.to_input_state(bits_of(delta));
+        let mut input = frame.input.to_input_state(bits_of(delta));
+        // `StudioCommunication.Actions.Start` (bit 10) press edge: the pause button
+        // (`Level.Update`: `CanPause && Input.Pause.Pressed` -> `Pause()`).
+        let start_bit = 1i64 << 10;
+        let previous_actions = index
+            .checked_sub(1)
+            .map_or(0, |previous| segment.frames[previous].actions);
+        input.start_pressed =
+            (frame.actions & start_bit) != 0 && (previous_actions & start_bit) == 0;
         // The exporter's `shake` tail key: the `Calc.Random.ShakeVector()` draws of this
         // engine frame. `AscendManager.Routine`'s ascent loop is the only physics reader
         // and runs after every other shake caller of the frame, so the last draw is its.
@@ -3349,6 +3393,7 @@ fn run() -> Result<(), String> {
         do_not_load: record.do_not_load.clone(),
         flags: record.flags.clone(),
             cassette: record.cassette,
+            actions: record.a,
             n: record.n,
             f: record.f,
             dt: record.dt,
