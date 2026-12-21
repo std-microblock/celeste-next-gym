@@ -211,6 +211,10 @@ pub struct TheoCrystalSnapshot {
     pub no_gravity_timer: f32,
     /// TheoCrystal.Die disables pushing and kills the player after failed squish escape.
     pub dead: bool,
+    /// `TheoCrystal.Update`: `RemoveSelf()` when the thrown crystal passes the
+    /// room's right bound (`TheoCrystal.cs:176-183`). A removed crystal is no
+    /// longer returned by `Tracker.GetEntity<TheoCrystal>()`.
+    pub removed: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

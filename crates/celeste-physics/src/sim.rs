@@ -8754,7 +8754,7 @@ fn close_temple_gate(
         move_player_v_from_gate(p, map, gate_index, push);
     }
     for theo_index in 0..p.theo_crystals.len() {
-        if p.theo_crystals[theo_index].dead {
+        if p.theo_crystals[theo_index].dead || p.theo_crystals[theo_index].removed {
             continue;
         }
         let body = theo_body_rect(p.theo_crystals[theo_index].position);
@@ -10823,6 +10823,19 @@ fn move_theo_axis(
     } else {
         theo.speed.y * delta_time
     };
+    move_theo_amount(p, theo, map, horizontal, amount);
+}
+
+/// `Actor.MoveH` / `MoveV` with an explicit displacement. The right-bounds
+/// block's `MoveH(32f * Engine.DeltaTime)` (`TheoCrystal.cs:178`) uses the same
+/// `movementCounter` and `OnCollideH` callback as the speed-driven moves.
+fn move_theo_amount(
+    p: &mut PlayerSnapshot,
+    theo: &mut crate::TheoCrystalSnapshot,
+    map: &mut Map,
+    horizontal: bool,
+    amount: f32,
+) {
     let remainder = if horizontal {
         &mut theo.remainder.x
     } else {
@@ -11799,7 +11812,7 @@ fn theo_entity_x_and_center(p: &PlayerSnapshot, map: &Map) -> Option<(f32, Vec2)
         .find(|(slot, _)| {
             p.theo_crystals
                 .get(*slot)
-                .is_some_and(|theo| !theo.dead)
+                .is_some_and(|theo| !theo.dead && !theo.removed)
         })
         .map(|(slot, _)| slot)?;
     if p.holding_theo == Some(slot as u16) {
@@ -12022,7 +12035,7 @@ fn advance_theo_crystals(p: &mut PlayerSnapshot, map: &mut Map) {
         .collect();
     for (theo_index, entity_index) in entity_indices.into_iter().enumerate() {
         let mut theo = p.theo_crystals[theo_index].clone();
-        if theo.dead {
+        if theo.dead || theo.removed {
             map.entities[entity_index].bounds.x = -1_000_000.0;
             map.entities[entity_index].bounds.y = -1_000_000.0;
             continue;
@@ -12084,6 +12097,19 @@ fn advance_theo_crystals(p: &mut PlayerSnapshot, map: &mut Map) {
             move_theo_axis(p, &mut theo, map, true, delta_time);
             move_theo_axis(p, &mut theo, map, false, delta_time);
             hit_theo_spring(&mut theo, map);
+            // `TheoCrystal.Update` (`TheoCrystal.cs:176-183`): once the free
+            // crystal's centre passes the room's right bound it is nudged right
+            // by `32 * dt` and removed from the scene (no longer returned by
+            // `Tracker.GetEntity<TheoCrystal>()`) when `Left - 8` is past it.
+            // Its hitbox is `(8, 10, -4, -10)` on `position`, so `Center.X` is
+            // `position.x` and `Left - 8` is `position.x - 12`.
+            let bounds = p.current_room_bounds.unwrap_or(map.bounds);
+            if theo.position.x > bounds.right() {
+                move_theo_amount(p, &mut theo, map, true, 32.0 * delta_time);
+                if theo.position.x - 12.0 > bounds.right() {
+                    theo.removed = true;
+                }
+            }
         }
         let entity = &mut map.entities[entity_index];
         entity.bounds.x = theo.position.x - 4.0;
@@ -13657,19 +13683,6 @@ fn swap_block_on_dash(state: &mut SwapBlockState) {
         let slow = state.max_forward_speed * 0.333;
         state.speed =
             slow + (state.max_forward_speed - slow) * (state.lerp / 0.2);
-    }
-}
-
-/// C# `Math.Sign(float)`: 0 for both signed zeros. Rust's `f32::signum` returns
-/// 1.0 for `+0.0`, so `SwapBlock.Direction` (`SwapBlock.cs:118-119`) must use
-/// this: a vertical block has `Direction.X == 0`, not 1.
-fn cs_sign(value: f32) -> f32 {
-    if value > 0.0 {
-        1.0
-    } else if value < 0.0 {
-        -1.0
-    } else {
-        0.0
     }
 }
 
@@ -15986,10 +15999,11 @@ fn dash_update(
             if !block.swapping || !map.entities[block.entity_index].bounds.intersects(below) {
                 continue;
             }
-            // `SwapBlock.Direction` (`SwapBlock.cs:118-119`, `Math.Sign(end - start)`).
+            // `SwapBlock.Direction` (`SwapBlock.cs:118-119`, C# `Math.Sign(end - start)`,
+            // where sign(0f) is 0: `math_sign`, not Rust's `signum` which returns 1 for +0.0).
             let direction = Vec2::new(
-                cs_sign(block.end.x - block.start.x),
-                cs_sign(block.end.y - block.start.y),
+                math_sign(block.end.x - block.start.x),
+                math_sign(block.end.y - block.start.y),
             );
             if p.dash_dir.x != 0.0 && direction.x == p.dash_dir.x.signum() {
                 p.speed.x = 0.0;
@@ -16014,7 +16028,7 @@ fn dash_update(
             let probe = current_player_rect(p, p.pos.x + sign, p.pos.y);
             let hit = room.swap_blocks.iter().any(|block| {
                 map.entities[block.entity_index].bounds.intersects(probe)
-                    && cs_sign(block.end.x - block.start.x) == sign
+                    && math_sign(block.end.x - block.start.x) == sign
             });
             if hit {
                 p.speed = Vec2::default();
@@ -21295,7 +21309,20 @@ fn enforce_level_bounds(
         collider = current_player_rect(p, p.pos.x, p.pos.y);
     }
     let right = bounds.right();
-    if collider.x + collider.width > right {
+    // `Level.EnforceBounds` (`Level.cs:2749-2758`): while the room still has a
+    // `TheoCrystal` and the player is not holding anything (`Holding == null ||
+    // !Holding.IsHeld`), the right bound is pulled in by one pixel -
+    // `player.Right = bounds.Right - 1` - instead of running the ordinary
+    // transition/clamp branch. The destination room's
+    // `theoCrystalHoldingBarrier` sits at `bounds.Right`, so throwing Theo on
+    // the last frame before the barrier keeps the player one pixel inside.
+    let theo_bounds_clamp = p.theo_crystals.iter().any(|theo| !theo.dead && !theo.removed)
+        && p.holding_theo.is_none()
+        && p.holding_glider.is_none();
+    if theo_bounds_clamp && collider.x + collider.width > right - 1.0 {
+        p.pos.x -= collider.x + collider.width - (right - 1.0);
+        collider = current_player_rect(p, p.pos.x, p.pos.y);
+    } else if collider.x + collider.width > right {
         let center = Vec2::new(p.pos.x, collider.y + collider.height * 0.5);
         if let Some(next) = transition_room_at(map, p, Vec2::new(center.x + 8.0, center.y)) {
             begin_transition(p, map, next, Vec2::new(1.0, 0.0), attachments, room);
@@ -35241,12 +35268,12 @@ mod tests {
     }
 
     #[test]
-    fn cs_sign_matches_csharp_math_sign() {
+    fn math_sign_matches_csharp_math_sign() {
         // `SwapBlock.Direction` uses `Math.Sign(end - start)` (`SwapBlock.cs:118-119`):
         // zero for both signed zeros, unlike Rust's `f32::signum`.
-        assert_eq!(cs_sign(0.0), 0.0);
-        assert_eq!(cs_sign(-0.0), 0.0);
-        assert_eq!(cs_sign(5.0), 1.0);
-        assert_eq!(cs_sign(-5.0), -1.0);
+        assert_eq!(math_sign(0.0), 0.0);
+        assert_eq!(math_sign(-0.0), 0.0);
+        assert_eq!(math_sign(5.0), 1.0);
+        assert_eq!(math_sign(-5.0), -1.0);
     }
 }
