@@ -1083,6 +1083,15 @@ pub struct PlayerSnapshot {
     /// `Calc.Random` is time-seeded, so without the recorded value the offset is
     /// not recoverable. `None` on traces that predate the field.
     pub ascend_shake: Option<Vec2>,
+    /// `ClutterSwitch.OnDashed` (`ClutterSwitch.cs:131-156`) evidence armed by the
+    /// harness from the exported post-frame row (`StDummy` + `freezeTimer` 0.2 +
+    /// resting collider). `move_axis_amount` consumes it inside `Player.OnCollideV`
+    /// when a downward dash lands on the `colorSwitch` solid: `Celeste.Freeze(0.2f)`,
+    /// `BePressed()`'s 10 px drop and the colour's `ClutterBlockBase.Deactivate`.
+    pub clutter_press_pending: Option<Rect>,
+    /// Colour whose `ClutterBlockBase` solids the collision pass deactivated; the
+    /// `Simulator::step` wrapper folds it into `clutter_cleared`.
+    pub clutter_cleared_pending: Option<u8>,
     pub temple_fall_landed: bool,
     pub temple_fall_wait_frames: u8,
     pub reflection_fall_phase: u8,
@@ -1298,6 +1307,8 @@ impl Default for PlayerSnapshot {
             ascend_step: 0,
             ascend_from: Vec2::default(),
             ascend_shake: None,
+            clutter_press_pending: None,
+            clutter_cleared_pending: None,
             temple_fall_landed: false,
             temple_fall_wait_frames: 0,
             reflection_fall_phase: 0,

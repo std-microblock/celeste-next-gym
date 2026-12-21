@@ -1026,7 +1026,7 @@ impl Simulator {
     }
 
     pub fn step(&mut self, input: InputState) -> Result<&PlayerSnapshot, SimulationError> {
-        step(
+        let outcome = step(
             &mut self.snapshot,
             input.normalized(),
             &mut self.runtime_map,
@@ -1034,22 +1034,28 @@ impl Simulator {
             &mut self.climb_hop_solid,
             &mut self.crumble_blocks,
             &mut self.room,
-
-        )?;
+        );
+        // A `ClutterSwitch` press performed inside this frame's `OnCollideV` cleared
+        // one colour's `ClutterBlockBase` solids (`oshiro_clutter_cleared_<color>`,
+        // `ClutterSwitch.cs:138`); mirror it into the simulator's session latch.
+        if let Some(color) = self.snapshot.clutter_cleared_pending.take() {
+            if (color as usize) < CLUTTER_COLORS {
+                self.clutter_cleared[color as usize] = true;
+            }
+        }
+        outcome?;
         Ok(&self.snapshot)
     }
 
-    /// `ClutterSwitch.OnDashed` (`ClutterSwitch.cs:131-156`): a downward dash
-    /// that lands on the switch clears its colour for the whole session.
-    ///
-    /// `resting` is the collider rectangle of the pressing player, one pixel
-    /// down, i.e. the shape that touches the switch's own Solid
-    /// (`ClutterSwitch.cs:49-50`). A replay that diverges before the press
-    /// cannot observe the dash itself, so the gate hands the ground truth's
-    /// rectangle in; everything else - which switch, which colour, which
-    /// `ClutterBlockBase` rectangles disappear - stays here. Returns the
-    /// cleared colour, if the press landed on a switch whose colour the map
-    /// decoder retained.
+    /// Arm the `ClutterSwitch.OnDashed` (`ClutterSwitch.cs:131-156`) response for the
+    /// next [`Simulator::step`]. The harness calls this on the frame the exported row
+    /// shows the press (`StDummy` + `freezeTimer` 0.2 + resting collider): a replay
+    /// that diverged before the dash cannot see the collision itself, so the switch
+    /// is identified from that resting rectangle and the press is applied at the
+    /// collision inside `Player.OnCollideV` (`move_axis_amount`), where the source
+    /// runs `OnDashCollide`: the switch Solid drops 10 px in the same frame, so the
+    /// rest of `OnCollideV` (the falling-dash landing correction) sees the dropped
+    /// switch exactly like the game. Returns the switch colour, if any.
     pub fn press_clutter_switch(&mut self, resting: Rect) -> Option<usize> {
         let colors: Vec<usize> = clutter_switch_rects(&self.runtime_map)
             .into_iter()
@@ -1061,10 +1067,10 @@ impl Simulator {
                 .then_some(color)
             })
             .collect();
-        for color in &colors {
-            self.clutter_cleared[*color] = true;
-            self.clear_clutter_color(*color);
+        if colors.is_empty() {
+            return None;
         }
+        self.snapshot.clutter_press_pending = Some(resting);
         colors.first().copied()
     }
 
@@ -10605,6 +10611,8 @@ fn step(
         p.speed = Vec2::default();
         update_badeline_boost(p, map);
     }
+    // The armed ClutterSwitch press evidence belongs to this one frame only.
+    p.clutter_press_pending = None;
     Ok(())
 }
 
@@ -14150,6 +14158,46 @@ fn move_axis_amount_inner(
                     }
                     Some(DashCollision::Ignore) => return,
                     _ => {}
+                }
+                // `ClutterSwitch.OnDashed` (`ClutterSwitch.cs:131-156`): the map's
+                // `colorSwitch` Solids are plain runtime rectangles (`map.solids`), so
+                // `try_dash_collide` above has already skipped them (`static_solid_at`).
+                // The harness arms `clutter_press_pending` from the exported press row;
+                // the source callback fires here, inside OnCollideV, for a downward
+                // dash: `Celeste.Freeze(0.2f)`, `BePressed()`'s ten-pixel drop of the
+                // switch Solid and `ClutterBlockBase.Deactivate` of its colour. The rest
+                // of OnCollideV then sees the dropped switch, exactly like the game.
+                if sign > 0 && dash_attacking(p) && p.dash_dir.y > 0.0 {
+                    if let Some(resting) = p.clutter_press_pending.take() {
+                        if let Some((switch_rect, color)) = clutter_switch_rects(map)
+                            .into_iter()
+                            .find(|(rect, color)| {
+                                color.is_some_and(|color| color < CLUTTER_COLORS)
+                                    && rect.intersects(resting)
+                            })
+                        {
+                            let color = color.unwrap_or(0);
+                            p.freeze_timer = p.freeze_timer.max(0.2);
+                            if let Some(index) =
+                                map.solids.iter().rposition(|solid| *solid == switch_rect)
+                            {
+                                map.solids[index] = Rect::new(
+                                    switch_rect.x,
+                                    switch_rect.y + PRESSED_SWITCH_OFFSET,
+                                    switch_rect.width,
+                                    switch_rect.height,
+                                );
+                            }
+                            for rect in clutter_rects(&map.entities, color) {
+                                if let Some(index) =
+                                    map.solids.iter().rposition(|solid| *solid == rect)
+                                {
+                                    map.solids.remove(index);
+                                }
+                            }
+                            p.clutter_cleared_pending = Some(color as u8);
+                        }
+                    }
                 }
                 if sign < 0 && p.state != PlayerState::StarFly && p.speed.y < 0.0 {
                     // Player.cs:3358-3388: a rising ceiling collision slides the
