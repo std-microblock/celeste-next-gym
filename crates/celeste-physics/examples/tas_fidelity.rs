@@ -2030,9 +2030,6 @@ fn replay(
     // non-frozen) frames as `Bumper.Update`; its `percent`/`speedMult`/
     // `broken` state is not exported by the trace.
     simulator.prime_fireballs(bumper_updates_before_anchor);
-    // `DreamBlock.Update` (its tween) runs on every live frame, before the
-    // player; the trace exports neither its clock nor the node target.
-    simulator.prime_dream_blocks(bumper_updates_before_anchor);
 
     let mut exact_prefix = 0u64;
     let mut replayed = 0u64;

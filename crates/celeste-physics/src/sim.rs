@@ -298,7 +298,6 @@ impl Simulator {
         initialize_seekers(&mut snapshot, &mut runtime_map);
         initialize_puffers(&mut snapshot, &mut runtime_map);
         initialize_fireballs(&mut snapshot, &runtime_map);
-        initialize_dream_blocks(&mut snapshot, &runtime_map);
         initialize_temple_gates(&mut snapshot, &mut runtime_map);
         initialize_core_mode_toggles(&mut snapshot, &runtime_map);
         sync_fire_barriers(&snapshot, &mut runtime_map);
@@ -395,8 +394,6 @@ impl Simulator {
         fresh.seekers = old.seekers;
         fresh.puffers = old.puffers;
         fresh.fireballs = old.fireballs;
-        fresh.dream_block_clock = old.dream_block_clock;
-        fresh.dream_blocks = old.dream_blocks;
         fresh.temple_gates = old.temple_gates;
         fresh.core_mode_toggle_cooldowns = old.core_mode_toggle_cooldowns;
         fresh.refills = old.refills;
@@ -694,14 +691,6 @@ impl Simulator {
     pub fn prime_fireballs(&mut self, updates: u32) {
         for _ in 0..updates {
             advance_fireballs(&mut self.snapshot);
-        }
-    }
-
-    /// Advance every moving `DreamBlock` tween for the live `Update` frames
-    /// that elapsed between the room build and the trace anchor row.
-    pub fn prime_dream_blocks(&mut self, updates: u32) {
-        for _ in 0..updates {
-            advance_dream_blocks(&mut self.snapshot, &mut self.runtime_map);
         }
     }
 
@@ -8063,120 +8052,6 @@ fn advance_fireballs(p: &mut PlayerSnapshot) {
     }
 }
 
-/// `DreamBlock.Added` (`DreamBlock.cs:86-118`): the yoyo tween exists only
-/// when the player owns DreamDash and the map element has a `node`.
-fn initialize_dream_blocks(p: &mut PlayerSnapshot, map: &Map) {
-    if !p.can_dream_dash {
-        p.dream_blocks.clear();
-        return;
-    }
-    let indices: Vec<usize> = map
-        .entities
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entity)| {
-            (entity.kind == EntityKind::DreamBlock && !entity.nodes.is_empty()).then_some(index)
-        })
-        .collect();
-    if p.dream_blocks.len() == indices.len()
-        && p.dream_blocks
-            .iter()
-            .zip(indices.iter())
-            .all(|(block, &index)| block.entity_index as usize == index)
-    {
-        return;
-    }
-    p.dream_blocks.clear();
-    for entity_index in indices {
-        let entity = &map.entities[entity_index];
-        let start = Vec2::new(entity.bounds.x, entity.bounds.y);
-        let end = entity.nodes[0];
-        let distance = vector_length(Vec2::new(end.x - start.x, end.y - start.y));
-        let fast_moving = entity.direction.x != 0.0;
-        let mut duration = distance / 12.0;
-        if fast_moving {
-            duration /= 3.0;
-        }
-        p.dream_blocks.push(crate::DreamBlockSnapshot {
-            entity_index: entity_index as u32,
-            start,
-            end,
-            duration,
-            remainder: Vec2::default(),
-            fast_moving,
-            one_use: entity.direction.y != 0.0,
-        });
-    }
-}
-
-/// `DreamBlock`'s `TweenMode.YoyoLooping` `Ease.SineInOut` update
-/// (`DreamBlock.cs:90-112`) plus `Platform.MoveTo`'s exact move/remainder.
-fn advance_dream_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
-    if p.dream_blocks.is_empty() {
-        return;
-    }
-    let dt = p.frame_delta_time;
-    p.dream_block_clock += dt;
-    let clock = p.dream_block_clock;
-    for index in 0..p.dream_blocks.len() {
-        let entity_index = p.dream_blocks[index].entity_index as usize;
-        let duration = p.dream_blocks[index].duration.max(1e-6);
-        let start = p.dream_blocks[index].start;
-        let end = p.dream_blocks[index].end;
-        let phase = clock / duration;
-        let wrapped = phase % 2.0;
-        let percent = if wrapped <= 1.0 {
-            wrapped
-        } else {
-            2.0 - wrapped
-        };
-        let eased = ease_sine_in_out(percent);
-        let target = Vec2::new(
-            start.x + (end.x - start.x) * eased,
-            start.y + (end.y - start.y) * eased,
-        );
-        let env = solid_collision_env(map, entity_index);
-        let mut lift = Vec2::default();
-        // `Platform.MoveTo` = `MoveToX` then `MoveToY`.
-        let whole_x = {
-            let db = &mut p.dream_blocks[index];
-            let exact = map.entities[entity_index].bounds.x + db.remainder.x;
-            let delta = target.x - exact;
-            lift.x = if dt != 0.0 { delta / dt } else { 0.0 };
-            db.remainder.x += delta;
-            let whole = db.remainder.x.round_ties_even();
-            db.remainder.x -= whole;
-            whole
-        };
-        move_runtime_solid_exact(
-            p,
-            &mut map.entities[entity_index].bounds,
-            &env,
-            true,
-            whole_x,
-            lift,
-        );
-        let whole_y = {
-            let db = &mut p.dream_blocks[index];
-            let exact = map.entities[entity_index].bounds.y + db.remainder.y;
-            let delta = target.y - exact;
-            lift.y = if dt != 0.0 { delta / dt } else { 0.0 };
-            db.remainder.y += delta;
-            let whole = db.remainder.y.round_ties_even();
-            db.remainder.y -= whole;
-            whole
-        };
-        move_runtime_solid_exact(
-            p,
-            &mut map.entities[entity_index].bounds,
-            &env,
-            false,
-            whole_y,
-            lift,
-        );
-    }
-}
-
 fn initialize_seekers(p: &mut PlayerSnapshot, map: &mut Map) {
     let seeker_indices: Vec<usize> = map
         .entities
@@ -10619,9 +10494,6 @@ fn step(
     let was_normal = p.state == PlayerState::Normal;
     let was_dash = p.state == PlayerState::Dash;
     let was_red_dash = p.state == PlayerState::RedDash;
-    // DreamBlock depth is -11000 (`DreamBlock.cs:63`), so its tween `MoveTo`
-    // publishes the new rectangle before `Player.Update` this frame.
-    advance_dream_blocks(p, map);
     if !p.player_before_bumpers {
         // A freshly loaded room constructs the Player after its entities, so
         // every depth-0 room entity (FireBall) updates before `Player.Update`
@@ -16344,8 +16216,6 @@ fn load_transition_room(
     p.dash_blocks.clear();
     p.cassettes.clear();
     p.fireballs.clear();
-    p.dream_blocks.clear();
-    p.dream_block_clock = 0.0;
     // A held actor is a follower that vanilla LoadLevel omits from the new
     // room's EntityData loop. The portable map-order representation cannot yet
     // carry that persistent actor across rooms, so clear the stale index rather
@@ -16367,7 +16237,6 @@ fn load_transition_room(
     initialize_seekers(p, map);
     initialize_puffers(p, map);
     initialize_fireballs(p, map);
-    initialize_dream_blocks(p, map);
     initialize_temple_gates(p, map);
     initialize_core_mode_toggles(p, map);
     sync_fire_barriers(p, map);

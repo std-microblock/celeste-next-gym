@@ -1976,17 +1976,6 @@ fn map_from_binary_inner(
                 )
             } else {
                 match el.name.as_str() {
-                    // `DreamBlock(EntityData data, Vector2 offset)` (`DreamBlock.cs:81-84`)
-                    // forwards `fastMoving` and `oneUse`; the moving tween runs
-                    // only when the player owns DreamDash and `node` exists.
-                    // `direction` carries `(fastMoving, oneUse)`.
-                    "dreamBlock" => (
-                        Rect::new(ex, ey, raw_width, raw_height),
-                        Vec2::new(
-                            attr_bool(el, "fastMoving", false) as i32 as f32,
-                            attr_bool(el, "oneUse", false) as i32 as f32,
-                        ),
-                    ),
                     "spikesUp" => (
                         Rect::new(ex, ey - 3.0, raw_width, 3.0),
                         Vec2::new(0.0, -1.0),
