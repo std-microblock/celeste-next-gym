@@ -29298,4 +29298,56 @@ mod tests {
         p.killboxes[0].collidable = false;
         assert_eq!(camera_target(&p, &map).y, 290.0);
     }
+
+    #[test]
+    fn solid_move_h_exact_nudges_running_player_and_pushes_with_live_collider() {
+        // Geo from 1-ForsakenCity|2|00 row 440633: the player runs right on
+        // the ZipMover, meets its destination one pixel up, is nudged down
+        // one pixel and then pushed horizontally by the live collider.
+        let mut p = PlayerSnapshot {
+            state: PlayerState::Normal,
+            pos: Vec2::new(263.0, 25.0),
+            speed: Vec2::new(100.0, 60.0),
+            raw_input_move_x: 1,
+            movement_remainder: Vec2::new(0.31117, -0.49406),
+            ..PlayerSnapshot::default()
+        };
+        let mut bounds = Rect::new(242.0, 24.0, 16.0, 48.0);
+        let env = SolidCollisionEnv::default();
+        move_runtime_solid_exact(&mut p, &mut bounds, &env, true, 2.0, Vec2::new(151.46, 0.0));
+        assert_eq!(bounds.x, 244.0);
+        assert_eq!(p.pos, Vec2::new(264.0, 26.0));
+        assert!((p.movement_remainder.y + 0.49406).abs() < 1e-4);
+        assert!((p.movement_remainder.x - 0.31117).abs() < 1e-4);
+    }
+
+    #[test]
+    fn solid_rider_probe_uses_climb_trigger_dir_side_shift() {
+        // Player climbing the right face of a Solid: `ClimbTrigger(-1)` makes
+        // `Player.IsRiding(Solid)` probe one pixel left (`Player.cs:3026-3029`).
+        let mut p = PlayerSnapshot {
+            state: PlayerState::Normal,
+            pos: Vec2::new(4268.0, -355.0),
+            ..PlayerSnapshot::default()
+        };
+        let bounds = Rect::new(4248.0, -366.0, 16.0, 32.0);
+        assert!(!player_riding_solid(&p, bounds));
+        p.climb_trigger_dir = -1;
+        assert!(player_riding_solid(&p, bounds));
+        p.climb_trigger_dir = 0;
+        assert!(!player_riding_solid(&p, bounds));
+    }
+
+    #[test]
+    fn climb_state_never_rides_a_jump_thru() {
+        let mut p = PlayerSnapshot {
+            state: PlayerState::Normal,
+            pos: Vec2::new(0.0, 0.0),
+            ..PlayerSnapshot::default()
+        };
+        let bounds = Rect::new(-16.0, 0.0, 32.0, 5.0);
+        assert!(player_is_riding_jump_thru(&p, bounds));
+        p.state = PlayerState::Climb;
+        assert!(!player_is_riding_jump_thru(&p, bounds));
+    }
 }
