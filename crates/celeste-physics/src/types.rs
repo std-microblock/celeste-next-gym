@@ -287,17 +287,136 @@ pub struct CloudSnapshot {
     pub respawn_timer: f32,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SeekerSnapshot {
     /// Actor.Position / physics-hitbox center.
     pub position: Vec2,
+    /// `Seeker.Speed` (`Seeker.cs:131`).
     pub speed: Vec2,
+    /// `Actor.movementCounter`.
     pub remainder: Vec2,
-    /// Vanilla Seeker state index (Attack=3, Stunned=4, Skidding=5).
+    /// Vanilla Seeker StateMachine state (`Idle=0 .. Returned=7`, `Seeker.cs:64-78`).
     pub state: u8,
-    /// Coroutine time remaining for the supported Stunned lifecycle.
+    /// `Monocle.Coroutine.waitTimer` of the running state coroutine.
     pub state_timer: f32,
+    /// Whether the StateMachine's `currentCoroutine` is Active.
+    pub coroutine_active: bool,
+    /// Which `yield` the state coroutine is parked at.
+    pub coroutine_phase: u8,
+    /// `StateMachine.Locked` (true through `StRegenerate`).
+    pub locked: bool,
+    /// `Entity.Collidable` (false through `StRegenerate`).
+    pub collidable: bool,
+    /// `Seeker.attackSpeed` (`Seeker.cs:176`).
+    pub attack_speed: f32,
+    /// `Seeker.attackWindUp` (`:177`).
+    pub attack_wind_up: bool,
+    /// `Seeker.strongSkid` (`:186`).
+    pub strong_skid: bool,
+    /// `Seeker.spotted` (`:93`).
+    pub spotted: bool,
+    /// `Seeker.canSeePlayer` (`:95`).
+    pub can_see_player: bool,
+    /// `Seeker.lastSpottedAt` (`:87`).
+    pub last_spotted_at: Vec2,
+    /// `Seeker.lastPathTo` (`:89`).
+    pub last_path_to: Vec2,
+    /// `Seeker.path` (`:109`), already expanded by `Pathfinder.Find`.
+    pub path: Vec<Vec2>,
+    /// `Seeker.pathIndex` (`:110`).
+    pub path_index: i32,
+    /// `Seeker.lastPathFound` (`:107`).
+    pub last_path_found: bool,
+    /// `Seeker.facing` (`:126`), +1 right / -1 left.
+    pub facing: i32,
+    /// `Seeker.spriteFacing` (`:127`).
+    pub sprite_facing: i32,
+    /// `Seeker.patrolWaitTimer` (`:157`).
+    pub patrol_wait_timer: f32,
+    /// `Seeker.spottedLosePlayerTimer` (`:165`).
+    pub spotted_lose_player_timer: f32,
+    /// `Seeker.spottedTurnDelay` (`:166`).
+    pub spotted_turn_delay: f32,
+    /// `idleSineX.Counter` / `.Value` (`SineWave(0.5f)`, `Seeker.cs:294`).
+    pub idle_sine_x_counter: f32,
+    pub idle_sine_x_value: f32,
+    /// `idleSineY.Counter` / `.Value` (`SineWave(0.7f)`, `Seeker.cs:295`).
+    pub idle_sine_y_counter: f32,
+    pub idle_sine_y_value: f32,
+    /// `Seeker.random` (`new Random(LoadSeed)` in `Added`, `Seeker.cs:247`).
+    pub random_seed_array: Vec<i32>,
+    pub random_inext: i32,
+    pub random_inextp: i32,
+}
+
+impl Default for SeekerSnapshot {
+    fn default() -> Self {
+        Self {
+            position: Vec2::default(),
+            speed: Vec2::default(),
+            remainder: Vec2::default(),
+            state: 0,
+            state_timer: 0.0,
+            coroutine_active: false,
+            coroutine_phase: 0,
+            locked: false,
+            collidable: true,
+            attack_speed: 0.0,
+            attack_wind_up: false,
+            strong_skid: false,
+            spotted: false,
+            can_see_player: false,
+            last_spotted_at: Vec2::default(),
+            last_path_to: Vec2::default(),
+            path: Vec::new(),
+            path_index: 0,
+            last_path_found: false,
+            facing: 1,
+            sprite_facing: 1,
+            patrol_wait_timer: 0.0,
+            spotted_lose_player_timer: 0.0,
+            spotted_turn_delay: 0.0,
+            idle_sine_x_counter: 0.0,
+            idle_sine_x_value: 0.0,
+            idle_sine_y_counter: 0.0,
+            idle_sine_y_value: 0.0,
+            random_seed_array: Vec::new(),
+            random_inext: 0,
+            random_inextp: 0,
+        }
+    }
+}
+
+/// `PlayerSeeker` (`PlayerSeeker.cs`), the MirrorTemple `void` room's statue
+/// that the player steers through the `Input.Aim` joystick.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlayerSeekerSnapshot {
+    /// `Actor.Position`; its `Hitbox(10, 10, -5, -5)` is centred here.
+    pub position: Vec2,
+    pub speed: Vec2,
+    /// `Actor.movementCounter`.
+    pub remainder: Vec2,
+    /// `Facings`: +1 right, -1 left (`PlayerSeeker.cs:12`, `:56`).
+    pub facing: i32,
+    /// Set once `sprite.Play("hatch")` has run at the end of `IntroSequence`.
+    pub enabled: bool,
+    /// `dashTimer` (`:20`).
+    pub dash_timer: f32,
+    /// `dashDirection` (`:22`).
+    pub dash_direction: Vec2,
+    /// Which yield of `IntroSequence` the component coroutine is parked at.
+    pub intro_phase: u8,
+    /// `Monocle.Coroutine.waitTimer` for that coroutine.
+    pub intro_timer: f32,
+    /// Whether the `IntroSequence` coroutine is still running.
+    pub coroutine_active: bool,
+    /// The `seeker` sprite's `hatch` animation (`delay 0.05`, 28 frames,
+    /// `goto="idle"`, `Sprites.xml`): frame cursor and timer.
+    pub hatching: bool,
+    pub hatch_frame: i32,
+    pub hatch_timer: f32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -980,6 +1099,9 @@ pub struct PlayerSnapshot {
     pub clouds: Vec<CloudSnapshot>,
     /// Per-entity Seeker Actor and StateMachine state, in map entity order.
     pub seekers: Vec<SeekerSnapshot>,
+    /// `PlayerSeeker` (`PlayerSeeker.cs`): the MirrorTemple `void` room's
+    /// player-controlled seeker.
+    pub player_seeker: Option<PlayerSeekerSnapshot>,
     /// Per-entity Puffer state, in map entity order.
     pub puffers: Vec<PufferSnapshot>,
     /// Per-ball `FireBall` state: every map `fireBall` owner expands to
@@ -1361,6 +1483,7 @@ impl Default for PlayerSnapshot {
             gliders: vec![],
             clouds: vec![],
             seekers: vec![],
+            player_seeker: None,
             puffers: Vec::new(),
             fireballs: Vec::new(),
             snowballs: vec![],

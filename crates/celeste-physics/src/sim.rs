@@ -297,6 +297,7 @@ impl Simulator {
         initialize_clouds(&mut snapshot, &mut runtime_map);
         initialize_camera(&mut snapshot, &runtime_map);
         initialize_seekers(&mut snapshot, &mut runtime_map);
+        initialize_player_seeker(&mut snapshot, &runtime_map);
         initialize_puffers(&mut snapshot, &mut runtime_map);
         initialize_fireballs(&mut snapshot, &runtime_map);
         initialize_temple_gates(&mut snapshot, &mut runtime_map);
@@ -399,6 +400,7 @@ impl Simulator {
         fresh.gliders = old.gliders;
         fresh.clouds = old.clouds;
         fresh.seekers = old.seekers;
+        fresh.player_seeker = old.player_seeker;
         fresh.puffers = old.puffers;
         fresh.fireballs = old.fireballs;
         fresh.temple_gates = old.temple_gates;
@@ -734,6 +736,31 @@ impl Simulator {
         for _ in 0..updates {
             advance_fireballs(&mut self.snapshot);
         }
+    }
+
+    /// `Seeker.Update` / `PlayerSeeker.Update` ran on every live (non-stalled,
+    /// non-transition) engine frame between the room build and the trace anchor
+    /// row. Their state is not exported, so replay those updates before the
+    /// first replayed frame: the trace anchor already reflects the last one.
+    pub fn prime_seekers(&mut self, updates: u32, delta: f32) {
+        if updates == 0 {
+            return;
+        }
+        let saved_delta = self.snapshot.frame_delta_time;
+        self.snapshot.frame_delta_time = delta;
+        for _ in 0..updates {
+            advance_seekers(
+                &mut self.snapshot,
+                &mut self.runtime_map,
+                InputState::default(),
+            );
+            advance_player_seeker(
+                &mut self.snapshot,
+                &mut self.runtime_map,
+                InputState::default(),
+            );
+        }
+        self.snapshot.frame_delta_time = saved_delta;
     }
 
     /// Restore the one piece of `Player.Holding` a trace row does not carry.
@@ -6120,8 +6147,24 @@ fn advance_moving_platforms(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Seeker (`Seeker.cs`) and the MirrorTemple void's `PlayerSeeker`.
+//
+// The Seeker is an `Actor` with `Depth = -200` (`Seeker.cs:283`), so its own
+// `Update` runs after `Player.Update`; its two `PlayerCollider`s (attack
+// hitbox then bounce hitbox, added in that order at `:281-282`) are polled by
+// `Player.Update`'s collider pass (`Player.cs:1898-1909`) *before* that same
+// frame's `Seeker.Update` moves it. `seeker_player_colliders` is called from
+// `interact` (the sim's PlayerCollider pass); `advance_seekers` models the
+// entity's own `Update`.
+// ---------------------------------------------------------------------------
+
 fn seeker_physics_rect(position: Vec2) -> Rect {
     Rect::new(position.x - 3.0, position.y - 3.0, 6.0, 6.0)
+}
+
+fn seeker_break_walls_rect(position: Vec2) -> Rect {
+    Rect::new(position.x - 3.0, position.y - 7.0, 6.0, 14.0)
 }
 
 fn seeker_attack_rect(position: Vec2) -> Rect {
@@ -6138,79 +6181,130 @@ fn seeker_bounce_rect(position: Vec2, state: u8, speed: Vec2) -> Rect {
     }
 }
 
-fn seeker_collides(map: &Map, position: Vec2) -> bool {
-    let collider = seeker_physics_rect(position);
-    map.solid_at(collider)
-        || collider.x < map.bounds.x
-        || collider.right() > map.bounds.right()
-        || collider.bottom() > map.bounds.bottom()
-        || collider.y < map.bounds.y - 8.0
+fn seeker_follow_target(s: &crate::SeekerSnapshot) -> Vec2 {
+    Vec2::new(s.last_spotted_at.x, s.last_spotted_at.y - 2.0)
 }
 
-fn move_seeker_vertical_exact(seeker: &mut crate::SeekerSnapshot, map: &Map, amount: i32) -> bool {
-    let sign = amount.signum();
-    for _ in 0..amount.unsigned_abs() {
-        let next = Vec2::new(seeker.position.x, seeker.position.y + sign as f32);
-        if seeker_collides(map, next) {
-            return false;
-        }
-        seeker.position = next;
+/// `Calc.SafeNormalize(this Vector2)` (`Monocle/Calc.cs:775-783`) with FNA's
+/// reciprocal-multiply `Vector2.Normalize` (see `normalize`).
+fn seeker_safe_normalize(value: Vec2) -> Vec2 {
+    if value == Vec2::default() {
+        Vec2::default()
+    } else {
+        normalize(value)
     }
-    true
 }
 
-fn move_seeker_axis(seeker: &mut crate::SeekerSnapshot, map: &Map, horizontal: bool) {
-    let amount = if horizontal {
-        seeker.speed.x * DT
+/// `Calc.SafeNormalize(this Vector2, float length)` (`Calc.cs:780-783`).
+fn seeker_safe_normalize_len(value: Vec2, length: f32) -> Vec2 {
+    if value == Vec2::default() {
+        Vec2::default()
     } else {
-        seeker.speed.y * DT
-    };
-    let remainder = if horizontal {
-        &mut seeker.remainder.x
-    } else {
-        &mut seeker.remainder.y
-    };
-    *remainder += amount;
-    let pixels = remainder.round_ties_even() as i32;
-    *remainder -= pixels as f32;
-    let sign = pixels.signum();
-    for _ in 0..pixels.unsigned_abs() {
-        let next = Vec2::new(
-            seeker.position.x + if horizontal { sign as f32 } else { 0.0 },
-            seeker.position.y + if horizontal { 0.0 } else { sign as f32 },
-        );
-        if seeker_collides(map, next) {
-            if horizontal {
-                if seeker.state == 3 {
-                    let original_y = seeker.position.y;
-                    let corrected = [4, -4].into_iter().any(|offset| {
-                        seeker.position.y = original_y;
-                        !seeker_collides(map, Vec2::new(next.x, original_y + offset as f32))
-                            && move_seeker_vertical_exact(seeker, map, offset)
-                    });
-                    if corrected {
-                        seeker.position.x = next.x;
-                        continue;
-                    }
-                    seeker.position.y = original_y;
-                }
-                if matches!(seeker.state, 3 | 5) && seeker.speed.x.abs() >= 100.0 {
-                    seeker.speed.x = seeker.speed.x.signum() * -100.0;
-                    seeker.speed.y *= 0.4;
-                    seeker.state = 4;
-                    seeker.state_timer = 0.8;
-                } else {
-                    seeker.speed.x *= -0.2;
-                }
-                seeker.remainder.x = 0.0;
-            } else {
-                seeker.speed.y *= if seeker.state == 3 { -0.6 } else { -0.2 };
-                seeker.remainder.y = 0.0;
+        scale(normalize(value), length)
+    }
+}
+
+fn seeker_angle_to_vector(radians: f32, length: f32) -> Vec2 {
+    Vec2::new(
+        (radians as f64).cos() as f32 * length,
+        (radians as f64).sin() as f32 * length,
+    )
+}
+
+fn seeker_angle_diff(a: f32, b: f32) -> f32 {
+    let pi = std::f32::consts::PI;
+    let mut num = b - a;
+    while num > pi {
+        num -= pi * 2.0;
+    }
+    while num <= -pi {
+        num += pi * 2.0;
+    }
+    num
+}
+
+fn seeker_angle_lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + seeker_angle_diff(a, b) * t
+}
+
+fn seeker_length_squared(value: Vec2) -> f32 {
+    value.x * value.x + value.y * value.y
+}
+
+fn seeker_distance_squared(a: Vec2, b: Vec2) -> f32 {
+    let dx = a.x - b.x;
+    let dy = a.y - b.y;
+    dx * dx + dy * dy
+}
+
+/// The runtime `Solid` kinds a Seeker's `MoveH`/`MoveV` (`CollideFirst<Solid>`)
+/// and `Pathfinder.Find` can meet (`map.rs::non_dream_solid_at`'s list plus
+/// `DreamBlock`). `SeekerBarrier` is handled separately because its
+/// `Collidable` is only true inside a seeker's own `Update`.
+fn is_seeker_solid_kind(kind: EntityKind) -> bool {
+    matches!(
+        kind,
+        EntityKind::BounceBlock
+            | EntityKind::CassetteBlock
+            | EntityKind::CrushBlock
+            | EntityKind::DashBlock
+            | EntityKind::DreamBlock
+            | EntityKind::FallingBlock
+            | EntityKind::ExitBlock
+            | EntityKind::InvisibleBarrier
+            | EntityKind::MoveBlock
+            | EntityKind::SwapBlock
+            | EntityKind::MovingSolid
+            | EntityKind::ZipMover
+            | EntityKind::TempleCrackedBlock
+            | EntityKind::TempleGate
+            | EntityKind::CrumbleBlock
+            | EntityKind::FloatySpaceBlock
+            | EntityKind::StaticSolid
+            | EntityKind::LockBlock
+            | EntityKind::SwitchGate
+            | EntityKind::DashSwitch
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SeekerHit {
+    None,
+    Other,
+    Barrier(usize),
+    CrackedBlock(usize),
+    DashSwitch(usize),
+}
+
+/// `CollideFirst<Solid>` for a Seeker (or `PlayerSeeker`) collider rectangle.
+/// During a seeker entity's own `Update` every `SeekerBarrier` has
+/// `Collidable = true` (`Seeker.cs:477-480`, `:581-584`), so barriers count as
+/// solid here.
+fn seeker_solid_hit(map: &Map, rect: Rect) -> SeekerHit {
+    if map.static_solid_at(rect) {
+        return SeekerHit::Other;
+    }
+    for (index, entity) in map.entities.iter().enumerate() {
+        if entity.kind == EntityKind::SeekerBarrier {
+            if entity.bounds.intersects(rect) {
+                return SeekerHit::Barrier(index);
             }
-            break;
+        } else if is_seeker_solid_kind(entity.kind) && entity.bounds.intersects(rect) {
+            return match entity.kind {
+                EntityKind::TempleCrackedBlock => SeekerHit::CrackedBlock(index),
+                EntityKind::DashSwitch => SeekerHit::DashSwitch(index),
+                _ => SeekerHit::Other,
+            };
         }
-        seeker.position = next;
     }
+    if map.dream_block_at(rect) {
+        return SeekerHit::Other;
+    }
+    SeekerHit::None
+}
+
+fn seeker_solid_at(map: &Map, rect: Rect) -> bool {
+    seeker_solid_hit(map, rect) != SeekerHit::None
 }
 
 fn seeker_player_center(p: &PlayerSnapshot) -> Vec2 {
@@ -6221,7 +6315,1056 @@ fn seeker_player_center(p: &PlayerSnapshot) -> Vec2 {
     )
 }
 
-fn advance_seekers(p: &mut PlayerSnapshot, map: &mut Map) {
+fn seeker_player_hurt_center(p: &PlayerSnapshot) -> Vec2 {
+    let collider = current_player_hurt_rect(p);
+    Vec2::new(
+        collider.x + collider.width * 0.5,
+        collider.y + collider.height * 0.5,
+    )
+}
+
+/// `Level.InsideCamera(Vector2 position)` (`Level.cs`) against the snapshot's
+/// `Level.Camera.Position` (top-left of the 320x180 view).
+fn seeker_inside_camera(p: &PlayerSnapshot, point: Vec2) -> bool {
+    let cam = p.camera;
+    point.x >= cam.x && point.x < cam.x + 320.0 && point.y >= cam.y && point.y < cam.y + 180.0
+}
+
+/// Inclusive segment/rect intersection standing in for `Scene.CollideCheck<Solid>(from,to)`
+/// (`Monocle/Collide.cs` line checks).
+fn seeker_segment_intersects_rect(from: Vec2, to: Vec2, rect: Rect) -> bool {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    let edges = [
+        (-dx, from.x - rect.x),
+        (dx, rect.x + rect.width - from.x),
+        (-dy, from.y - rect.y),
+        (dy, rect.y + rect.height - from.y),
+    ];
+    for (p, q) in edges {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return false;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return false;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    t0 <= t1
+}
+
+fn seeker_line_hits_solid(map: &Map, from: Vec2, to: Vec2) -> bool {
+    if map
+        .solids
+        .iter()
+        .any(|solid| seeker_segment_intersects_rect(from, to, *solid))
+    {
+        return true;
+    }
+    for entity in &map.entities {
+        if entity.kind == EntityKind::SeekerBarrier || is_seeker_solid_kind(entity.kind) {
+            if seeker_segment_intersects_rect(from, to, entity.bounds) {
+                return true;
+            }
+        }
+    }
+    map.entities.iter().any(|entity| {
+        entity.kind == EntityKind::DreamBlock
+            && seeker_segment_intersects_rect(from, to, entity.bounds)
+    })
+}
+
+fn seeker_can_see_player(p: &PlayerSnapshot, map: &Map, s: &crate::SeekerSnapshot) -> bool {
+    if p.dead {
+        return false;
+    }
+    let center = s.position;
+    let player_center = seeker_player_center(p);
+    if s.state != 2
+        && !seeker_inside_camera(p, center)
+        && seeker_distance_squared(center, player_center) > 25600.0
+    {
+        return false;
+    }
+    // `(player.Center - base.Center).Perpendicular().SafeNormalize(2f)`
+    let delta = Vec2::new(player_center.x - center.x, player_center.y - center.y);
+    let perpendicular = Vec2::new(-delta.y, delta.x);
+    let vector = seeker_safe_normalize_len(perpendicular, 2.0);
+    let a = Vec2::new(center.x + vector.x, center.y + vector.y);
+    let b = Vec2::new(player_center.x + vector.x, player_center.y + vector.y);
+    if !seeker_line_hits_solid(map, a, b) {
+        let a = Vec2::new(center.x - vector.x, center.y - vector.y);
+        let b = Vec2::new(player_center.x - vector.x, player_center.y - vector.y);
+        return !seeker_line_hits_solid(map, a, b);
+    }
+    false
+}
+
+/// `Level.Pathfinder.Find(ref path, base.Center, FollowTarget)` (`Pathfinder.cs:50-220`).
+fn seeker_pathfind(map: &Map, path: &mut Vec<Vec2>, from: Vec2, to: Vec2) -> bool {
+    let bounds = map.bounds;
+    let num_x = (bounds.x as i32) / 8;
+    let num_y = (bounds.y as i32) / 8;
+    let width = (bounds.width as i32) / 8;
+    let height = (bounds.height as i32) / 8;
+    if width <= 0 || height <= 0 || width > 200 || height > 200 {
+        return false;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let index = |x: i32, y: i32| (y as usize) * w + (x as usize);
+    let mut solid = vec![false; w * h];
+    let mut cost = vec![i32::MAX; w * h];
+    let mut parent: Vec<Option<(i32, i32)>> = vec![None; w * h];
+    // `level.SolidsData[i + offset.X, j + offset.Y] != '0'` is this room's
+    // tile text (`map.tile_grid`), already relative to the room bounds.
+    for j in 0..h {
+        for i in 0..w {
+            let occupied = map
+                .tile_grid
+                .get(j)
+                .and_then(|row| row.as_bytes().get(i))
+                .is_some_and(|c| *c != b'0' && *c != b' ');
+            if occupied {
+                solid[j * w + i] = true;
+            }
+        }
+    }
+    // `foreach (Entity entity in level.Tracker.GetEntities<Solid>())` when
+    // `entity.Collidable && entity.Collider is Hitbox`.
+    for entity in &map.entities {
+        let counts = entity.kind == EntityKind::SeekerBarrier || is_seeker_solid_kind(entity.kind);
+        if !counts {
+            continue;
+        }
+        let k0 = (entity.bounds.x / 8.0).floor() as i32;
+        let k1 = (entity.bounds.right() / 8.0).ceil() as i32;
+        let l0 = (entity.bounds.y / 8.0).floor() as i32;
+        let l1 = (entity.bounds.bottom() / 8.0).ceil() as i32;
+        for k in k0..k1 {
+            for l in l0..l1 {
+                let x = k - num_x;
+                let y = l - num_y;
+                if x >= 0 && y >= 0 && x < width && y < height {
+                    solid[index(x, y)] = true;
+                }
+            }
+        }
+    }
+    let point_x = (from.x / 8.0).floor() as i32 - num_x;
+    let point_y = (from.y / 8.0).floor() as i32 - num_y;
+    let point2_x = (to.x / 8.0).floor() as i32 - num_x;
+    let point2_y = (to.y / 8.0).floor() as i32 - num_y;
+    if point_x < 0
+        || point_y < 0
+        || point_x >= width
+        || point_y >= height
+        || point2_x < 0
+        || point2_y < 0
+        || point2_x >= width
+        || point2_y >= height
+    {
+        return false;
+    }
+    if solid[index(point_x, point_y)] || solid[index(point2_x, point2_y)] {
+        return false;
+    }
+    let directions: [(i32, i32); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)];
+    let mut active: Vec<(i32, i32)> = Vec::new();
+    active.push((point_x, point_y));
+    cost[index(point_x, point_y)] = 0;
+    let mut found = false;
+    while !active.is_empty() && !found {
+        let value = active.pop().unwrap();
+        for (dx, dy) in directions {
+            let point4 = (value.0 + dx, value.1 + dy);
+            let mut num9: i32 = 1;
+            if point4.0 < 0
+                || point4.1 < 0
+                || point4.0 >= width
+                || point4.1 >= height
+                || solid[index(point4.0, point4.1)]
+            {
+                continue;
+            }
+            for (nx, ny) in directions {
+                let point5 = (point4.0 + nx, point4.1 + ny);
+                if point5.0 >= 0
+                    && point5.1 >= 0
+                    && point5.0 < width
+                    && point5.1 < height
+                    && solid[index(point5.0, point5.1)]
+                {
+                    num9 = 7;
+                    break;
+                }
+            }
+            if let Some(parent_of_value) = parent[index(value.0, value.1)] {
+                if point4.0 != parent_of_value.0 && point4.1 != parent_of_value.1 {
+                    num9 += 4;
+                }
+            }
+            let value_cost = cost[index(value.0, value.1)];
+            if dy != 0 {
+                num9 += (value_cost as f32 * 0.5f32) as i32;
+            }
+            let num10 = value_cost + num9;
+            if cost[index(point4.0, point4.1)] > num10 {
+                cost[index(point4.0, point4.1)] = num10;
+                parent[index(point4.0, point4.1)] = Some(value);
+                // `active.BinarySearch(point4, comparer)`; `comparer.Compare(a,b) =
+                // map[b].Cost - map[a].Cost` (`Pathfinder.cs:20-34`).
+                let point4_cost = num10;
+                let mut lo: i32 = 0;
+                let mut hi: i32 = active.len() as i32 - 1;
+                let mut found_at: Option<i32> = None;
+                while lo <= hi {
+                    let mid = (lo + hi) >> 1;
+                    let mid_point = active[mid as usize];
+                    let c = point4_cost - cost[index(mid_point.0, mid_point.1)];
+                    if c == 0 {
+                        found_at = Some(mid);
+                        break;
+                    }
+                    if c < 0 {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                // `List<T>.BinarySearch` returns the index when found, else the
+                // bitwise complement of the insertion index. `Find` then turns a
+                // negative result back into the insertion index with `~num11`.
+                let insertion = match found_at {
+                    Some(found) => found,
+                    None => lo,
+                };
+                active.insert(insertion as usize, point4);
+                if point4 == (point2_x, point2_y) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !found {
+        return false;
+    }
+    path.clear();
+    let mut point6 = (point2_x, point2_y);
+    let mut num12 = 0;
+    while point6 != (point_x, point_y) && num12 < 1000 {
+        num12 += 1;
+        path.push(Vec2::new(
+            ((point6.0 as f32 + 0.5f32) * 8.0f32) + bounds.x,
+            ((point6.1 as f32 + 0.5f32) * 8.0f32) + bounds.y,
+        ));
+        let Some(parent_point) = parent[index(point6.0, point6.1)] else {
+            return false;
+        };
+        point6 = parent_point;
+    }
+    if num12 >= 1000 {
+        return false;
+    }
+    // Remove collinear middle points (Pathfinder.cs:194-205), then Reverse.
+    let mut num13: usize = 1;
+    while num13 + 1 < path.len() {
+        if path.len() <= 2 {
+            break;
+        }
+        let a = path[num13 - 1];
+        let b = path[num13];
+        let c = path[num13 + 1];
+        if (b.x == a.x && b.x == c.x) || (b.y == a.y && b.y == c.y) {
+            path.remove(num13);
+            if num13 > 0 {
+                num13 -= 1;
+            }
+        }
+        num13 += 1;
+    }
+    path.reverse();
+    true
+}
+
+fn seeker_random_next(s: &mut crate::SeekerSnapshot, max_value: i32) -> i32 {
+    let mut rng = if s.random_seed_array.len() == 56 {
+        crate::legacy_random::LegacyRandom::from_parts(
+            s.random_seed_array.clone(),
+            s.random_inext,
+            s.random_inextp,
+        )
+    } else {
+        crate::legacy_random::LegacyRandom::new(0)
+    };
+    let value = rng.next_max(max_value);
+    let (array, inext, inextp) = rng.export();
+    s.random_seed_array = array;
+    s.random_inext = inext;
+    s.random_inextp = inextp;
+    value
+}
+
+/// `Seeker.GetSpeedMagnitude` (`Seeker.cs:734-748`).
+fn seeker_get_speed_magnitude(s: &crate::SeekerSnapshot, p: &PlayerSnapshot, base_magnitude: f32) -> f32 {
+    if !p.dead {
+        if seeker_distance_squared(s.position, seeker_player_center(p)) > 12544.0 {
+            return base_magnitude * 3.0;
+        }
+        return base_magnitude * 1.5;
+    }
+    base_magnitude
+}
+
+/// `Seeker.GetPathSpeed` (`Seeker.cs:720-732`).
+fn seeker_get_path_speed(s: &mut crate::SeekerSnapshot, magnitude: f32) -> Vec2 {
+    loop {
+        if s.path_index < 0 || s.path_index as usize >= s.path.len() {
+            return Vec2::default();
+        }
+        let point = s.path[s.path_index as usize];
+        if seeker_distance_squared(s.position, point) < 36.0 {
+            s.path_index += 1;
+            continue;
+        }
+        return seeker_safe_normalize_len(
+            Vec2::new(point.x - s.position.x, point.y - s.position.y),
+            magnitude,
+        );
+    }
+}
+
+fn seeker_sine_step(counter: &mut f32, value: &mut f32, frequency: f32, dt: f32) {
+    // `SineWave.Update`: `Counter += (float)Math.PI * 2f * Frequency * Rate * dt`.
+    let step = (std::f64::consts::PI as f32) * 2.0f32 * frequency * 1.0f32 * dt;
+    *counter += step;
+    // `SineWave.Counter` setter: `(value + (float)Math.PI * 8f) % ((float)Math.PI * 8f)`.
+    let pi8 = (std::f64::consts::PI as f32) * 8.0f32;
+    *counter = (*counter + pi8) % pi8;
+    *value = (*counter as f64).sin() as f32;
+}
+
+fn seeker_has_coroutine(state: u8) -> bool {
+    !matches!(state, 1)
+}
+
+/// `StateMachine.State = value` (`Monocle/StateMachine.cs:38-80`) for the Seeker.
+fn seeker_set_state(
+    s: &mut crate::SeekerSnapshot,
+    to: u8,
+    p: &mut PlayerSnapshot,
+    map: &Map,
+    patrol_points: &[Vec2],
+) {
+    if s.locked || s.state == to {
+        return;
+    }
+    let previous = s.state;
+    s.state = to;
+    // ends[previous]
+    match previous {
+        5 => {
+            // SkiddingEnd: spriteFacing = facing (visual only).
+            s.sprite_facing = s.facing;
+        }
+        6 => {
+            // RegenerateEnd: Collidable = true.
+            s.collidable = true;
+        }
+        _ => {}
+    }
+    // begins[to]
+    match to {
+        1 => {
+            // PatrolBegin (`Seeker.cs:750-755`): State.State = ChoosePatrolTarget();
+            // patrolWaitTimer = 0f.
+            let chosen = seeker_choose_patrol_target(s, p, map, patrol_points);
+            s.patrol_wait_timer = 0.0;
+            if chosen != s.state {
+                seeker_set_state(s, chosen, p, map, patrol_points);
+            }
+        }
+        2 => {
+            // SpottedBegin (`Seeker.cs:841-850`).
+            s.spotted_lose_player_timer = 0.6;
+            s.spotted_turn_delay = 1.0;
+            let dx = p.pos.x - s.position.x;
+            if dx != 0.0 {
+                s.facing = if dx > 0.0 { 1 } else { -1 };
+            }
+        }
+        3 => {
+            // AttackBegin (`Seeker.cs:913-919`).
+            s.attack_wind_up = true;
+            s.attack_speed = -60.0;
+            let target = seeker_follow_target(s);
+            s.speed = seeker_safe_normalize_len(
+                Vec2::new(target.x - s.position.x, target.y - s.position.y),
+                -60.0,
+            );
+        }
+        5 => {
+            // SkiddingBegin (`Seeker.cs:973-978`).
+            s.strong_skid = false;
+            s.facing = -s.facing;
+        }
+        6 => {
+            // RegenerateBegin (`Seeker.cs:993-1003`).
+            s.collidable = false;
+            s.locked = true;
+        }
+        _ => {}
+    }
+    // StateMachine.State setter tail.
+    let current = s.state;
+    s.coroutine_phase = 0;
+    s.state_timer = 0.0;
+    s.coroutine_active = seeker_has_coroutine(current);
+}
+
+/// `Seeker.ChoosePatrolTarget` (`Seeker.cs:789-838`).
+fn seeker_choose_patrol_target(
+    s: &mut crate::SeekerSnapshot,
+    p: &PlayerSnapshot,
+    map: &Map,
+    patrol_points: &[Vec2],
+) -> u8 {
+    if p.dead {
+        return 0;
+    }
+    let player_center = seeker_player_center(p);
+    let mut choices: [(Vec2, f32); 3] = [(Vec2::default(), 0.0); 3];
+    let mut num: i32 = 0;
+    for &point in patrol_points {
+        if seeker_distance_squared(s.position, point) < 576.0 {
+            continue;
+        }
+        let num2 = seeker_distance_squared(point, player_center);
+        for k in 0..3 {
+            if num2 < choices[k].1 || choices[k].1 <= 0.0 {
+                num += 1;
+                for num3 in (1..=2).rev() {
+                    if num3 > k {
+                        choices[num3] = choices[num3 - 1];
+                    }
+                }
+                choices[k] = (point, num2);
+                break;
+            }
+        }
+    }
+    if num <= 0 {
+        return 0;
+    }
+    let pick = seeker_random_next(s, std::cmp::min(3, num));
+    s.last_spotted_at = choices[pick as usize].0;
+    s.last_path_to = s.last_spotted_at;
+    s.path_index = 0;
+    let target = seeker_follow_target(s);
+    s.last_path_found = seeker_pathfind(map, &mut s.path, s.position, target);
+    1
+}
+
+fn seeker_idle_update(s: &mut crate::SeekerSnapshot, p: &PlayerSnapshot, dt: f32) -> u8 {
+    if s.can_see_player {
+        return 2;
+    }
+    let mut vector = Vec2::default();
+    let target = seeker_follow_target(s);
+    if s.spotted && seeker_distance_squared(s.position, target) > 64.0 {
+        let speed_magnitude = seeker_get_speed_magnitude(s, p, 50.0);
+        vector = if !s.last_path_found {
+            seeker_safe_normalize_len(
+                Vec2::new(target.x - s.position.x, target.y - s.position.y),
+                speed_magnitude,
+            )
+        } else {
+            seeker_get_path_speed(s, speed_magnitude)
+        };
+    }
+    if vector == Vec2::default() {
+        vector.x = s.idle_sine_x_value * 6.0;
+        vector.y = s.idle_sine_y_value * 6.0;
+    }
+    s.speed = approach_vector(s.speed, vector, 200.0 * dt);
+    if seeker_length_squared(s.speed) > 400.0 && s.speed.x != 0.0 {
+        s.facing = if s.speed.x > 0.0 { 1 } else { -1 };
+    }
+    0
+}
+
+fn seeker_patrol_update(
+    s: &mut crate::SeekerSnapshot,
+    p: &PlayerSnapshot,
+    map: &Map,
+    patrol_points: &[Vec2],
+    dt: f32,
+) -> u8 {
+    if s.can_see_player {
+        return 2;
+    }
+    if s.patrol_wait_timer > 0.0 {
+        s.patrol_wait_timer -= dt;
+        if s.patrol_wait_timer <= 0.0 {
+            return seeker_choose_patrol_target(s, p, map, patrol_points);
+        }
+    } else if seeker_distance_squared(s.position, s.last_spotted_at) < 144.0 {
+        s.patrol_wait_timer = 0.4;
+    }
+    let speed_magnitude = seeker_get_speed_magnitude(s, p, 25.0);
+    let target_point = seeker_follow_target(s);
+    let target = if !s.last_path_found {
+        seeker_safe_normalize_len(
+            Vec2::new(target_point.x - s.position.x, target_point.y - s.position.y),
+            speed_magnitude,
+        )
+    } else {
+        seeker_get_path_speed(s, speed_magnitude)
+    };
+    s.speed = approach_vector(s.speed, target, 600.0 * dt);
+    if seeker_length_squared(s.speed) > 100.0 && s.speed.x != 0.0 {
+        s.facing = if s.speed.x > 0.0 { 1 } else { -1 };
+    }
+    1
+}
+
+fn seeker_spotted_update(
+    s: &mut crate::SeekerSnapshot,
+    p: &PlayerSnapshot,
+    map: &Map,
+    dt: f32,
+) -> Option<u8> {
+    if !s.can_see_player {
+        s.spotted_lose_player_timer -= dt;
+        if s.spotted_lose_player_timer < 0.0 {
+            return Some(0);
+        }
+    } else {
+        s.spotted_lose_player_timer = 0.6;
+    }
+    let speed_magnitude = seeker_get_speed_magnitude(s, p, 60.0);
+    let target_point = seeker_follow_target(s);
+    let mut vector = if !s.last_path_found {
+        seeker_safe_normalize_len(
+            Vec2::new(target_point.x - s.position.x, target_point.y - s.position.y),
+            speed_magnitude,
+        )
+    } else {
+        seeker_get_path_speed(s, speed_magnitude)
+    };
+    let target = seeker_follow_target(s);
+    if seeker_distance_squared(s.position, target) < 2500.0 && s.position.y < target.y {
+        let mut num = angle(vector);
+        if s.position.y < target.y - 2.0 {
+            num = seeker_angle_lerp(num, std::f32::consts::FRAC_PI_2, 0.5);
+        } else if s.position.y > target.y + 2.0 {
+            num = seeker_angle_lerp(num, -std::f32::consts::FRAC_PI_2, 0.5);
+        }
+        vector = seeker_angle_to_vector(num, 60.0);
+        let dir = math_sign(s.position.x - s.last_spotted_at.x);
+        let vector2 = Vec2::new(dir * 48.0, 0.0);
+        if (s.position.x - s.last_spotted_at.x).abs() < 36.0
+            && !seeker_solid_at(
+                map,
+                seeker_physics_rect(Vec2::new(s.position.x + vector2.x, s.position.y + vector2.y)),
+            )
+            && !seeker_solid_at(
+                map,
+                seeker_physics_rect(Vec2::new(
+                    s.last_spotted_at.x + vector2.x,
+                    s.last_spotted_at.y + vector2.y,
+                )),
+            )
+        {
+            vector.x = dir * 60.0;
+        }
+    }
+    s.speed = approach_vector(s.speed, vector, 600.0 * dt);
+    s.spotted_turn_delay -= dt;
+    if s.spotted_turn_delay <= 0.0 && s.speed.x != 0.0 {
+        s.facing = if s.speed.x > 0.0 { 1 } else { -1 };
+    }
+    Some(2)
+}
+
+fn seeker_can_attack(s: &crate::SeekerSnapshot, map: &Map) -> bool {
+    if (s.position.y - s.last_spotted_at.y).abs() > 24.0 {
+        return false;
+    }
+    if (s.position.x - s.last_spotted_at.x).abs() < 16.0 {
+        return false;
+    }
+    let target = seeker_follow_target(s);
+    let value = seeker_safe_normalize(Vec2::new(
+        target.x - s.position.x,
+        target.y - s.position.y,
+    ));
+    if dot(Vec2::new(0.0, -1.0), value) > 0.5 || dot(Vec2::new(0.0, 1.0), value) > 0.5 {
+        return false;
+    }
+    let dir = math_sign(s.last_spotted_at.x - s.position.x);
+    let probe = Vec2::new(s.position.x + dir * 24.0, s.position.y);
+    if seeker_solid_at(map, seeker_physics_rect(probe)) {
+        return false;
+    }
+    true
+}
+
+fn seeker_attack_update(s: &mut crate::SeekerSnapshot, dt: f32) -> u8 {
+    if !s.attack_wind_up {
+        let target = seeker_follow_target(s);
+        let vector = seeker_safe_normalize(Vec2::new(
+            target.x - s.position.x,
+            target.y - s.position.y,
+        ));
+        if dot(seeker_safe_normalize(s.speed), vector) < 0.4 {
+            return 5;
+        }
+        s.attack_speed = approach(s.attack_speed, 260.0, 300.0 * dt);
+        let rotated = rotate_towards(s.speed, angle(vector), 0.610865235 * dt);
+        s.speed = seeker_safe_normalize_len(rotated, s.attack_speed);
+    }
+    3
+}
+
+fn seeker_skidding_update(s: &mut crate::SeekerSnapshot, dt: f32) -> Option<u8> {
+    let accel = if s.strong_skid { 400.0 } else { 200.0 };
+    s.speed = approach_vector(s.speed, Vec2::default(), accel * dt);
+    if seeker_length_squared(s.speed) < 400.0 {
+        if s.can_see_player {
+            return Some(2);
+        }
+        return Some(0);
+    }
+    Some(5)
+}
+
+fn seeker_state_machine_update(
+    s: &mut crate::SeekerSnapshot,
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    patrol_points: &[Vec2],
+    dt: f32,
+) {
+    let next: Option<u8> = match s.state {
+        0 => Some(seeker_idle_update(s, p, dt)),
+        1 => Some(seeker_patrol_update(s, p, map, patrol_points, dt)),
+        2 => seeker_spotted_update(s, p, map, dt),
+        3 => Some(seeker_attack_update(s, dt)),
+        4 => {
+            s.speed = approach_vector(s.speed, Vec2::default(), 150.0 * dt);
+            Some(4)
+        }
+        5 => seeker_skidding_update(s, dt),
+        6 => {
+            s.speed.x = approach(s.speed.x, 0.0, 150.0 * dt);
+            s.speed = approach_vector(s.speed, Vec2::default(), 150.0 * dt);
+            Some(6)
+        }
+        _ => None,
+    };
+    if let Some(next_state) = next {
+        if next_state != s.state {
+            // `StateMachine.Update` assigns `State = updates[state]()` and then
+            // falls straight into `currentCoroutine.Update()`, which resets the
+            // Replace()'s `ended` flag and runs the new coroutine's first
+            // MoveNext in this same frame.
+            seeker_set_state(s, next_state, p, map, patrol_points);
+        }
+    }
+    if s.coroutine_active {
+        if s.state_timer > 0.0 {
+            s.state_timer -= dt;
+        } else {
+            seeker_coroutine_step(s, p, map, patrol_points, dt);
+        }
+    }
+}
+
+fn seeker_coroutine_step(
+    s: &mut crate::SeekerSnapshot,
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    patrol_points: &[Vec2],
+    dt: f32,
+) {
+    match s.state {
+        // IdleCoroutine (`Seeker.cs:704-718`)
+        0 => match s.coroutine_phase {
+            0 => {
+                if patrol_points.is_empty() || !s.spotted {
+                    s.coroutine_active = false;
+                    return;
+                }
+                s.coroutine_phase = 1;
+                let target = seeker_follow_target(s);
+                if seeker_distance_squared(s.position, target) > 64.0 {
+                    s.state_timer = 0.0;
+                    return;
+                }
+                s.coroutine_phase = 2;
+                s.state_timer = 0.3;
+            }
+            1 => {
+                let target = seeker_follow_target(s);
+                if seeker_distance_squared(s.position, target) > 64.0 {
+                    s.state_timer = 0.0;
+                    return;
+                }
+                s.coroutine_phase = 2;
+                s.state_timer = 0.3;
+            }
+            _ => {
+                seeker_set_state(s, 1, p, map, patrol_points);
+            }
+        },
+        // SpottedCoroutine (`Seeker.cs:884-891`)
+        2 => match s.coroutine_phase {
+            0 => {
+                s.coroutine_phase = 1;
+                s.state_timer = 0.2;
+            }
+            _ => {
+                if !seeker_can_attack(s, map) {
+                    s.state_timer = 0.0;
+                    return;
+                }
+                seeker_set_state(s, 3, p, map, patrol_points);
+            }
+        },
+        // AttackCoroutine (`Seeker.cs:946-954`)
+        3 => match s.coroutine_phase {
+            0 => {
+                s.coroutine_phase = 1;
+                s.state_timer = 0.3;
+            }
+            _ => {
+                s.attack_wind_up = false;
+                s.attack_speed = 180.0;
+                let target = seeker_follow_target(s);
+                s.speed = seeker_safe_normalize_len(
+                    Vec2::new(target.x - s.position.x, target.y - s.position.y),
+                    180.0,
+                );
+                if s.speed.x != 0.0 {
+                    let facing = if s.speed.x > 0.0 { 1 } else { -1 };
+                    s.facing = facing;
+                    s.sprite_facing = facing;
+                }
+                s.coroutine_active = false;
+            }
+        },
+        // StunnedCoroutine (`Seeker.cs:967-971`)
+        4 => match s.coroutine_phase {
+            0 => {
+                s.coroutine_phase = 1;
+                s.state_timer = 0.8;
+            }
+            _ => {
+                seeker_set_state(s, 0, p, map, patrol_points);
+            }
+        },
+        // SkiddingCoroutine (`Seeker.cs:989-992`)
+        5 => match s.coroutine_phase {
+            0 => {
+                s.coroutine_phase = 1;
+                s.state_timer = 0.08;
+            }
+            _ => {
+                s.strong_skid = true;
+                s.coroutine_active = false;
+            }
+        },
+        // RegenerateCoroutine (`Seeker.cs:1011-1060`)
+        6 => match s.coroutine_phase {
+            0 => {
+                s.coroutine_phase = 1;
+                s.state_timer = 1.0;
+            }
+            1 => {
+                s.coroutine_phase = 2;
+                s.state_timer = 0.2;
+            }
+            2 => {
+                s.coroutine_phase = 3;
+                s.state_timer = 0.5;
+            }
+            3 => {
+                s.coroutine_phase = 4;
+                s.state_timer = 0.15;
+            }
+            _ => {
+                // `base.Collider = pushRadius;` (`Seeker.cs:1028`) - a Circle(40)
+                // at Position. `CollideFirst<Player>()` uses the player's own
+                // collider (not the hurtbox: the PlayerCollider pass is not running).
+                if !p.dead {
+                    let player_rect = current_player_rect(p, p.pos.x, p.pos.y);
+                    let player_center = Vec2::new(
+                        player_rect.x + player_rect.width * 0.5,
+                        player_rect.y + player_rect.height * 0.5,
+                    );
+                    if circle_rect_intersects(s.position, 40.0, player_rect)
+                        && !seeker_line_hits_solid(map, s.position, player_center)
+                    {
+                        explode_launch(p, InputState::default(), s.position, true, false);
+                    }
+                }
+                // `TempleCrackedBlock` loop (`Seeker.cs:1037-1043`): the push
+                // radius circle overlaps the block's collider -> Break.
+                let broken: Vec<usize> = map
+                    .entities
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, entity)| {
+                        (entity.kind == EntityKind::TempleCrackedBlock
+                            && circle_rect_intersects(s.position, 40.0, entity.bounds))
+                        .then_some(index)
+                    })
+                    .collect();
+                for index in broken {
+                    park_entity(&mut map.entities[index]);
+                }
+                s.locked = false;
+                seeker_set_state(s, 7, p, map, patrol_points);
+            }
+        },
+        // ReturnedCoroutine (`Seeker.cs:1062-1066`)
+        _ => match s.coroutine_phase {
+            0 => {
+                s.coroutine_phase = 1;
+                s.state_timer = 0.3;
+            }
+            _ => {
+                seeker_set_state(s, 0, p, map, patrol_points);
+            }
+        },
+    }
+    let _ = dt;
+}
+
+/// `Seeker.OnCollideV` (`Seeker.cs:665-675`).
+fn seeker_on_collide_v(s: &mut crate::SeekerSnapshot) {
+    if s.state == 3 {
+        s.speed.y *= -0.6;
+    } else {
+        s.speed.y *= -0.2;
+    }
+}
+
+/// `Seeker.SlammedIntoWall` (`Seeker.cs:588-641`).
+fn seeker_slammed_into_wall(
+    s: &mut crate::SeekerSnapshot,
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    hit: SeekerHit,
+    patrol_points: &[Vec2],
+) {
+    let sign = math_sign(s.speed.x);
+    if let SeekerHit::DashSwitch(index) = hit {
+        // `(data.Hit as DashSwitch).OnDashCollide(null, Vector2.UnitX * Math.Sign(Speed.X))`
+        // -> `OnDashed` only presses on the switch's own pressDirection
+        // (`DashSwitch.cs:195-199`).
+        let direction = Vec2::new(sign, 0.0);
+        if map.entities[index].direction == direction {
+            dash_switch_press(p, map, index);
+        }
+    }
+    // `base.Collider = breakWallsHitbox;` -> `CollideCheck(entity, Position +
+    // Vector2.UnitX * Math.Sign(Speed.X))` -> `entity.Break(base.Center)`.
+    let at = Vec2::new(s.position.x + sign, s.position.y);
+    let break_rect = seeker_break_walls_rect(at);
+    let broken: Vec<usize> = map
+        .entities
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entity)| {
+            (entity.kind == EntityKind::TempleCrackedBlock && entity.bounds.intersects(break_rect))
+                .then_some(index)
+        })
+        .collect();
+    for index in broken {
+        park_entity(&mut map.entities[index]);
+    }
+    s.speed.x = math_sign(s.speed.x) * -100.0;
+    s.speed.y *= 0.4;
+    seeker_set_state(s, 4, p, map, patrol_points);
+}
+
+/// `Seeker.MoveVExact` (no collision callback) used by the diagonal wall-slam
+/// allowance in `OnCollideH` (`Seeker.cs:643-656`). Returns true when blocked
+/// (like `Actor.MoveVExact`'s bool), leaving the partial move in place.
+fn seeker_move_v_exact_blocked(s: &mut crate::SeekerSnapshot, map: &Map, amount: i32) -> bool {
+    let sign = amount.signum();
+    let mut remaining = amount;
+    while remaining != 0 {
+        let next = Vec2::new(s.position.x, s.position.y + sign as f32);
+        if seeker_solid_at(map, seeker_physics_rect(next)) {
+            s.remainder.y = 0.0;
+            return true;
+        }
+        s.position.y += sign as f32;
+        remaining -= sign;
+    }
+    false
+}
+
+/// `Seeker.OnCollideH` (`Seeker.cs:643-663`).
+fn seeker_on_collide_h(
+    s: &mut crate::SeekerSnapshot,
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    hit: SeekerHit,
+    patrol_points: &[Vec2],
+) {
+    if s.state == 3 && hit != SeekerHit::None {
+        let num = math_sign(s.speed.x);
+        let probe = |position: Vec2| seeker_solid_at(map, seeker_physics_rect(position));
+        let up_free = !probe(Vec2::new(s.position.x + num, s.position.y + 4.0));
+        if up_free && !seeker_move_v_exact_blocked(s, map, 4) {
+            return;
+        }
+        let down_free = !probe(Vec2::new(s.position.x + num, s.position.y - 4.0));
+        if down_free && !seeker_move_v_exact_blocked(s, map, -4) {
+            return;
+        }
+    }
+    if matches!(s.state, 3 | 5) && s.speed.x.abs() >= 100.0 {
+        seeker_slammed_into_wall(s, p, map, hit, patrol_points);
+    } else {
+        s.speed.x *= -0.2;
+    }
+}
+
+/// `Seeker.Update`'s `MoveH(Speed.X * Engine.DeltaTime, onCollideH)`
+/// (`Seeker.cs:503`, `Actor.cs:182-195`).
+fn seeker_move_h(
+    s: &mut crate::SeekerSnapshot,
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    patrol_points: &[Vec2],
+    move_h: f32,
+) {
+    s.remainder.x += move_h;
+    let pixels = s.remainder.x.round_ties_even() as i32;
+    if pixels == 0 {
+        return;
+    }
+    s.remainder.x -= pixels as f32;
+    let sign = pixels.signum();
+    let mut remaining = pixels;
+    while remaining != 0 {
+        let next = Vec2::new(s.position.x + sign as f32, s.position.y);
+        let hit = seeker_solid_hit(map, seeker_physics_rect(next));
+        if hit != SeekerHit::None {
+            s.remainder.x = 0.0;
+            seeker_on_collide_h(s, p, map, hit, patrol_points);
+            return;
+        }
+        s.position.x += sign as f32;
+        remaining -= sign;
+    }
+}
+
+/// `Seeker.Update`'s `MoveV(Speed.Y * Engine.DeltaTime, onCollideV)`
+/// (`Seeker.cs:504`).
+fn seeker_move_v(
+    s: &mut crate::SeekerSnapshot,
+    map: &Map,
+    move_v: f32,
+) {
+    s.remainder.y += move_v;
+    let pixels = s.remainder.y.round_ties_even() as i32;
+    if pixels == 0 {
+        return;
+    }
+    s.remainder.y -= pixels as f32;
+    let sign = pixels.signum();
+    let mut remaining = pixels;
+    while remaining != 0 {
+        let next = Vec2::new(s.position.x, s.position.y + sign as f32);
+        if seeker_solid_at(map, seeker_physics_rect(next)) {
+            s.remainder.y = 0.0;
+            seeker_on_collide_v(s);
+            return;
+        }
+        s.position.y += sign as f32;
+        remaining -= sign;
+    }
+}
+
+/// One entity's whole `Seeker.Update` (`Seeker.cs:470-586`).
+fn seeker_update_instance(
+    s: &mut crate::SeekerSnapshot,
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    patrol_points: &[Vec2],
+    dt: f32,
+) {
+    // `foreach (SeekerBarrier ...) entity.Collidable = true;` (:477-480) is
+    // implicit: `seeker_solid_hit` always counts barriers.
+    if s.state == 6 {
+        s.can_see_player = false;
+    } else {
+        s.can_see_player = seeker_can_see_player(p, map, s);
+        if s.can_see_player {
+            s.spotted = true;
+            s.last_spotted_at = seeker_player_center(p);
+        }
+    }
+    if s.last_path_to != s.last_spotted_at {
+        s.last_path_to = s.last_spotted_at;
+        s.path_index = 0;
+        let target = seeker_follow_target(s);
+        let mut path = std::mem::take(&mut s.path);
+        s.last_path_found = seeker_pathfind(map, &mut path, s.position, target);
+        s.path = path;
+    }
+    // `base.Update()`: StateMachine.Update runs before the SineWave components
+    // (`Seeker.cs:281-296`).
+    seeker_state_machine_update(s, p, map, patrol_points, dt);
+    seeker_sine_step(&mut s.idle_sine_x_counter, &mut s.idle_sine_x_value, 0.5, dt);
+    seeker_sine_step(&mut s.idle_sine_y_counter, &mut s.idle_sine_y_value, 0.7, dt);
+    let dx = s.speed.x * dt;
+    let dy = s.speed.y * dt;
+    seeker_move_h(s, p, map, patrol_points, dx);
+    seeker_move_v(s, map, dy);
+    // Level bounds clamps (`Seeker.cs:508-534`).
+    let bounds = map.bounds;
+    if s.position.x - 3.0 < bounds.x && s.speed.x < 0.0 {
+        s.position.x = bounds.x + 3.0;
+        seeker_on_collide_h(s, p, map, SeekerHit::None, patrol_points);
+    } else if s.position.x + 3.0 > bounds.right() && s.speed.x > 0.0 {
+        s.position.x = bounds.right() - 3.0;
+        seeker_on_collide_h(s, p, map, SeekerHit::None, patrol_points);
+    }
+    if s.position.y - 3.0 < bounds.y - 8.0 && s.speed.y < 0.0 {
+        s.position.y = bounds.y - 8.0 + 3.0;
+        seeker_on_collide_v(s);
+    } else if s.position.y + 3.0 > bounds.bottom() && s.speed.y > 0.0 {
+        s.position.y = bounds.bottom() - 3.0;
+        seeker_on_collide_v(s);
+    }
+}
+
+fn advance_seekers(p: &mut PlayerSnapshot, map: &mut Map, _input: InputState) {
     let entity_indices: Vec<usize> = map
         .entities
         .iter()
@@ -6229,61 +7372,365 @@ fn advance_seekers(p: &mut PlayerSnapshot, map: &mut Map) {
         .filter_map(|(index, entity)| (entity.kind == EntityKind::Seeker).then_some(index))
         .collect();
     for (seeker_index, entity_index) in entity_indices.into_iter().enumerate() {
+        if seeker_index >= p.seekers.len() {
+            break;
+        }
+        let dt = p.frame_delta_time;
+        let patrol_points = map.entities[entity_index].nodes.clone();
         let mut seeker = p.seekers[seeker_index].clone();
-        if seeker.state == 4 {
-            seeker.speed = approach_vec(seeker.speed, Vec2::default(), 150.0 * DT);
-            if seeker.state_timer > 0.0 {
-                seeker.state_timer -= DT;
-            } else {
-                seeker.state = 0;
-                seeker.state_timer = 0.0;
-            }
-        }
-
-        move_seeker_axis(&mut seeker, map, true);
-        move_seeker_axis(&mut seeker, map, false);
-
-        if !p.dead {
-            let player = current_player_rect(p, p.pos.x, p.pos.y);
-            let attack = seeker_attack_rect(seeker.position);
-            if attack.intersects(player) {
-                if seeker.state == 4 {
-                    let player_center = seeker_player_center(p);
-                    point_bounce(p, seeker.position);
-                    seeker.speed = scale(
-                        normalize(Vec2::new(
-                            seeker.position.x - player_center.x,
-                            seeker.position.y - player_center.y,
-                        )),
-                        100.0,
-                    );
-                } else {
-                    p.dead = true;
-                    p.speed = Vec2::default();
-                    p.death_freeze_pending = true;
-                    p.respawn_frames = 95;
-                }
-            } else if seeker_bounce_rect(seeker.position, seeker.state, seeker.speed)
-                .intersects(player)
-            {
-                let player_center = seeker_player_center(p);
-                bounce(p, map, seeker.position.y - 3.0);
-                seeker.speed = scale(
-                    normalize(Vec2::new(
-                        seeker.position.x - player_center.x,
-                        seeker.position.y - player_center.y,
-                    )),
-                    200.0,
-                );
-                seeker.state = 6;
-                seeker.state_timer = 0.0;
-                p.freeze_timer = 0.15;
-            }
-        }
-
+        seeker_update_instance(&mut seeker, p, map, &patrol_points, dt);
         map.entities[entity_index].bounds =
             Rect::new(seeker.position.x - 6.0, seeker.position.y - 6.0, 12.0, 12.0);
         p.seekers[seeker_index] = seeker;
+    }
+}
+
+/// The `Seeker`'s two `PlayerCollider`s, run from `Player.Update`'s collider
+/// pass (`Player.cs:1898-1909`) with the player's hurtbox installed and the
+/// seeker still at its previous-frame position/collider state.
+fn seeker_player_colliders(p: &mut PlayerSnapshot, map: &Map, seeker_index: usize) {
+    if p.dead || p.state == PlayerState::CassetteFly {
+        return;
+    }
+    if seeker_index >= p.seekers.len() {
+        return;
+    }
+    if !p.seekers[seeker_index].collidable {
+        // `Collide.Check` refuses a non-collidable entity (`Collide.cs:15`).
+        return;
+    }
+    let hurt = current_player_hurt_rect(p);
+    // PlayerCollider(OnAttackPlayer, attackHitbox) was added first (`Seeker.cs:281`).
+    let attack = seeker_attack_rect(p.seekers[seeker_index].position);
+    if attack.intersects(hurt) {
+        seeker_on_attack_player(p, seeker_index);
+        if p.dead {
+            return;
+        }
+    }
+    let bounce_rect = {
+        let s = &p.seekers[seeker_index];
+        seeker_bounce_rect(s.position, s.state, s.speed)
+    };
+    if bounce_rect.intersects(hurt) {
+        // OnBouncePlayer (`Seeker.cs:382-398`): swap to attackHitbox, and if
+        // the attack hitbox also overlaps, treat it as an attack contact.
+        if attack.intersects(hurt) {
+            seeker_on_attack_player(p, seeker_index);
+            return;
+        }
+        // `player.Bounce(base.Top)` executes with base.Collider still set to
+        // attackHitbox (`:389-393`), so `base.Top == Position.Y - 2`.
+        let from_y = p.seekers[seeker_index].position.y - 2.0;
+        bounce_truncated(p, map, from_y);
+        // GotBouncedOn(player): `Celeste.Freeze(0.15f); Speed =
+        // (base.Center - entity.Center).SafeNormalize(200f); State.State = 6;`
+        // with base.Collider still attackHitbox, whose Center is Position + (0, 2).
+        if p.freeze_timer < 0.15 {
+            p.freeze_timer = 0.15;
+        }
+        let player_center = seeker_player_hurt_center(p);
+        let attacker_center = Vec2::new(
+            p.seekers[seeker_index].position.x,
+            p.seekers[seeker_index].position.y + 2.0,
+        );
+        let speed = seeker_safe_normalize_len(
+            Vec2::new(
+                attacker_center.x - player_center.x,
+                attacker_center.y - player_center.y,
+            ),
+            200.0,
+        );
+        p.seekers[seeker_index].speed = speed;
+        // PatrolMove work is independent: the state transition itself only
+        // needs the player position (not used by state 6).
+        let patrol_points: Vec<Vec2> = map
+            .entities
+            .iter()
+            .find(|entity| entity.kind == EntityKind::Seeker)
+            .map(|entity| entity.nodes.clone())
+            .unwrap_or_default();
+        let mut s = p.seekers[seeker_index].clone();
+        seeker_set_state(&mut s, 6, p, map, &patrol_points);
+        p.seekers[seeker_index] = s;
+    }
+}
+
+/// `Seeker.OnAttackPlayer` (`Seeker.cs:367-380`).
+fn seeker_on_attack_player(p: &mut PlayerSnapshot, seeker_index: usize) {
+    let position = p.seekers[seeker_index].position;
+    if p.seekers[seeker_index].state != 4 {
+        // `player.Die((player.Center - Position).SafeNormalize())`
+        p.dead = true;
+        p.speed = Vec2::default();
+        p.death_freeze_pending = true;
+        p.respawn_frames = 95;
+        return;
+    }
+    // Stunned: `player.PointBounce(base.Center); Speed = (base.Center -
+    // player.Center).SafeNormalize(100f);`
+    point_bounce(p, position);
+    let player_center = seeker_player_hurt_center(p);
+    p.seekers[seeker_index].speed = seeker_safe_normalize_len(
+        Vec2::new(position.x - player_center.x, position.y - player_center.y),
+        100.0,
+    );
+}
+
+/// `PlayerSeeker.Dash` (`PlayerSeeker.cs:301-334`).
+fn player_seeker_dash(s: &mut crate::PlayerSeekerSnapshot, dir: Vec2) {
+    let mut dash_direction = dir;
+    s.dash_timer = 0.3;
+    if dash_direction == Vec2::default() {
+        dash_direction.x = math_sign(s.facing as f32);
+    }
+    if dash_direction.x != 0.0 {
+        s.facing = if dash_direction.x > 0.0 { 1 } else { -1 };
+    }
+    s.dash_direction = dash_direction;
+    s.speed = scale(dash_direction, 400.0);
+}
+
+/// `Calc.EightWayNormal(this Vector2)` (`Monocle/Calc.cs:1082-1097`).
+fn eight_way_normal(vec: Vec2) -> Vec2 {
+    if vec == Vec2::default() {
+        return Vec2::default();
+    }
+    let pi = std::f64::consts::PI as f32;
+    let angle_now = angle(vec);
+    let snapped = ((angle_now + pi / 8.0) / (pi / 4.0)).floor() * (pi / 4.0);
+    let snapped_vec = seeker_angle_to_vector(snapped, 1.0);
+    let mut x = snapped_vec.x;
+    let mut y = snapped_vec.y;
+    if x.abs() < 0.5 {
+        x = 0.0;
+    } else if y.abs() < 0.5 {
+        y = 0.0;
+    }
+    Vec2::new(x, y)
+}
+
+fn player_seeker_rect(position: Vec2) -> Rect {
+    Rect::new(position.x - 5.0, position.y - 5.0, 10.0, 10.0)
+}
+
+/// `PlayerSeeker.OnCollide` (`PlayerSeeker.cs:263-299`).
+fn player_seeker_on_collide(
+    s: &mut crate::PlayerSeekerSnapshot,
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    horizontal: bool,
+    hit: SeekerHit,
+) {
+    if s.dash_timer <= 0.0 {
+        if horizontal {
+            s.speed.x = 0.0;
+        } else {
+            s.speed.y = 0.0;
+        }
+        return;
+    }
+    if horizontal {
+        s.speed.x *= -0.8;
+    } else {
+        s.speed.y *= -0.8;
+    }
+    if let SeekerHit::CrackedBlock(index) = hit {
+        if p.freeze_timer < 0.15 {
+            p.freeze_timer = 0.15;
+        }
+        park_entity(&mut map.entities[index]);
+    }
+}
+
+/// `PlayerSeeker.Update`'s `MoveH` / `MoveV` (`PlayerSeeker.cs:225-226`).
+fn player_seeker_move_axis(
+    s: &mut crate::PlayerSeekerSnapshot,
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    horizontal: bool,
+    amount: f32,
+) -> bool {
+    let remainder = if horizontal {
+        &mut s.remainder.x
+    } else {
+        &mut s.remainder.y
+    };
+    *remainder += amount;
+    let pixels = remaining_round(*remainder);
+    if pixels == 0 {
+        return false;
+    }
+    *remainder -= pixels as f32;
+    let sign = pixels.signum();
+    let mut remaining = pixels;
+    while remaining != 0 {
+        let next = Vec2::new(
+            s.position.x + if horizontal { sign as f32 } else { 0.0 },
+            s.position.y + if horizontal { 0.0 } else { sign as f32 },
+        );
+        let hit = seeker_solid_hit(map, player_seeker_rect(next));
+        if hit != SeekerHit::None {
+            if horizontal {
+                s.remainder.x = 0.0;
+            } else {
+                s.remainder.y = 0.0;
+            }
+            player_seeker_on_collide(s, p, map, horizontal, hit);
+            return true;
+        }
+        s.position = next;
+        remaining -= sign;
+    }
+    false
+}
+
+fn remaining_round(value: f32) -> i32 {
+    value.round_ties_even() as i32
+}
+
+/// `PlayerSeeker.IntroSequence` (`PlayerSeeker.cs:63-98`).
+fn player_seeker_intro_step(s: &mut crate::PlayerSeekerSnapshot) {
+    match s.intro_phase {
+        0 => {
+            // yield return null;
+            s.intro_phase = 1;
+            s.intro_timer = 0.0;
+        }
+        1 => {
+            s.intro_phase = 2;
+            s.intro_timer = 3.0;
+        }
+        2 => {
+            s.intro_phase = 3;
+            s.intro_timer = 2.0;
+        }
+        3 => {
+            s.intro_phase = 4;
+            s.intro_timer = 1.0;
+        }
+        4 => {
+            s.intro_phase = 5;
+            s.intro_timer = 1.0;
+        }
+        5 => {
+            // BreakOutParticles(); Audio; shaker; sprite.Play("hatch"); Rumble;
+            s.hatching = true;
+            s.hatch_frame = 0;
+            s.hatch_timer = 0.0;
+            s.enabled = true;
+            s.intro_phase = 6;
+            s.intro_timer = 0.8;
+        }
+        6 => {
+            s.intro_phase = 7;
+            s.intro_timer = 0.7;
+        }
+        _ => {
+            s.coroutine_active = false;
+        }
+    }
+}
+
+/// `PlayerSeeker.Update` (`PlayerSeeker.cs:115-261`).
+fn advance_player_seeker(p: &mut PlayerSnapshot, map: &mut Map, input: InputState) {
+    let Some(mut s) = p.player_seeker.clone() else {
+        return;
+    };
+    let dt = p.frame_delta_time;
+    // `base.Update()`: Sprite first, then the IntroSequence Coroutine component
+    // (added after the sprite at `PlayerSeeker.cs:44-59`).
+    if s.hatching {
+        s.hatch_timer += dt;
+        if s.hatch_timer >= 0.05 {
+            s.hatch_frame += 1;
+            s.hatch_timer -= 0.05;
+            if s.hatch_frame >= 28 {
+                // Anim hatch: 28 frames, delay 0.05, goto="idle".
+                s.hatching = false;
+            }
+        }
+    }
+    if s.coroutine_active {
+        if s.intro_timer > 0.0 {
+            s.intro_timer -= dt;
+        } else {
+            player_seeker_intro_step(&mut s);
+        }
+    }
+    if s.enabled && !s.hatching {
+        let aim = input.feather;
+        if s.dash_timer > 0.0 {
+            s.speed = approach_vector(s.speed, Vec2::default(), 800.0 * dt);
+            s.dash_timer -= dt;
+        } else {
+            let vector2 = seeker_safe_normalize(aim);
+            s.speed.x += vector2.x * 600.0 * dt;
+            s.speed.y += vector2.y * 600.0 * dt;
+            let mut num = length(s.speed);
+            if num > 120.0 {
+                num = approach(num, 120.0, dt * 700.0);
+                s.speed = seeker_safe_normalize_len(s.speed, num);
+            }
+            if vector2.y == 0.0 {
+                s.speed.y = approach(s.speed.y, 0.0, 400.0 * dt);
+            }
+            if vector2.x == 0.0 {
+                s.speed.x = approach(s.speed.x, 0.0, 400.0 * dt);
+            }
+            if input.dash_pressed {
+                player_seeker_dash(&mut s, eight_way_normal(aim));
+            }
+        }
+        let dx = s.speed.x * dt;
+        let dy = s.speed.y * dt;
+        player_seeker_move_axis(&mut s, p, map, true, dx);
+        player_seeker_move_axis(&mut s, p, map, false, dy);
+        let bounds = map.bounds;
+        s.position.x = s.position.x.clamp(bounds.x, bounds.right());
+        s.position.y = s.position.y.clamp(bounds.y, bounds.bottom());
+        if !p.dead {
+            let dist = length(Vec2::new(
+                s.position.x - p.pos.x,
+                s.position.y - p.pos.y,
+            ));
+            let player_center = seeker_player_center(p);
+            if dist < 50.0 && s.dash_timer <= 0.0 {
+                let dir = seeker_safe_normalize(Vec2::new(
+                    player_center.x - s.position.x,
+                    player_center.y - s.position.y,
+                ));
+                player_seeker_dash(&mut s, dir);
+            }
+            p.time_rate = clamped_map(dist, 60.0, 220.0, 0.5, 1.0);
+        } else {
+            p.time_rate = approach(p.time_rate, 1.0, 1.0 * dt);
+        }
+    }
+    p.player_seeker = Some(s);
+    if let Some(ps) = &p.player_seeker {
+    }
+}
+
+fn initialize_player_seeker(p: &mut PlayerSnapshot, map: &Map) {
+    let Some(entity) = map
+        .entities
+        .iter()
+        .find(|entity| entity.kind == EntityKind::PlayerSeeker)
+    else {
+        p.player_seeker = None;
+        return;
+    };
+    if p.player_seeker.is_none() {
+        p.player_seeker = Some(crate::PlayerSeekerSnapshot {
+            position: Vec2::new(
+                entity.bounds.x + entity.bounds.width * 0.5,
+                entity.bounds.y + entity.bounds.height * 0.5,
+            ),
+            facing: 1,
+            coroutine_active: true,
+            ..crate::PlayerSeekerSnapshot::default()
+        });
     }
 }
 
@@ -9245,11 +10692,32 @@ fn initialize_seekers(p: &mut PlayerSnapshot, map: &mut Map) {
     for (seeker_index, entity_index) in seeker_indices.into_iter().enumerate() {
         let entity = &mut map.entities[entity_index];
         if seeker_index == p.seekers.len() {
+            let center = Vec2::new(
+                entity.bounds.x + entity.bounds.width * 0.5,
+                entity.bounds.y + entity.bounds.height * 0.5,
+            );
+            // `Seeker.Added` (`Seeker.cs:247`): `random = new Random(LoadSeed)`.
+            // `Seeker.Awake` (`:252-264`): `SnapFacing(sign(player.X - X))`, or
+            // right when there is no player or the X coordinates are equal.
+            let rng = crate::legacy_random::LegacyRandom::new(map.load_seed);
+            let (random_seed_array, random_inext, random_inextp) = rng.export();
+            let facing = if p.pos.x > center.x {
+                1
+            } else if p.pos.x < center.x {
+                -1
+            } else {
+                1
+            };
             p.seekers.push(crate::SeekerSnapshot {
-                position: Vec2::new(
-                    entity.bounds.x + entity.bounds.width * 0.5,
-                    entity.bounds.y + entity.bounds.height * 0.5,
-                ),
+                position: center,
+                // `StateMachine.Added`: `State = 0` starts `IdleCoroutine`
+                // (`CurrentCoroutine.Replace` -> Active with a pending MoveNext).
+                coroutine_active: true,
+                facing,
+                sprite_facing: facing,
+                random_seed_array,
+                random_inext,
+                random_inextp,
                 ..crate::SeekerSnapshot::default()
             });
         }
@@ -11323,7 +12791,10 @@ fn advance_post_player_entities(
     advance_sandwich_lavas(p, map);
     advance_gliders(p, map);
     advance_clouds(p, map);
-    advance_seekers(p, map);
+    advance_seekers(p, map, input);
+    if p.player_before_bumpers {
+        advance_player_seeker(p, map, input);
+    }
     advance_puffers(p, map, input);
     advance_temple_gates(p, map);
     // CassetteBlockManager writes Activated after Player.Update. The block
@@ -11734,6 +13205,10 @@ fn step(
         // every depth-0 room entity (FireBall) updates before `Player.Update`
         // and its `PlayerCollider` pass sees this frame's orbit position.
         advance_fireballs(p);
+        // `PlayerSeeker` also has depth 0; a fresh `LoadLevel` adds the room
+        // entities before its new Player, so the statue's Update (and move)
+        // runs before `Player.Update`'s PlayerCollider pass in the `void` room.
+        advance_player_seeker(p, map, input);
     }
     let dash_events_called_before_state_change = p.dash_events_called;
     // `Monocle.Sprite.Update` runs in `Player`'s component list before
@@ -16463,6 +17938,7 @@ fn interact(
     let mut bumper_index = 0usize;
     let mut refill_index = 0usize;
     let mut core_toggle_index = 0usize;
+    let mut seeker_index = 0usize;
     for (entity_index, entity) in map.entities.iter().enumerate() {
         // `TempleBigEyeball` (`TempleBigEyeball.cs:9`) is not decoded into its
         // own EntityKind: the raw map rectangle is the 8x8 data position while
@@ -16533,11 +18009,13 @@ fn interact(
         } else {
             None
         };
-    // Seeker PlayerColliders run from the dynamic Seeker update after
-    // Player.Update, using its live StateMachine collider selection.
-    if entity.kind == EntityKind::Seeker {
-        continue;
-    }
+    let current_seeker = if entity.kind == EntityKind::Seeker {
+        let index = seeker_index;
+        seeker_index += 1;
+        Some(index)
+    } else {
+        None
+    };
     let current_cassette = if entity.kind == EntityKind::Cassette {
         let index = cassette_index;
         cassette_index += 1;
@@ -16588,6 +18066,11 @@ fn interact(
                 | EntityKind::Puffer
                 | EntityKind::Strawberry
                 | EntityKind::FireBarrier
+                // `Seeker.cs:281-282` and `PlayerSeeker.cs:54` register plain
+                // `PlayerCollider`s, so `Player.Update`'s collider pass tests
+                // them against the live hurtbox.
+                | EntityKind::Seeker
+                | EntityKind::PlayerSeeker
         ) {
             current_player_hurt_rect(p)
         } else {
@@ -16655,23 +18138,19 @@ fn interact(
                 );
                 Rect::new(center.x - 7.0, center.y - 7.0, 14.0, 12.0).intersects(player_box)
             }
-            EntityKind::AngryOshiro
-            | EntityKind::Seeker
-            | EntityKind::Snowball => {
+            // Seeker and PlayerSeeker contacts are resolved exactly in the
+            // callback match below (two PlayerColliders each, in source order).
+            EntityKind::Seeker | EntityKind::PlayerSeeker => true,
+            EntityKind::AngryOshiro | EntityKind::Snowball => {
                 let center = Vec2::new(
                     entity.bounds.x + entity.bounds.width * 0.5,
                     entity.bounds.y + entity.bounds.height * 0.5,
                 );
-                let bounce_height = if entity.kind == EntityKind::Seeker {
-                    4.0
-                } else {
-                    6.0
-                };
                 let bounce = Rect::new(
                     center.x - 8.0,
                     entity.bounds.y - 2.0,
                     16.0,
-                    bounce_height + 2.0,
+                    8.0,
                 );
                 bounce.intersects(player_box) || entity.bounds.intersects(player_box)
             }
@@ -17121,8 +18600,35 @@ fn interact(
                     p.bounce_reuse_timer = 0.1;
                 }
             }
+            EntityKind::Seeker => {
+                // `Seeker.cs:281-282`: PlayerCollider(OnAttackPlayer, attackHitbox)
+                // then PlayerCollider(OnBouncePlayer, bounceHitbox).
+                if let Some(index) = current_seeker {
+                    seeker_player_colliders(p, map, index);
+                }
+                if p.dead {
+                    return;
+                }
+            }
+            EntityKind::PlayerSeeker => {
+                // `PlayerSeeker.cs:54`: `new PlayerCollider(OnPlayer)` against the
+                // entity's own `Hitbox(10, 10, -5, -5)`. `OnPlayer` (`:101-111`)
+                // kills the player even through invincibility and sets
+                // `Engine.TimeRate = 0.25f`.
+                if !p.dead {
+                    if let Some(seeker) = p.player_seeker.clone() {
+                        if player_seeker_rect(seeker.position).intersects(current_player_hurt_rect(p)) {
+                            p.dead = true;
+                            p.speed = Vec2::default();
+                            p.death_freeze_pending = true;
+                            p.respawn_frames = 95;
+                            p.time_rate = 0.25;
+                            return;
+                        }
+                    }
+                }
+            }
             EntityKind::AngryOshiro
-            | EntityKind::Seeker
             | EntityKind::Snowball => {
                 let target = Vec2::new(
                     entity.bounds.x + entity.bounds.width * 0.5,
@@ -17131,7 +18637,6 @@ fn interact(
                 let player_bottom = current_player_rect(p, p.pos.x, p.pos.y).bottom();
                 let top_limit = match entity.kind {
                     EntityKind::AngryOshiro => entity.bounds.y + 6.0,
-                    EntityKind::Seeker => entity.bounds.y + 4.0,
                     EntityKind::Snowball => entity.bounds.y + 6.0,
                     _ => unreachable!(),
                 };
@@ -17146,7 +18651,6 @@ fn interact(
                     p.bounce_reuse_timer = 0.1;
                     p.freeze_timer = match entity.kind {
                         EntityKind::AngryOshiro => 0.2,
-                        EntityKind::Seeker => 0.15,
                         EntityKind::Snowball => 0.1,
                         _ => 0.0,
                     };
@@ -18181,6 +19685,7 @@ fn load_transition_room(
     initialize_gliders(p, map);
     initialize_clouds(p, map);
     initialize_seekers(p, map);
+    initialize_player_seeker(p, map);
     initialize_puffers(p, map);
     initialize_fireballs(p, map);
     initialize_temple_gates(p, map);
@@ -29173,20 +30678,30 @@ mod tests {
                 position: Vec2::new(100.0, 100.0),
                 speed: Vec2::new(120.0, 50.0),
                 state: 3,
+                // Hold the wind-up (`attackWindUp`, Seeker.cs:915): the attack
+                // update keeps the snapshot Speed until the coroutine flips it.
+                attack_wind_up: true,
                 ..crate::SeekerSnapshot::default()
             }],
             ..PlayerSnapshot::default()
         };
-        let trace = simulate_trace(p, &[InputState::default(); 2], &map, 2).unwrap();
+        let trace = simulate_trace(p, &[InputState::default(); 3], &map, 3).unwrap();
 
         assert_eq!(trace.states[1].seekers[0].state, 4);
         assert_eq!(trace.states[1].seekers[0].speed, Vec2::new(-100.0, 20.0));
-        assert_eq!(trace.states[1].seekers[0].state_timer, 0.8);
+        // `SlammedIntoWall` assigns State.State = 4 from inside `OnCollideH`,
+        // after StateMachine.Update already ran; the freshly replaced
+        // StunnedCoroutine's first MoveNext (which yields 0.8) therefore only
+        // runs on the next frame's StateMachine.Update.
+        assert_eq!(trace.states[1].seekers[0].state_timer, 0.0);
+        let after_first = approach_vec(Vec2::new(-100.0, 20.0), Vec2::default(), 150.0 * DT);
+        assert_eq!(trace.states[2].seekers[0].speed, after_first);
+        assert_eq!(trace.states[2].seekers[0].state_timer, 0.8);
         assert_eq!(
-            trace.states[2].seekers[0].speed,
-            approach_vec(Vec2::new(-100.0, 20.0), Vec2::default(), 150.0 * DT)
+            trace.states[3].seekers[0].speed,
+            approach_vec(after_first, Vec2::default(), 150.0 * DT)
         );
-        assert_eq!(trace.states[2].seekers[0].state_timer, 0.8 - DT);
+        assert_eq!(trace.states[3].seekers[0].state_timer, 0.8 - DT);
     }
 
     #[test]
@@ -29213,6 +30728,9 @@ mod tests {
                 speed: Vec2::new(-100.0, 20.0),
                 state: 4,
                 state_timer: 0.8,
+                // Parked inside StunnedCoroutine's `yield return 0.8f`.
+                coroutine_active: true,
+                coroutine_phase: 1,
                 ..crate::SeekerSnapshot::default()
             }],
             ..PlayerSnapshot::default()
@@ -29252,8 +30770,8 @@ mod tests {
             ..PlayerSnapshot::default()
         };
         initialize_seekers(&mut p, &mut map);
-        advance_seekers(&mut p, &mut map);
-
+        // The PlayerColliders are polled by Player.Update before Seeker.Update.
+        interact(&mut p, &map, InputState::default(), None, &mut [], &[], &mut []);
         assert!(!p.dead);
         assert_eq!(p.dashes, 1);
         assert_eq!(p.stamina, 110.0);
@@ -29267,7 +30785,23 @@ mod tests {
             p.speed
         );
         assert!((p.speed.y + 44.0).abs() < 0.000_01);
-        assert_eq!(p.seekers[0].speed, Vec2::new(100.0, 0.0));
+        // `Speed = (base.Center - player.Center).SafeNormalize(100f)`; the
+        // collider pass has the hurtbox installed, whose centre is (92, 99).
+        let recoil = Vec2::new(
+            (8.0_f32 / 65.0_f32.sqrt()) * 100.0,
+            (1.0_f32 / 65.0_f32.sqrt()) * 100.0,
+        );
+        assert!((p.seekers[0].speed.x - recoil.x).abs() < 0.000_1, "{:?}", p.seekers[0].speed);
+        assert!((p.seekers[0].speed.y - recoil.y).abs() < 0.000_1, "{:?}", p.seekers[0].speed);
+        assert_eq!(p.seekers[0].state, 4);
+
+        p.frame_delta_time = DT;
+        advance_seekers(&mut p, &mut map, InputState::default());
+        // StunnedUpdate: Speed = Calc.Approach(Speed, Zero, 150f * dt).
+        assert_eq!(
+            p.seekers[0].speed,
+            approach_vec(recoil, Vec2::default(), 150.0 * DT)
+        );
         assert_eq!(p.seekers[0].state, 4);
     }
 
@@ -29279,12 +30813,13 @@ mod tests {
             seekers: vec![crate::SeekerSnapshot {
                 position: Vec2::new(100.0, 100.0),
                 state: 3,
+                attack_wind_up: true,
                 ..crate::SeekerSnapshot::default()
             }],
             ..PlayerSnapshot::default()
         };
         initialize_seekers(&mut side, &mut side_map);
-        advance_seekers(&mut side, &mut side_map);
+        interact(&mut side, &side_map, InputState::default(), None, &mut [], &[], &mut []);
         assert!(side.dead);
 
         let mut top_map = bounce_actor_map(EntityKind::Seeker);
@@ -29296,12 +30831,18 @@ mod tests {
             seekers: vec![crate::SeekerSnapshot {
                 position: Vec2::new(100.0, 102.0),
                 state: 3,
+                attack_wind_up: true,
                 ..crate::SeekerSnapshot::default()
             }],
             ..PlayerSnapshot::default()
         };
         initialize_seekers(&mut top, &mut top_map);
-        advance_seekers(&mut top, &mut top_map);
+        interact(&mut top, &top_map, InputState::default(), None, &mut [], &[], &mut []);
+        // `OnBouncePlayer` calls `player.Bounce(base.Top)` while Collider is
+        // still `attackHitbox` whose Top is Position.Y - 2 (`Seeker.cs:382-398`).
+        assert_eq!(top.pos, Vec2::new(100.0, 100.0));
+        top.frame_delta_time = DT;
+        advance_seekers(&mut top, &mut top_map, InputState::default());
         assert!(!top.dead);
         assert_eq!(top.state, PlayerState::Normal);
         assert_eq!(top.speed, Vec2::new(50.0, BOUNCE_SPEED));
@@ -29309,6 +30850,10 @@ mod tests {
         assert_eq!(top.stamina, 110.0);
         assert_eq!(top.freeze_timer, 0.15);
         assert_eq!(top.seekers[0].state, 6);
+        // `GotBouncedOn`: Speed = (base.Center - player.Center).SafeNormalize(200f)
+        // with base.Center = Position + attackHitbox centre offset (0, 2).
+        assert_eq!(top.seekers[0].speed.y, 200.0 - 150.0 * DT);
+        assert_eq!(top.seekers[0].state_timer, 1.0);
     }
 
     fn temple_gate_map(obstacle_height: f32) -> Map {

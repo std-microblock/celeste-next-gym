@@ -88,6 +88,33 @@ impl LegacyRandom {
     pub(crate) fn next_float_max(&mut self, max: f32) -> f32 {
         self.next_double() as f32 * max
     }
+
+    /// `System.Random.Next(int maxValue)` on the .NET Framework reference source:
+    /// `(int)(Sample() * (double)maxValue)`.
+    pub(crate) fn next_max(&mut self, max_value: i32) -> i32 {
+        if max_value < 0 {
+            return 0;
+        }
+        (self.next_double() * max_value as f64) as i32
+    }
+
+    /// Serialisable state for the one game entity whose generator lives in a
+    /// snapshot (`Seeker.random`, `Seeker.cs:247`: `new Random(LoadSeed)`).
+    pub(crate) fn export(&self) -> (Vec<i32>, i32, i32) {
+        (self.seed_array.to_vec(), self.inext, self.inextp)
+    }
+
+    pub(crate) fn from_parts(seed_array: Vec<i32>, inext: i32, inextp: i32) -> Self {
+        let mut state = [0i32; 56];
+        for (slot, value) in state.iter_mut().zip(seed_array.iter()) {
+            *slot = *value;
+        }
+        Self {
+            seed_array: state,
+            inext,
+            inextp,
+        }
+    }
 }
 
 /// `LevelData.LoadSeed` (`LevelData.cs:99-111`): the sum of the level name's char codes, where

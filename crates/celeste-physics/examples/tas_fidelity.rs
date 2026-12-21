@@ -702,6 +702,7 @@ fn unrestored_fields() -> Vec<(&'static str, &'static str)> {
             "gliders",
             "clouds",
             "seekers",
+            "player_seeker",
             "temple_gates",
             "refills",
             "falling_blocks",
@@ -1975,6 +1976,15 @@ fn replay(
     if transition_entry && !stalled[0] {
         bumper_updates_before_anchor = bumper_updates_before_anchor.saturating_sub(1);
     }
+    // A row 0 that is a post-load snapshot of a room whose first following row
+    // is still stalled (the MirrorTemple `void` room: `LoadLevel` at the end of
+    // its trigger frame, then a frozen `Level.Update` for seventeen rows) did
+    // not run any entity `Update`; row 0's timer witness only looks live
+    // because the fresh Player's field was reset.
+    let mut seeker_updates_before_anchor = bumper_updates_before_anchor;
+    if !stalled[0] && stalled.len() > 1 && stalled[1] {
+        seeker_updates_before_anchor = seeker_updates_before_anchor.saturating_sub(1);
+    }
     let anchor_frame_dt = anchor_delta * snapshot.time_rate;
     let mut simulator = match Simulator::new(snapshot, map) {
         Ok(simulator) => simulator,
@@ -2111,6 +2121,9 @@ fn replay(
     // non-frozen) frames as `Bumper.Update`; its `percent`/`speedMult`/
     // `broken` state is not exported by the trace.
     simulator.prime_fireballs(bumper_updates_before_anchor);
+    // `Seeker` (`Depth -200`) and `PlayerSeeker` (depth 0) run on the same live
+    // frames as the Bumpers; their state is not exported either.
+    simulator.prime_seekers(seeker_updates_before_anchor, anchor_frame_dt);
 
     let mut exact_prefix = 0u64;
     let mut replayed = 0u64;

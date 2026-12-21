@@ -240,6 +240,16 @@ pub enum EntityKind {
     /// `direction` is unused and the constructor's `skippable` rides `single_use`
     /// (`data.Bool("waiting")`, `:80-84`), the only per-kind bool the decoder leaves free.
     FlingBird,
+    /// Vanilla `Celeste.SeekerBarrier : Solid` (`SeekerBarrier.cs:53`): the
+    /// Mirror Temple light wall. Its `Collidable` is only true while a
+    /// `Seeker`/`PlayerSeeker` is inside its own `Update` (`Seeker.cs:477-494`,
+    /// `PlayerSeeker.cs:115-261`), so it never blocks the Player; the seeker
+    /// collision helpers special-case it.
+    SeekerBarrier,
+    /// Vanilla `Celeste.PlayerSeeker : Actor` (`PlayerSeeker.cs:9`), the
+    /// Mirror Temple `void` room's statue/chaser. Its
+    /// `Hitbox(10, 10, -5, -5)` is centred on the entity position.
+    PlayerSeeker,
     Unknown,
 }
 
@@ -1476,7 +1486,9 @@ pub(crate) fn encode_celeste_rooms(
                 | EntityKind::SummitGem
                 | EntityKind::Unknown
                 | EntityKind::FireBarrier
-                | EntityKind::TempleCrackedBlock => None,
+                | EntityKind::TempleCrackedBlock
+                | EntityKind::SeekerBarrier
+                | EntityKind::PlayerSeeker => None,
             };
             if let Some(encoded) = encoded {
                 entities.push(encoded);
@@ -1899,6 +1911,8 @@ fn map_from_binary_inner(
                 // `eyebomb` rooms is in Farewell, and none of the maps carry the literal `puffer`.
                 "oshiroBoss" => EntityKind::AngryOshiro,
                 "seeker" => EntityKind::Seeker,
+                "seekerBarrier" => EntityKind::SeekerBarrier,
+                "playerSeeker" => EntityKind::PlayerSeeker,
                 "snowball" => EntityKind::Snowball,
                 "killbox" => EntityKind::Killbox,
                 // Fragile clouds are the same `Cloud : JumpThru` class with `fragile = true`
@@ -2064,6 +2078,21 @@ fn map_from_binary_inner(
                             raw_width,
                             raw_height,
                         ),
+                        Vec2::default(),
+                    ),
+                    // `SeekerBarrier(EntityData data, Vector2 offset) : this(
+                    // data.Position + offset, data.Width, data.Height)`
+                    // (`SeekerBarrier.cs:38-41`): the raw map rectangle is the
+                    // `Solid`'s collider.
+                    "seekerBarrier" => (
+                        Rect::new(ex, ey, raw_width, raw_height),
+                        Vec2::default(),
+                    ),
+                    // `PlayerSeeker(EntityData data, Vector2 offset) : base(
+                    // data.Position + offset)` (`PlayerSeeker.cs:40-42`) with
+                    // `Collider = new Hitbox(10f, 10f, -5f, -5f)` (`:51`).
+                    "playerSeeker" => (
+                        Rect::new(ex - 5.0, ey - 5.0, 10.0, 10.0),
                         Vec2::default(),
                     ),
                     "cloud" => {
