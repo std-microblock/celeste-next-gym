@@ -314,6 +314,7 @@ impl Simulator {
         initialize_lookouts(&mut snapshot, &runtime_map);
         position_moving_solids(&mut runtime_map, snapshot.moving_solid_time);
         sync_all_platform_static_movers(&snapshot, &mut runtime_map, &static_mover_attachments);
+        ascend_manager_resume_anchor(&mut snapshot, &runtime_map);
         Ok(Self {
             snapshot,
             runtime_map,
@@ -783,6 +784,16 @@ impl Simulator {
     /// frame; repeat it for each skipped row.
     pub fn skip_engine_frame(&mut self) {
         self.snapshot.freeze_timer = self.snapshot.freeze_timer.max(DT);
+        // A frame where `Player.Update` was skipped by a cutscene (`Level.FrozenOrPaused`,
+        // `CutsceneEntity.Running` while a `Textbox` is open) still runs the scene entities
+        // that update during a cutscene. `AscendManager.Routine` is one: on the Summit A-side
+        // rooms its wait ticks through the 36-frame `CS07_Ascend` window (trace rows
+        // 111392..111427 of `7-Summit|0|b-09|110556` are stalled, yet the ascent loop still
+        // starts 118 frames after the takeover). Celeste.Freeze frames skip Scene.Update
+        // entirely, but no freeze-stalled row falls inside an ascent wait in the corpus.
+        if (1..=3).contains(&self.snapshot.ascend_phase) {
+            advance_ascend_manager(&mut self.snapshot, &self.runtime_map);
+        }
     }
 
     /// Emulate a `StateMachine.State = wanted` assignment made outside
@@ -1003,6 +1014,15 @@ impl Simulator {
     /// continuously simulated path.
     pub fn fork(&self) -> Self {
         self.clone()
+    }
+
+    /// Hand the recorded `Calc.Random.ShakeVector()` result of this engine frame to
+    /// the simulation (`AscendManager.Routine`, `AscendManager.cs:325`). The trace's
+    /// append-only `shake` key carries every draw of the frame in call order; the
+    /// caller passes the one belonging to the ascent loop, or `None` on traces that
+    /// predate the field.
+    pub fn set_ascend_shake(&mut self, shake: Option<Vec2>) {
+        self.snapshot.ascend_shake = shake;
     }
 
     pub fn step(&mut self, input: InputState) -> Result<&PlayerSnapshot, SimulationError> {
@@ -10294,7 +10314,7 @@ fn step(
     update_wall_speed_retention(p, map);
     update_climb_hop_wait(p, map);
     prepare_lookout_player(p);
-    ascend_manager_takeover(p, map);
+    advance_ascend_manager(p, map);
     // The Lookout and Booster are room entities which update before Player.
     // During DummyWalkToExact, its Booster PlayerCollider therefore observes
     // the preceding player position, unlike ordinary player-side callbacks.
@@ -10609,25 +10629,195 @@ fn refill_dash(p: &mut PlayerSnapshot) {
     }
 }
 
-/// `AscendManager.Routine` (`AscendManager.cs:249-273`), the Summit's ascent takeover: the entity
-/// waits while `player.Y > base.Y` and then runs `player.Speed = Vector2.Zero;
-/// player.StateMachine.State = 11; player.DummyGravity = false;` in its own update. Both are
-/// entities at depth 0, and the takeover lands one frame after the player's `Y` first equals the
-/// manager's: measured on `7-Summit|0|b-09|110556`, where the player's row `Y` reaches -4059 at row
-/// 111325 and the state flips at 111326. Running this before the state dispatch, with the
-/// frame-start position, reproduces that exactly; `index == 9`'s 1.6-second delay
-/// (`AscendManager.cs:257-260`) is not modelled, and no room in the corpus uses it.
-fn ascend_manager_takeover(p: &mut PlayerSnapshot, map: &Map) {
-    for entity in map
-        .entities
+/// The room's `Celeste.AscendManager` (`SummitBackgroundManager`, `AscendManager.cs:9`). Every
+/// Summit ascent room has exactly one; its `Position.Y` is the `base.Y` the wait loop tests.
+fn ascend_manager_entity(map: &Map) -> Option<&crate::Entity> {
+    map.entities
         .iter()
-        .filter(|entity| entity.kind == EntityKind::SummitBackgroundManager)
-    {
-        if p.pos.y <= entity.bounds.y {
+        .find(|entity| entity.kind == EntityKind::SummitBackgroundManager)
+}
+
+/// Number of engine frames from the takeover frame (the frame whose `Routine` MoveNext does
+/// `player.StateMachine.State = 11`) to the first ascent-loop frame (the one that assigns
+/// `player.Position = Lerp(...) + ShakeVector()`), measured from the v7/v8 traces of all 24
+/// Summit segments and derived from the coroutine waits:
+///
+/// * plain room: `yield return FadeTo(1f, 0.8f)` = 48 frames, `yield return 0.5f` = 30 wait
+///   frames + 1 MoveNext, `yield return 0.25f` = 15 + 1 -> 96;
+/// * `cutscene` non-empty (`shielded`): the `yield return 0.25f` before `CS07_Ascend` plus the
+///   37 frames the cutscene kept `Running` (its dialogue is auto-advanced; `SpinCharacters`
+///   leaves the player at the frozen spot in this window) -> 118;
+/// * `intro_launch` (`single_use`, `a-00-intro`): `yield return 2.3f` = 138 + 1, then
+///   `yield return 0.25f` = 15 + 1 -> 155.
+///
+/// `index == 9`'s extra 1.6 s (`AscendManager.cs:257-260`) and a `Dark` manager's 2 s fade are
+/// not present in the 202 corpus.
+fn ascend_timing_frames(entity: &crate::Entity) -> u16 {
+    if entity.single_use {
+        155
+    } else if entity.shielded {
+        118
+    } else {
+        96
+    }
+}
+
+/// A segment anchored after the transition has already entered the take-over (`a-00-intro`'s
+/// anchor row is the frame *after* the takeover frame): rebuild the wait phase from the exported
+/// snapshot. `state == Dummy && !DummyGravity` with the player at or above the manager is the
+/// same condition the `Routine` wait loop tests, and the anchor row is one coroutine tick in.
+fn ascend_manager_resume_anchor(p: &mut PlayerSnapshot, map: &Map) {
+    if p.state != PlayerState::Dummy || p.dummy_gravity || p.ascend_phase != 0 {
+        return;
+    }
+    let Some(entity) = ascend_manager_entity(map) else {
+        return;
+    };
+    if p.pos.y > entity.bounds.y {
+        return;
+    }
+    p.ascend_phase = 1;
+    p.ascend_from = p.pos;
+    p.ascend_remaining = ascend_timing_frames(entity).saturating_sub(1);
+    p.ascend_step = 0;
+}
+
+/// `Ease.CubeInOut` (`Ease.cs:21,27,100-104`) for the first ascent loop.
+fn ascend_cube_in_out(t: f32) -> f32 {
+    bumper_tween_ease(t)
+}
+
+/// `Ease.SineIn` (`Ease.cs:11`): `(float)(0f - (float)Math.Cos((float)Math.PI / 2f * t) + 1f)`.
+fn ascend_sine_in(t: f32) -> f32 {
+    let argument = (std::f32::consts::FRAC_PI_2 * t) as f64;
+    1.0 - (argument.cos() as f32)
+}
+
+/// `for (float p2 = 0f; p2 < 1f; p2 += Engine.DeltaTime / divisor)` at iteration `step`:
+/// the accumulated float value of `p2` (the increment is added after the body).
+fn ascend_p2(dt: f32, step: u16, divisor: f32) -> f32 {
+    let increment = dt / divisor;
+    let mut p2 = 0.0f32;
+    for _ in 0..step {
+        p2 += increment;
+    }
+    p2
+}
+
+/// First ascent loop (`AscendManager.cs:322-328`):
+/// `player.Position = Vector2.Lerp(from2, from2 + new Vector2(0f, 60f), Ease.CubeInOut(p2)) + ShakeVector();`
+fn ascend_apply_loop1(p: &mut PlayerSnapshot, step: u16) {
+    let dt = p.frame_delta_time;
+    let p2 = ascend_p2(dt, step, 1.0);
+    let amount = ascend_cube_in_out(p2);
+    let from = p.ascend_from;
+    let target = Vec2::new(from.x, from.y + 60.0);
+    let mut pos = Vec2::new(
+        from.x + (target.x - from.x) * amount,
+        from.y + (target.y - from.y) * amount,
+    );
+    if let Some(shake) = p.ascend_shake.take() {
+        pos.x += shake.x;
+        pos.y += shake.y;
+    }
+    p.pos = pos;
+}
+
+/// Second ascent loop (`AscendManager.cs:331-350`):
+/// `player.Position = Vector2.Lerp(from2, from2 + new Vector2(0f, -160f), Ease.SineIn(p2));`
+fn ascend_apply_loop2(p: &mut PlayerSnapshot, step: u16) {
+    let dt = p.frame_delta_time;
+    let p2 = ascend_p2(dt, step, 0.5);
+    let amount = ascend_sine_in(p2);
+    let from = p.ascend_from;
+    let target = Vec2::new(from.x, from.y - 160.0);
+    p.pos = Vec2::new(
+        from.x + (target.x - from.x) * amount,
+        from.y + (target.y - from.y) * amount,
+    );
+    p.ascend_shake = None;
+}
+
+/// The frame after the second loop's last iteration (`AscendManager.cs:351-358`):
+/// `level.CanRetry = true; outTheTop = true; player.Y = level.Bounds.Top;
+/// player.SummitLaunch(player.X); player.DummyGravity = true; player.DummyAutoAnimate = true;`
+/// (`SummitLaunch` = `StateMachine.State = 10` -> `SummitLaunchBegin`: `Speed = -UnitY * 240f`).
+fn ascend_finish(p: &mut PlayerSnapshot, map: &Map) {
+    p.ascend_phase = 4;
+    let top = p.current_room_bounds.unwrap_or(map.bounds).y;
+    let target_x = p.pos.x;
+    p.ascend_shake = None;
+    p.previous_state = p.state;
+    p.state = PlayerState::SummitLaunch;
+    p.summit_launch_target_x = target_x;
+    p.wall_boost_timer = 0.0;
+    p.speed = Vec2::new(0.0, -240.0);
+    p.summit_launch_particle_timer = 0.4;
+    p.pos.y = top;
+    p.dummy_gravity = true;
+    p.dummy_moving = false;
+    p.dummy_friction = true;
+    p.dummy_maxspeed = true;
+}
+
+/// `AscendManager.Routine` (`AscendManager.cs:249-363`), the Summit's ascent takeover and flight.
+/// The manager is a depth-8900 entity, so its coroutine runs *before* `Player.Update` each frame:
+/// the takeover frame sets `Speed = Vector2.Zero; State = 11; DummyGravity = false;
+/// DummyAutoAnimate = false`, and a loop frame overwrites `player.Position` before `Player.Update`
+/// (state 11, speed zero) runs its no-op tail. Modelled phases: idle -> 1 wait -> 2 first loop
+/// (60 frames) -> 3 second loop (30 frames) -> 4 finished (`SummitLaunch`).
+fn advance_ascend_manager(p: &mut PlayerSnapshot, map: &Map) {
+    let Some(entity) = ascend_manager_entity(map) else {
+        return;
+    };
+    match p.ascend_phase {
+        0 => {
+            // `while (player == null || player.Y > base.Y) { ... yield return null; }`
+            if p.pos.y > entity.bounds.y {
+                return;
+            }
             p.speed = Vec2::default();
             p.state = PlayerState::Dummy;
             p.dummy_gravity = false;
+            p.dummy_moving = false;
+            p.ascend_phase = 1;
+            p.ascend_remaining = ascend_timing_frames(entity);
+            p.ascend_from = p.pos;
+            p.ascend_step = 0;
         }
+        1 => {
+            if p.ascend_remaining > 0 {
+                p.ascend_remaining -= 1;
+            }
+            if p.ascend_remaining == 0 {
+                p.ascend_phase = 2;
+                p.ascend_step = 0;
+                p.ascend_from = p.pos;
+                ascend_apply_loop1(p, 0);
+            }
+        }
+        2 => {
+            let next = p.ascend_step + 1;
+            if next < 60 {
+                p.ascend_step = next;
+                ascend_apply_loop1(p, next);
+            } else {
+                p.ascend_phase = 3;
+                p.ascend_step = 0;
+                p.ascend_from = p.pos;
+                ascend_apply_loop2(p, 0);
+            }
+        }
+        3 => {
+            let next = p.ascend_step + 1;
+            if next < 30 {
+                p.ascend_step = next;
+                ascend_apply_loop2(p, next);
+            } else {
+                ascend_finish(p, map);
+            }
+        }
+        _ => {}
     }
 }
 

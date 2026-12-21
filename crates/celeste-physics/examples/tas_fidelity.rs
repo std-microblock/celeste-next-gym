@@ -265,6 +265,10 @@ struct Record {
     /// element's `space` attribute, so this is the only source.
     #[serde(rename = "inSpace")]
     in_space: Option<bool>,
+    /// Every `Calc.Random.ShakeVector()` result drawn during this engine frame, in call
+    /// order (v8 traces, append-only `shake` key). `AscendManager.Routine`'s ascent loop
+    /// adds it to the player's Position; the process-wide Random is time-seeded.
+    shake: Option<Vec<[f64; 2]>>,
 }
 
 #[derive(Clone)]
@@ -305,6 +309,8 @@ struct Frame {
     /// `Level.InSpace` at the end of this engine frame (`Level.cs:449`, set once from
     /// `LevelData.Space` at load). Restored into `PlayerSnapshot::in_space`.
     in_space: Option<bool>,
+    /// `shake` tail key: the frame's `Calc.Random.ShakeVector()` draws in call order.
+    shake: Option<Vec<[f64; 2]>>,
     /// `Session.Deaths` / `Session.Time`, carried so the gate can notice that a
     /// chapter session restarted between two segments of the same chapter.
     deaths: Option<i64>,
@@ -2200,6 +2206,16 @@ fn replay(
             simulator.set_do_not_load(ids);
         }
         let input = frame.input.to_input_state(bits_of(delta));
+        // The exporter's `shake` tail key: the `Calc.Random.ShakeVector()` draws of this
+        // engine frame. `AscendManager.Routine`'s ascent loop is the only physics reader
+        // and runs after every other shake caller of the frame, so the last draw is its.
+        simulator.set_ascend_shake(
+            frame
+                .shake
+                .as_ref()
+                .and_then(|shakes| shakes.last())
+                .map(|s| Vec2::new(s[0] as f32, s[1] as f32)),
+        );
         simulator.set_wind_after_player(frame_wind_order[index]);
         if frame_wind_order[index] {
             // With the controller after Player.Update, the post-frame `windTarget` is
@@ -3216,6 +3232,7 @@ fn run() -> Result<(), String> {
             }
             .and_then(core_mode_from_int),
             in_space: record.in_space,
+            shake: record.shake,
             deaths: record.deaths,
             level_time: record.level_time,
         });

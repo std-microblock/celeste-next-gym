@@ -1295,7 +1295,15 @@ pub(crate) fn encode_celeste_rooms(
                     [
                         ("id", BinaryValue::Int(id)),
                         ("index", BinaryValue::Int(entity.direction.x as i32)),
-                        ("intro_launch", BinaryValue::Bool(false)),
+                        ("intro_launch", BinaryValue::Bool(entity.single_use)),
+                        (
+                            "cutscene",
+                            BinaryValue::String(if entity.shielded {
+                                format!("CH7_Ascend_{}", entity.direction.x as i32)
+                            } else {
+                                String::new()
+                            }),
+                        ),
                         ("originX", BinaryValue::Int(8)),
                         ("originY", BinaryValue::Int(8)),
                         ("x", BinaryValue::Int(x)),
@@ -2397,7 +2405,15 @@ fn map_from_binary_inner(
                     // when its map entity has `attachToSolid` (`:160-167`).
                     // No other reader of `shielded` sees a spinner.
                     || (kind == EntityKind::CrystalStaticSpinner
-                        && attr_bool(el, "attachToSolid", false)),
+                        && attr_bool(el, "attachToSolid", false))
+                    // `AscendManager` takes the `CS07_Ascend` arm of `Routine`
+                    // (`AscendManager.cs:302-312`) iff `data.Attr("cutscene")` is
+                    // non-empty; that arm's wait is 22 frames longer than the
+                    // plain `yield return 0.5f` (measured on all four Summit
+                    // A-side ascent rooms). Only non-emptiness is physical, so
+                    // it rides the otherwise-unused `shielded` slot.
+                    || (kind == EntityKind::SummitBackgroundManager
+                        && attr_text(el, "cutscene").is_some_and(|s| !s.is_empty())),
                 single_use: match kind {
                     EntityKind::RisingLava => attr_bool(el, "intro", false),
                     EntityKind::Refill => attr_bool(el, "oneUse", false),
@@ -2410,6 +2426,11 @@ fn map_from_binary_inner(
                     // `Cloud(EntityData data, Vector2 offset)` forwards `data.Bool("fragile")`
                     // (`Cloud.cs:48-50`); a fragile cloud breaks instead of rebounding.
                     EntityKind::Cloud => attr_bool(el, "fragile", false),
+                    // `AscendManager(EntityData data, Vector2 offset)`
+                    // (`AscendManager.cs:228-233`) reads `data.Bool("intro_launch")`:
+                    // the intro takes the `FadeSnapTo(1f) ... yield return 2.3f`
+                    // arm instead of the `FadeTo` / `CS07_Ascend` one.
+                    EntityKind::SummitBackgroundManager => attr_bool(el, "intro_launch", false),
                     _ => attr_bool(el, "singleUse", false),
                 },
                 nodes: el

@@ -1065,6 +1065,24 @@ pub struct PlayerSnapshot {
     pub dummy_gravity: bool,
     pub dummy_friction: bool,
     pub dummy_maxspeed: bool,
+    /// `AscendManager.Routine` (`AscendManager.cs:249-363`) phase of the room's
+    /// `SummitBackgroundManager`: 0 = idle, 1 = post-takeover wait (fade / launch
+    /// delay / CS07), 2 = first ascent loop (`CubeInOut` lerp + `ShakeVector`),
+    /// 3 = second ascent loop (`SineIn` lerp), 4 = finished, player handed to
+    /// `Player.SummitLaunch` / the room transition.
+    pub ascend_phase: u8,
+    /// Engine frames left until the first ascent-loop frame (phase 1 only).
+    pub ascend_remaining: u16,
+    /// Loop iteration index inside phase 2 (0..60) / phase 3 (0..30).
+    pub ascend_step: u16,
+    /// `from2` captured when the active loop began (`AscendManager.cs:322`, `:331`).
+    pub ascend_from: Vec2,
+    /// The `Calc.Random.ShakeVector()` result the game drew on this engine frame,
+    /// exported by the trace as the append-only `shake` key. The ascent loop adds
+    /// it to `Position` every frame (`AscendManager.cs:325`); the process-wide
+    /// `Calc.Random` is time-seeded, so without the recorded value the offset is
+    /// not recoverable. `None` on traces that predate the field.
+    pub ascend_shake: Option<Vec2>,
     pub temple_fall_landed: bool,
     pub temple_fall_wait_frames: u8,
     pub reflection_fall_phase: u8,
@@ -1275,6 +1293,11 @@ impl Default for PlayerSnapshot {
             dummy_gravity: true,
             dummy_friction: true,
             dummy_maxspeed: true,
+            ascend_phase: 0,
+            ascend_remaining: 0,
+            ascend_step: 0,
+            ascend_from: Vec2::default(),
+            ascend_shake: None,
             temple_fall_landed: false,
             temple_fall_wait_frames: 0,
             reflection_fall_phase: 0,

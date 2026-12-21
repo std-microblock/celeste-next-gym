@@ -85,6 +85,12 @@ public static class TasFrameTrace {
     private static FieldInfo? windControllerField;
     private static FieldInfo? windTargetField;
     private static FieldInfo? windPatternField;
+    // Every `Calc.Random.ShakeVector()` result drawn during the engine update that is
+    // about to be written, in call order. `AscendManager.Routine`'s ascent loop adds
+    // it to the player's Position every frame (`AscendManager.cs:325`), and the
+    // process-wide Monocle Calc.Random is time-seeded, so a replay cannot reconstruct
+    // the offsets from the map load seed. Recorded here (append-only `shake` tail key).
+    private static readonly List<Vector2> frameShakes = new();
 
     // "TasFrameTrace"
     // "TasFrameTrace Path"
@@ -121,14 +127,25 @@ public static class TasFrameTrace {
     [Load]
     private static void Load() {
         On.Monocle.Engine.Update += EngineOnUpdate;
+        On.Monocle.Calc.ShakeVector += CalcOnShakeVector;
     }
 
     [Unload]
     private static void Unload() {
         On.Monocle.Engine.Update -= EngineOnUpdate;
+        On.Monocle.Calc.ShakeVector -= CalcOnShakeVector;
+    }
+
+    private static Vector2 CalcOnShakeVector(On.Monocle.Calc.orig_ShakeVector orig, Random random) {
+        Vector2 result = orig(random);
+        if (exporting) {
+            frameShakes.Add(result);
+        }
+        return result;
     }
 
     private static void EngineOnUpdate(On.Monocle.Engine.orig_Update orig, Engine self, GameTime gameTime) {
+        frameShakes.Clear();
         orig(self, gameTime);
 
         while (pending.Count > 0) {
@@ -146,6 +163,7 @@ public static class TasFrameTrace {
                 }
             }
         }
+        frameShakes.Clear();
     }
 
     /// <summary>
@@ -406,6 +424,24 @@ public static class TasFrameTrace {
         // 205, 12, 14) so the active hitbox is exported exactly, in world pixels.
         sb.Append(",\"collider\":");
         AppendCollider(player.Collider);
+
+        // Every `Calc.Random.ShakeVector()` drawn during this engine frame, in call
+        // order. The first consumer is `AscendManager`'s ascent loop. Append-only
+        // tail key (a v8 trace); older traces simply do not carry it.
+        if (frameShakes.Count > 0) {
+            sb.Append(",\"shake\":[");
+            for (int i = 0; i < frameShakes.Count; i++) {
+                if (i > 0) {
+                    sb.Append(',');
+                }
+                sb.Append('[');
+                AppendFloat(frameShakes[i].X);
+                sb.Append(',');
+                AppendFloat(frameShakes[i].Y);
+                sb.Append(']');
+            }
+            sb.Append(']');
+        }
     }
 
     /// <summary>
