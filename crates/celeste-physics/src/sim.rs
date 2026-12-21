@@ -8580,15 +8580,9 @@ fn player_on_squish(p: &mut PlayerSnapshot, env: &SolidCollisionEnv, pusher: Rec
         p.pos = was;
     }
 
-    // `Player.OnSquish` calls `TrySquishWiggle(data, 3, 5)`. The first pass
-    // checks around the current Position, the second around
-    // `data.TargetPosition`, with wiggleY = 5 (`Actor.cs` TrySquishWiggle).
-    // Crucially TrySquishWiggle re-enables `data.Pusher.Collidable = true`
-    // for both passes, so every candidate must also be checked against the
-    // moved pusher rectangle.
     for origin in [p.pos, target] {
         for x in 0..=3 {
-            for y in 0..=5 {
+            for y in 0..=3 {
                 if x == 0 && y == 0 {
                     continue;
                 }
@@ -8604,12 +8598,10 @@ fn player_on_squish(p: &mut PlayerSnapshot, env: &SolidCollisionEnv, pusher: Rec
                         if !env_solid_at(
                             env,
                             current_player_rect(p, candidate.x, candidate.y),
-                            Some(pusher),
+                            None,
                         ) {
                             p.pos = candidate;
-                            if ducked
-                                && !env_solid_at(env, player_rect(p.pos.x, p.pos.y), Some(pusher))
-                            {
+                            if ducked && !env_solid_at(env, player_rect(p.pos.x, p.pos.y), None) {
                                 p.ducking = false;
                             }
                             return;
@@ -9374,46 +9366,34 @@ fn advance_move_blocks(
                 // vertical block follows only a Player climbing its side.
                 // Treating a rider atop a vertical block as a steering player
                 // spends noSteerTimer and turns the block a frame early.
-                let mut target_angle = home_angle;
-                // `MoveBlock.Controller`: the whole steering block is gated on
-                // `canSteer` (`MoveBlock.cs:393-419`). `Entity.shielded` stores
-                // `!canSteer`.
-                if !map.entities[entity_index].shielded {
-                    let steering_player = if horizontal_source {
-                        player_on_top_of_solid(p, map.entities[entity_index].bounds)
-                    } else {
-                        player_climbing_solid(p, map.entities[entity_index].bounds)
-                    };
-                    if steering_player {
-                        if state.no_steer_timer > 0.0 {
-                            state.no_steer_timer -= p.frame_delta_time;
-                        }
-                        if state.no_steer_timer <= 0.0 {
-                            let steer = if horizontal_source {
-                                input.move_y
-                            } else {
-                                input.move_x
-                            };
-                            let sign = if source_direction.x < 0.0 || source_direction.y > 0.0 {
-                                -1.0
-                            } else {
-                                1.0
-                            };
-                            target_angle =
-                                home_angle + std::f32::consts::FRAC_PI_4 * sign * steer as f32;
-                        }
-                    } else {
-                        state.no_steer_timer = 0.2;
-                    }
-                }
-                // `targetSpeed = (fast ? 75f : 60f)` (`MoveBlock.cs:384`);
-                // `Entity.single_use` stores the map's `fast` flag.
-                let target_speed = if map.entities[entity_index].single_use {
-                    75.0
+                let steering_player = if horizontal_source {
+                    player_on_top_of_solid(p, map.entities[entity_index].bounds)
                 } else {
-                    60.0
+                    player_climbing_solid(p, map.entities[entity_index].bounds)
                 };
-                state.speed = approach(state.speed, target_speed, 300.0 * p.frame_delta_time);
+                let mut target_angle = home_angle;
+                if steering_player {
+                    if state.no_steer_timer > 0.0 {
+                        state.no_steer_timer -= p.frame_delta_time;
+                    }
+                    if state.no_steer_timer <= 0.0 {
+                        let steer = if horizontal_source {
+                            input.move_y
+                        } else {
+                            input.move_x
+                        };
+                        let sign = if source_direction.x < 0.0 || source_direction.y > 0.0 {
+                            -1.0
+                        } else {
+                            1.0
+                        };
+                        target_angle =
+                            home_angle + std::f32::consts::FRAC_PI_4 * sign * steer as f32;
+                    }
+                } else {
+                    state.no_steer_timer = 0.2;
+                }
+                state.speed = approach(state.speed, 60.0, 300.0 * p.frame_delta_time);
                 state.angle = approach(
                     state.angle,
                     target_angle,
@@ -12788,7 +12768,6 @@ fn advance_post_player_entities(
     input: InputState,
     attachments: &[Option<StaticMoverAttachment>],
     room: &mut RoomCoroutineState,
-    moving_dream_blocks_already_advanced: bool,
 ) {
     // Booster.BoostRoutine runs after Player.Update. It retains
     // BoostingPlayer throughout Dash/RedDash, then releases the player and
@@ -12844,14 +12823,6 @@ fn advance_post_player_entities(
     // LiftSpeed for that frame's grounded StarFly Jump.
     advance_cassette_manager(p, map, attachments);
     advance_spinners(p, map, attachments);
-    // `DreamBlock` depth -11000 (`DreamBlock.cs:63`) vs Player depth 0
-    // (`Player.cs:1121`), except `DreamDashBegin`/`DreamDashEnd` move Player to
-    // depth -12000/0 (`Player.cs:5143,5153`). EntityList sorts descending
-    // actualDepth, so a DreamDash player updates after the blocks (they were
-    // advanced pre-Player above) and every other state updates before them.
-    if !moving_dream_blocks_already_advanced {
-        advance_moving_dream_blocks(p, map, &mut room.moving_dream_blocks);
-    }
     advance_campfire_cutscene(p, &mut room.campfire_wait);
 }
 
@@ -13050,6 +13021,9 @@ fn step(
     // thresholds before its PlayerCollider can fire later in the frame.
     advance_killboxes(p, map);
     advance_badeline_boost_relocation(p);
+    // `DreamBlock` depth -11000 (`DreamBlock.cs:63`): its `Added` yoyo tween
+    // updates (and its `MoveTo` pushes/carries riders) before `Player.Update`.
+    advance_moving_dream_blocks(p, map, &mut room.moving_dream_blocks);
     // `WindController` is a depth-0 entity like the Player and the Bumpers.
     // Where it lands relative to `Player` in the entity list's equal-depth order
     // differs per room visit: it is not a function of the entry kind alone. The
@@ -13064,10 +13038,6 @@ fn step(
         apply_wind_movement(p, map);
     }
     advance_cassette_blocks(p, map, attachments);
-    let moving_dream_blocks_before_player = p.state == PlayerState::DreamDash;
-    if moving_dream_blocks_before_player {
-        advance_moving_dream_blocks(p, map, &mut room.moving_dream_blocks);
-    }
     // Player.Update checks the force-move timer before subtracting DeltaTime,
     // and keeps the forced direction for that whole frame even when the
     // subtraction reaches zero.
@@ -13303,14 +13273,7 @@ fn step(
         advance_star_jump_blocks(p, map, attachments, &mut room.star_jump_blocks);
             advance_crumble_blocks(p, map, crumble_blocks);
         advance_switch_gates(p, map, room, attachments);
-        advance_post_player_entities(
-            p,
-            map,
-            input,
-            attachments,
-            room,
-            moving_dream_blocks_before_player,
-        );
+    advance_post_player_entities(p, map, input, attachments, room);
             p.on_ground = grounded(p, map);
             return Ok(());
         }
@@ -13504,14 +13467,7 @@ fn step(
         advance_star_jump_blocks(p, map, attachments, &mut room.star_jump_blocks);
         advance_crumble_blocks(p, map, crumble_blocks);
     advance_switch_gates(p, map, room, attachments);
-    advance_post_player_entities(
-        p,
-        map,
-        input,
-        attachments,
-        room,
-        moving_dream_blocks_before_player,
-    );
+    advance_post_player_entities(p, map, input, attachments, room);
     p.on_ground = grounded(p, map);
     // Player.Update's last statement (`Player.cs:1945`): windMovedUp only
     // describes the current frame's WindMover push.
@@ -21313,12 +21269,10 @@ mod tests {
         let target = p.pos;
         player_on_squish(&mut p, &env, pusher, target);
 
-        // `Actor.TrySquishWiggle` (`Actor.cs`) sets `Pusher.Collidable = true`
-        // before both wiggle passes, so the escaped position must clear the
-        // moved pusher rectangle as well as the room solids. With the pusher
-        // spanning y 43..54 and wiggleY 5, the first free candidate is the
-        // duck hitbox just above it at y = 43.
-        assert_eq!(p.pos, Vec2::new(56.0, 43.0));
+        // The original position and TargetPosition are both inside the
+        // pusher. Player.OnSquish disables it before TrySquishWiggle, which
+        // lets the first one-pixel wiggle succeed instead of killing Player.
+        assert_eq!(p.pos, Vec2::new(56.0, 49.0));
         assert!(!p.ducking);
         assert!(!p.dead);
     }

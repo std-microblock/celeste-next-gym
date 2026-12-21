@@ -1106,11 +1106,9 @@ pub(crate) fn encode_celeste_rooms(
                     Some(element(
                         "moveBlock",
                         [
-                            // `Entity.shielded` is inverted to carry `!canSteer` so the
-                            // existing fixture value `false` keeps the source default.
-                            ("canSteer", BinaryValue::Bool(!entity.shielded)),
+                            ("canSteer", BinaryValue::Bool(true)),
                             ("direction", BinaryValue::String(direction.to_owned())),
-                            ("fast", BinaryValue::Bool(entity.single_use)),
+                            ("fast", BinaryValue::Bool(false)),
                             ("height", BinaryValue::Int(height)),
                             ("id", BinaryValue::Int(id)),
                             ("originX", BinaryValue::Int(0)),
@@ -1968,20 +1966,6 @@ fn map_from_binary_inner(
                 "resortRoofEnding" => EntityKind::StaticSolid,
                 "crumbleBlock" => EntityKind::CrumbleBlock,
                 "floatySpaceBlock" => EntityKind::FloatySpaceBlock,
-                // `Gondola : Solid` (`Gondola.cs:8`). When the map's `active`
-                // flag is false `Gondola.Added` puts the car at its node and
-                // adds a 64x5 `JumpThru` at `Destination + (-32, -36)`
-                // (`Gondola.cs:113-121`); that one-way platform is the only
-                // physics surface this replay contacts, so decode it directly
-                // as the JumpThru. Active gondolas (still at the cliffside)
-                // stay inert behind the same layout that produced Unknown.
-                "gondola" => {
-                    if attr_bool(el, "active", true) {
-                        EntityKind::Unknown
-                    } else {
-                        EntityKind::JumpThru
-                    }
-                }
                 "switchGate" => EntityKind::SwitchGate,
                 "touchSwitch" => EntityKind::TouchSwitch,
                 // `DashSwitch.Create` (`DashSwitch.cs:103-122`) dispatches on these two names
@@ -2350,25 +2334,6 @@ fn map_from_binary_inner(
                             attr_char(el, "tiletype").unwrap_or('3') as u32 as f32,
                         ),
                     ),
-                    "gondola" => {
-                        if attr_bool(el, "active", true) {
-                            (Rect::new(ex, ey, raw_width, raw_height), Vec2::default())
-                        } else {
-                            let node = el.children.iter().find(|node| node.name == "node");
-                            let (dest_x, dest_y) = node
-                                .map(|node| {
-                                    (
-                                        x + attr_f32(node, "x", 0.0),
-                                        y + attr_f32(node, "y", 0.0),
-                                    )
-                                })
-                                .unwrap_or((ex, ey));
-                            (
-                                Rect::new(dest_x - 32.0, dest_y - 36.0, 64.0, 5.0),
-                                Vec2::default(),
-                            )
-                        }
-                    }
                     // `SwitchGate(data, offset) : base(data.Position + offset, data.Width,
                     // data.Height, safe: false)` (`SwitchGate.cs:34-35`): the raw rectangle; its
                     // `nodes[0]` target is decoded generically and `direction.x` carries
@@ -2607,13 +2572,7 @@ fn map_from_binary_inner(
                     // to its constructor (`BadelineBoost.cs:76-77`). `Update` uses it for
                     // the 100 px look-ahead relocation (`:360`); no other reader of
                     // `shielded` sees a BadelineBoost.
-                    || (kind == EntityKind::BadelineBoost && attr_bool(el, "canSkip", false))
-                    // `MoveBlock(EntityData, offset)` forwards `data.Bool("canSteer",
-                    // defaultValue: true)` (`MoveBlock.cs:358-361`). The controller skips
-                    // the whole steering block when false (`:393-419`). Stored inverted in
-                    // the otherwise-unused `shielded` slot so existing fixtures keep
-                    // steering enabled by default.
-                    || (kind == EntityKind::MoveBlock && !attr_bool(el, "canSteer", true)),
+                    || (kind == EntityKind::BadelineBoost && attr_bool(el, "canSkip", false)),
                 single_use: match kind {
                     EntityKind::RisingLava => attr_bool(el, "intro", false),
                     EntityKind::Refill => attr_bool(el, "oneUse", false),
@@ -2635,10 +2594,6 @@ fn map_from_binary_inner(
                     // the intro takes the `FadeSnapTo(1f) ... yield return 2.3f`
                     // arm instead of the `FadeTo` / `CS07_Ascend` one.
                     EntityKind::SummitBackgroundManager => attr_bool(el, "intro_launch", false),
-                    // `MoveBlock(EntityData, offset)` forwards `data.Bool("fast")`
-                    // (`MoveBlock.cs:358-361`): controller target speed 75 instead of 60
-                    // (`:384`).
-                    EntityKind::MoveBlock => attr_bool(el, "fast", false),
                     _ => attr_bool(el, "singleUse", false),
                 },
                 nodes: el
