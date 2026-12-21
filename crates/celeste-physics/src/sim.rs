@@ -11375,6 +11375,27 @@ fn update_camera(p: &mut PlayerSnapshot, map: &Map) {
     p.camera.y += (target.y - p.camera.y) * amount;
 }
 
+/// `SpaceController.Update` (`SpaceController.cs:16-33`): in a room whose
+/// `LevelData.Space` is set (`Level.cs:449-453` adds the controller right after the Player),
+/// the player wraps vertically across the camera view: if `entity.Top > Camera.Bottom + 12`
+/// then `entity.Bottom = Camera.Top - 4f`; else if `entity.Bottom < Camera.Top - 4f` then
+/// `entity.Top = Camera.Bottom + 12f`. `Entity.Top/Bottom` are `Position.Y + Collider.Top/Bottom`.
+fn advance_space_controller(p: &mut PlayerSnapshot) {
+    if !p.in_space {
+        return;
+    }
+    let cam_top = p.camera.y;
+    let cam_bottom = cam_top + 180.0;
+    let rect = current_player_rect(p, p.pos.x, p.pos.y);
+    let top = rect.y;
+    let bottom = rect.y + rect.height;
+    if top > cam_bottom + 12.0 {
+        p.pos.y += (cam_top - 4.0) - bottom;
+    } else if bottom < cam_top - 4.0 {
+        p.pos.y += (cam_bottom + 12.0) - top;
+    }
+}
+
 fn quadratic_curve(begin: Vec2, end: Vec2, control: Vec2, percent: f32) -> Vec2 {
     let inverse = 1.0 - percent;
     Vec2::new(
@@ -13825,6 +13846,7 @@ fn step(
     update_camera_triggers(p, map);
     update_snowball_triggers(p, map);
     update_camera(p, map);
+    advance_space_controller(p);
     // Bumper.Update advances its SineWave and anchor tween and then publishes
     // `Position`. Its `PlayerCollider` is polled by `Player.Update`
     // (`Player.cs:1898-1914`), so whether a collision this frame sees the new
