@@ -10996,7 +10996,12 @@ fn puffer_has_clear_line(map: &Map, from: Vec2, to: Vec2) -> bool {
 ///   position.
 /// * `States.Gone` counts the timer down and returns to `Idle` at `startPosition`
 ///   when it expires (the final 0.5 s return-curve motion is not modelled).
-fn advance_puffers(p: &mut PlayerSnapshot, map: &mut Map, input: InputState) {
+fn advance_puffers(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    input: InputState,
+    touch_switches: &mut [TouchSwitchState],
+) {
     let puffer_indices: Vec<usize> = map
         .entities
         .iter()
@@ -11130,6 +11135,24 @@ fn advance_puffers(p: &mut PlayerSnapshot, map: &mut Map, input: InputState) {
         if let Some(position) = explosion {
             p.puffers[puffer_index].state = 2;
             p.puffers[puffer_index].gone_timer = 2.5;
+            // `Puffer.Explode` (`Puffer.cs:224-253`): the collider is temporarily
+            // `pushRadius = new Circle(40f)` (`:100`) and every `TouchSwitch`
+            // whose own `Hitbox(16,16,-8,-8)` (`TouchSwitch.cs:54`) intersects it
+            // gets `TurnOn()`.
+            for switch in touch_switches.iter_mut() {
+                if switch.activated {
+                    continue;
+                }
+                let Some(entity) = map.entities.get(switch.entity_index) else {
+                    continue;
+                };
+                let center_x = entity.bounds.x + entity.bounds.width * 0.5;
+                let center_y = entity.bounds.y + entity.bounds.height * 0.5;
+                let collider = Rect::new(center_x - 8.0, center_y - 8.0, 16.0, 16.0);
+                if circle_intersects_rect(position, 40.0, collider) {
+                    switch.activated = true;
+                }
+            }
             explode_launch(p, input, position, false, true);
         }
         let entity = &mut map.entities[entity_index];
@@ -13984,7 +14007,7 @@ fn advance_post_player_entities(
     if p.player_before_bumpers {
         advance_player_seeker(p, map, input);
     }
-    advance_puffers(p, map, input);
+    // advance_puffers moved to step (before the negative-depth room-entity pass)
     advance_temple_gates(p, map);
     // `CassetteBlockManager` writes `Activated` in its own update slot before `Player.Update`,
     // while `CassetteBlock.Update` - which turns that flag into `Collidable` via `ShiftSize(-1)`
@@ -14911,6 +14934,7 @@ fn step(
     // coroutine and Solid carry/push run after Player.Update. A lift speed
     // written by the previous ZipMover update is therefore visible to the
     // player's next action before the platform advances again.
+    advance_puffers(p, map, input, &mut room.touch_switches);
         advance_floaty_blocks(p, map, &mut room.floaty_blocks, attachments);
         advance_star_jump_blocks(p, map, attachments, &mut room.star_jump_blocks);
         advance_crumble_blocks(p, map, crumble_blocks);
