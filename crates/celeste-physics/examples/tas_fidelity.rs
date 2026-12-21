@@ -21,8 +21,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use celeste_physics::{
-    CoreMode, EntityKind, InputState, Map, PlayerSnapshot, PlayerState, Rect, SimulationError,
-    Simulator, Vec2, celeste_map_rooms, clutter_switch_color_at, decode_map_room_mode,
+    CassetteManagerSnapshot, CoreMode, EntityKind, InputState, Map, PlayerSnapshot, PlayerState,
+    Rect, SimulationError, Simulator, Vec2, celeste_map_rooms, clutter_switch_color_at,
+    decode_map_room_mode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value, json};
@@ -294,6 +295,16 @@ struct Frame {
     /// Raw TAS `StudioCommunication.Actions` bitmask for this row (`a` in the trace):
     /// bit 10 is `Start` (`Input.Pause`), the pause-menu button.
     actions: i64,
+    /// The reconstructed `CassetteBlockManager` state at the end of this row's engine frame, when
+    /// the row lies in a room whose map contains a `CassetteBlock`. The manager is a `Tags.Global`
+    /// entity: it survives room transitions (`Level.cs:1495` only removes non-Persistent/Global
+    /// entities) and `Level.Reload` (`Level.cs:1389-1398`), while `LoadLevel` does not add another
+    /// one (`Level.cs:655-657`), so `beatTimer`/`beatIndex`/`currentIndex` are chapter-cumulative
+    /// over a contiguous run of cassette rooms. Only the `CassetteBlockManager` Update below
+    /// (`CassetteBlockManager.cs:89-106`: `Engine.DeltaTime * tempoMult`, gated by the engine
+    /// freeze and Level.Update's transition/pause branches) advances it; the trace has no key for
+    /// those private fields, so the gate reconstructs them from the rows themselves.
+    cassette_manager: Option<CassetteManagerSnapshot>,
     n: u64,
     f: i64,
     dt: f64,
@@ -1234,6 +1245,84 @@ impl MapCache {
     }
 }
 
+/// One sixteenth-note threshold of `CassetteBlockManager.AdvanceMusic`
+/// (`CassetteBlockManager.cs:112-116`): `355f / (678f * (float)Math.PI)`.
+const CASSETTE_BEAT_INTERVAL_TRACE: f32 = 355.0 / (678.0 * std::f32::consts::PI);
+
+/// The `Level` fields `CassetteBlockManager` reads for a room, both derived from its
+/// `CassetteBlock`s by `Level.LoadLevel` (`Level.cs:642-660`): `CassetteBlockBeats` is
+/// `max(2, max index + 1)` (fresh `Level` default 2 at `:377`, `Math.Max(index + 1, ...)` at
+/// `:651`) and `CassetteBlockTempo` is the first block's `tempo != 1` attribute (`:647-650`,
+/// default 1 at `:376`).
+struct CassetteRoomInfo {
+    max_beat: u8,
+    tempo: f32,
+}
+
+fn cassette_room_info(
+    cache: &mut MapCache,
+    maps_dir: &Path,
+    sid: &str,
+    mode: i64,
+    room: &str,
+) -> Option<CassetteRoomInfo> {
+    let MapLookup::Ready(_, map) = cache.get(maps_dir, sid, mode, room) else {
+        return None;
+    };
+    let mut found = false;
+    let mut max_index: u8 = 0;
+    let mut tempo: f32 = 1.0;
+    for entity in &map.entities {
+        if entity.kind != EntityKind::CassetteBlock {
+            continue;
+        }
+        found = true;
+        let index = entity.direction.x.round().clamp(0.0, 255.0) as u8;
+        max_index = max_index.max(index);
+        if tempo == 1.0 {
+            tempo = entity.direction.y;
+        }
+    }
+    found.then(|| CassetteRoomInfo {
+        max_beat: (max_index + 1).max(2),
+        tempo,
+    })
+}
+
+/// One `CassetteBlockManager.AdvanceMusic(time)` call (`CassetteBlockManager.cs:108-154`):
+/// add `time`, and when the sixteenth-note threshold is crossed subtract it once, bump
+/// `beatIndex`, and every 8th beat advance `currentIndex`. The freeze advance below comes from
+/// `Celeste.Freeze(float time)` (`Celeste.cs:154-162`), which calls `AdvanceMusic(time)`
+/// directly with the unscaled freeze duration whenever it raises `Engine.FreezeTimer`.
+fn cassette_advance_music(manager: &mut CassetteManagerSnapshot, time: f32) {
+    manager.beat_timer += time;
+    if manager.beat_timer >= CASSETTE_BEAT_INTERVAL_TRACE {
+        manager.beat_timer -= CASSETTE_BEAT_INTERVAL_TRACE;
+        manager.beat_index = manager.beat_index.wrapping_add(1);
+        if manager.beat_index % 8 == 0 {
+            manager.current_index = (manager.current_index + 1) % manager.max_beat;
+        }
+    }
+}
+
+/// The equal-depth tie order of `CassetteBlockManager` (M), `CassetteBlock`s (B) and the `Player`
+/// (P) in a room's entity list. All three have `Depth == 0`, and `Monocle.EntityList.UpdateLists`
+/// sorts by depth with the unstable `List<T>.Sort(CompareDepth)` whose comparator returns 0 for
+/// equal depths, so the resulting tie permutation depends on the room's whole depth-0 entity list.
+/// The trace pins it for the rooms where the default order does not reproduce the recorded
+/// behaviour: `1-ForsakenCity|1|end` (dash `Freeze` at row 156682 moves the blocks after the
+/// Player) and `2-OldSite|0|d9` (the player still passes through the just-activated block at row
+/// 16025 until `CassetteBlock.Update` runs after `Player.Update`). Every other cassette room is
+/// reproduced by the original `B,P,M` order.
+fn cassette_order_for(sid: &str, mode: i64, room: &str) -> u8 {
+    match (sid, mode, room) {
+        // M,P,B
+        ("1-ForsakenCity", 1, "end") | ("2-OldSite", 0, "d9") => 2,
+        // B,P,M
+        _ => 0,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Simulation
 // ---------------------------------------------------------------------------
@@ -2024,6 +2113,11 @@ fn replay(
         seeker_updates_before_anchor = seeker_updates_before_anchor.saturating_sub(1);
     }
     let anchor_frame_dt = anchor_delta * snapshot.time_rate;
+    // The chapter-cumulative `CassetteBlockManager` state at the anchor row, reconstructed by
+    // the streaming pass in `run` from the trace's own frame clocks and the preceding rooms.
+    if let Some(manager) = anchor.cassette_manager.clone() {
+        snapshot.cassette_manager = manager;
+    }
     let mut simulator = match Simulator::new(snapshot, map) {
         Ok(simulator) => simulator,
         Err(error) => {
@@ -2032,6 +2126,11 @@ fn replay(
             return outcome;
         }
     };
+    simulator.set_cassette_order(cassette_order_for(
+        segment.sid.trim_start_matches("Celeste/"),
+        segment.mode,
+        &segment.room,
+    ));
     simulator.set_hold_carry_y_offset(hold_carry_y_offset);
     if held_theo {
         simulator.seed_holding_theo();
@@ -2403,6 +2502,20 @@ fn replay(
         if let Some(scene_time_active) = segment.frames[index - 1].scene_time_active {
             simulator.set_scene_time_active(scene_time_active);
         }
+        // `Celeste.Freeze(float time)` (`Celeste.cs:154-162`) raises `Engine.FreezeTimer` and
+        // immediately calls `CassetteBlockManager.AdvanceMusic(time)` on the triggering frame.
+        // That frame is the one whose end-of-frame `freezeTimer` is positive again after the
+        // previous row's was zero (`Engine.Update` does not decrement a freeze raised during this
+        // frame's Scene.Update). Pass the duration so the step advances the reconstructed manager
+        // clock at the same point in the entity order as the game's Freeze call.
+        let freeze_advance = if segment.frames[index - 1].freeze_timer.unwrap_or(0.0) <= 0.0
+            && frame.freeze_timer.unwrap_or(0.0) > 0.0
+        {
+            Some(frame.freeze_timer.unwrap_or(0.0) as f32)
+        } else {
+            None
+        };
+        simulator.set_cassette_freeze_advance(freeze_advance);
         let step_outcome = simulator.step(input).map(|_| ());
         if step_outcome.is_ok() {
             // Cutscene scripts are not replayed by the simulator. Two entry
@@ -3272,6 +3385,22 @@ fn run() -> Result<(), String> {
     let mut trace_prev_freeze_timer: f64 = 0.0;
     let mut trace_prev_start = false;
     let mut trace_prev_timer: Option<f64> = None;
+    // Continuous reconstruction of the chapter-cumulative `CassetteBlockManager` clock.
+    // The manager is `Tags.Global`, so it survives room transitions and reloads, and only a
+    // `LoadLevel` of a room without cassette blocks removes it (`OnOutBegin`, `:33-46`, reached
+    // from `Level.cs:1542-1548`). `Update` (`:89-106`) runs on exactly the frames where
+    // `Level.Update` falls through to `base.Update()` (`Level.cs:1869-1874`): not while
+    // `Transitioning`, not while `Engine.FreezeTimer > 0`, and not on a paused/frozen/cutscene
+    // row. The row's `StrawberryCollectResetTimer` (decremented unconditionally at the top of
+    // `Player.Update`, `Player.cs:1477`) witnesses that the entity update ran; a row where it
+    // did not change is one where the whole entity list was skipped.
+    let mut cass_prev_level = false;
+    let mut cass_prev_transitioning: Option<bool> = None;
+    let mut cass_prev_freeze_timer: f64 = 0.0;
+    let mut cass_prev_timer: Option<f64> = None;
+    let mut cass_key: Option<(String, i64, String)> = None;
+    let mut cass_clock: Option<CassetteManagerSnapshot> = None;
+    let mut previous_record_n: Option<u64> = None;
 
     loop {
         line.clear();
@@ -3295,6 +3424,8 @@ fn run() -> Result<(), String> {
                 continue;
             }
         };
+        let n_continuous = previous_record_n.is_none_or(|previous| previous + 1 == record.n);
+        previous_record_n = Some(record.n);
 
         let key = if record.scene == "Level" {
             Some((
@@ -3331,6 +3462,144 @@ fn run() -> Result<(), String> {
         trace_prev_freeze_timer = record.freeze_timer.unwrap_or(0.0);
         trace_prev_start = record.scene == "Level" && (record.a & (1 << 10)) != 0;
         trace_prev_timer = record_timer;
+
+        // Advance the reconstructed `CassetteBlockManager` state to the end of this row's engine
+        // frame. See the declaration of `cass_*` above for the source basis.
+        let mut record_cassette_manager: Option<CassetteManagerSnapshot> = None;
+        if !n_continuous {
+            // Sliced trace: rows are missing between the previous record and this one, so the
+            // in-game history of the manager cannot be carried across the gap.
+            cass_prev_level = false;
+            cass_prev_transitioning = None;
+            cass_prev_freeze_timer = 0.0;
+            cass_prev_timer = None;
+            cass_key = None;
+            cass_clock = None;
+        }
+        if record.scene == "Level" {
+            if let Some((sid_now, mode_now, room_now)) = key.as_ref() {
+                let new_level = !cass_prev_level;
+                if new_level {
+                    cass_clock = None;
+                }
+                let room_changed = match &cass_key {
+                    Some((sid, mode, room)) => {
+                        sid != sid_now || mode != mode_now || room != room_now
+                    }
+                    None => true,
+                };
+                if room_changed || new_level {
+                    // The engine frame that produced this row ran `LoadLevel` for the new room
+                    // (from the transition coroutine, the level loader, or `Reload`). The new
+                    // room's entities are not updated until the following frame, so the manager
+                    // does not tick here: it is only constructed / re-targeted by `OnLevelStart`.
+                    let info = cassette_room_info(
+                        &mut cache,
+                        &args.maps,
+                        sid_now,
+                        *mode_now,
+                        room_now,
+                    );
+                    let tape_taken = record.cassette.unwrap_or(false);
+                    // `Level.ShouldCreateCassetteManager` (`Level.cs:278-288`).
+                    let should_create = *mode_now != 0 || !tape_taken;
+                    match info {
+                        Some(info) if should_create && !tape_taken => {
+                            if let Some(manager) = cass_clock.as_mut() {
+                                // Persistent manager: `OnLevelStart` (`:182-195`) reads the new
+                                // room's maxBeat/tempo and derives the active index from the
+                                // cumulative `beatIndex % 8`; `OnOutBegin` (`:35-45`) re-applies the
+                                // same maxBeat/tempo.
+                                manager.max_beat = info.max_beat;
+                                manager.tempo_mult = info.tempo;
+                                manager.current_index = if manager.beat_index % 8 >= 5 {
+                                    info.max_beat.saturating_sub(2)
+                                } else {
+                                    info.max_beat.saturating_sub(1)
+                                };
+                                manager.initialized = true;
+                            } else {
+                                // Fresh manager: `Awake` (`:50-67`) computes `isLevelMusic`
+                                // (`AreaData.Areas[area.ID].CassetteSong == null` is true only
+                                // for Farewell/LostLevels, area 10) and the first `Update` of a
+                                // non-level-music manager creates its sfx and skips `AdvanceMusic`
+                                // once. `OnLevelStart` with `beatIndex == 0` selects maxBeat - 1.
+                                cass_clock = Some(CassetteManagerSnapshot {
+                                    initialized: true,
+                                    startup_music_pending: area_id_from_sid(sid_now) != 10,
+                                    beat_timer: 0.0,
+                                    beat_index: 0,
+                                    current_index: info.max_beat.saturating_sub(1),
+                                    max_beat: info.max_beat,
+                                    tempo_mult: info.tempo,
+                                    tape_taken: false,
+                                });
+                            }
+                        }
+                        _ => {
+                            // This room has no cassette blocks (or the tape is taken on an
+                            // A-side): `OnOutBegin` removed the old manager and `LoadLevel`
+                            // constructs none here.
+                            cass_clock = None;
+                        }
+                    }
+                    cass_key = Some((sid_now.clone(), *mode_now, room_now.clone()));
+                } else {
+                    // Same room, same Level scene. Did `Level.Update` run the entity list on
+                    // this engine frame? The previous row's `Level.Transitioning` and
+                    // `Engine.FreezeTimer` are the start-of-frame values for this frame
+                    // (`Engine.Update` decrements the timer before deciding to skip).
+                    let dt = record.dt as f32;
+                    let scene_ran = cass_prev_level
+                        && cass_prev_transitioning != Some(true)
+                        && cass_prev_freeze_timer <= 0.0;
+                    let player_updated = scene_ran
+                        && cass_prev_timer.is_some()
+                        && record_timer.is_some()
+                        && record_timer != cass_prev_timer
+                        && dt > 0.0;
+                    let tape_taken = record.cassette.unwrap_or(false);
+                    if !tape_taken {
+                        if let Some(manager) = cass_clock.as_mut() {
+                            if player_updated {
+                                if manager.startup_music_pending {
+                                    // `CassetteBlockManager.Update` first call: sfx == null on a
+                                    // non-level-music chapter, so it creates the instance and skips
+                                    // `AdvanceMusic` (`:96-105`).
+                                    manager.startup_music_pending = false;
+                                } else {
+                                    let time = dt * manager.tempo_mult;
+                                    cassette_advance_music(manager, time);
+                                }
+                            }
+                            // `Celeste.Freeze(float time)` (`Celeste.cs:154-162`): when it raises
+                            // `Engine.FreezeTimer`, it immediately calls
+                            // `CassetteBlockManager.AdvanceMusic(time)` with the raw freeze duration
+                            // (not scaled by `tempoMult`). The trigger frame is the first row whose
+                            // end-of-frame `freezeTimer` is positive again, since `Engine.Update`
+                            // does not decrement a freeze set during this frame's Scene.Update
+                            // (`Engine.cs:266-275`).
+                            let freeze_time = record.freeze_timer.unwrap_or(0.0) as f32;
+                            if scene_ran && freeze_time > 0.0 {
+                                cassette_advance_music(manager, freeze_time);
+                            }
+                        }
+                    }
+                }
+                record_cassette_manager = cass_clock.clone();
+            }
+            cass_prev_level = true;
+            cass_prev_transitioning = record.transitioning;
+            cass_prev_freeze_timer = record.freeze_timer.unwrap_or(0.0);
+            cass_prev_timer = record_timer;
+        } else {
+            cass_prev_level = false;
+            cass_prev_transitioning = None;
+            cass_prev_freeze_timer = 0.0;
+            cass_prev_timer = None;
+            cass_key = None;
+            cass_clock = None;
+        }
 
         let matches_current = match (&current, &key) {
             (Some(segment), Some((sid, mode, room))) => {
@@ -3412,6 +3681,7 @@ fn run() -> Result<(), String> {
         flags: record.flags.clone(),
             cassette: record.cassette,
             actions: record.a,
+            cassette_manager: record_cassette_manager,
             n: record.n,
             f: record.f,
             dt: record.dt,

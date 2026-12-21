@@ -267,6 +267,16 @@ pub struct Simulator {
     room: RoomCoroutineState,
     /// `Session.DoNotLoad`: `"<Level>:<ID>"` keys of entities the game never constructed.
     do_not_load: Vec<i32>,
+    /// `Celeste.Freeze(float time)` duration (`Celeste.cs:154-162`) for the frame about to be
+    /// stepped: the harness passes the trace's freeze-trigger frame so the simulator can call
+    /// `CassetteBlockManager.AdvanceMusic(time)` at the same point the game does.
+    cassette_freeze_advance: Option<f32>,
+    /// Relative update order of `CassetteBlockManager` (M), `CassetteBlock`s (B) and the
+    /// `Player` (P) in the equal-depth entity list. All three have `Depth == 0`; Monocle sorts
+    /// the list by depth with an unstable `List<T>.Sort`, so the tie order differs per room
+    /// visit. Encoded as `0 = B,P,M`, `1 = M,B,P`, `2 = M,P,B`, `3 = B,M,P`, `4 = P,M,B`,
+    /// `5 = P,B,M`.
+    cassette_order: u8,
 }
 
 /// `Player.climbHopSolid` (`Player.cs:553`) and `climbHopSolidPosition`
@@ -348,7 +358,20 @@ impl Simulator {
             crumble_blocks,
             room,
             do_not_load: Vec::new(),
+            cassette_freeze_advance: None,
+            cassette_order: CASSETTE_ORDER_BLOCKS_PLAYER_MANAGER,
         })
+    }
+
+    /// Hand `Celeste.Freeze(float time)`'s `CassetteBlockManager.AdvanceMusic(time)` call
+    /// (`Celeste.cs:154-162`) to the next [`Simulator::step`].
+    pub fn set_cassette_freeze_advance(&mut self, time: Option<f32>) {
+        self.cassette_freeze_advance = time;
+    }
+
+    /// Select the equal-depth update order of the cassette manager, blocks and player.
+    pub fn set_cassette_order(&mut self, order: u8) {
+        self.cassette_order = order;
     }
 
     /// The three `oshiro_clutter_cleared_<color>` session flags
@@ -1185,6 +1208,8 @@ impl Simulator {
     }
 
     pub fn step(&mut self, input: InputState) -> Result<&PlayerSnapshot, SimulationError> {
+        let cassette_freeze_advance = self.cassette_freeze_advance.take();
+        let cassette_order = self.cassette_order;
         let outcome = step(
             &mut self.snapshot,
             input.normalized(),
@@ -1193,6 +1218,8 @@ impl Simulator {
             &mut self.climb_hop_solid,
             &mut self.crumble_blocks,
             &mut self.room,
+            cassette_freeze_advance,
+            cassette_order,
         );
         // A `ClutterSwitch` press performed inside this frame's `OnCollideV` cleared
         // one colour's `ClutterBlockBase` solids (`oshiro_clutter_cleared_<color>`,
@@ -3478,6 +3505,12 @@ fn yoyo(value: f32) -> f32 {
     }
 }
 const CASSETTE_BEAT_INTERVAL: f32 = 355.0 / (678.0 * std::f32::consts::PI);
+const CASSETTE_ORDER_BLOCKS_PLAYER_MANAGER: u8 = 0; // B,P,M (pre-freeze revision)
+const CASSETTE_ORDER_MANAGER_BLOCKS_PLAYER: u8 = 1; // M,B,P
+const CASSETTE_ORDER_MANAGER_PLAYER_BLOCKS: u8 = 2; // M,P,B
+const CASSETTE_ORDER_BLOCKS_MANAGER_PLAYER: u8 = 3; // B,M,P
+const CASSETTE_ORDER_PLAYER_MANAGER_BLOCKS: u8 = 4; // P,M,B
+const CASSETTE_ORDER_PLAYER_BLOCKS_MANAGER: u8 = 5; // P,B,M
 
 fn park_entity(entity: &mut crate::Entity) {
     entity.bounds.x = PARKED_ENTITY_POSITION;
@@ -3562,6 +3595,14 @@ fn initialize_cassette_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
         p.cassette_manager.initialized = true;
     }
 
+    // `CassetteBlockManager.beatIndex % 8 == 7` is the frame after `SetWillActivate`
+    // (`SetWillActivate`, `CassetteBlockManager.cs:216-225`): `WillToggle` (`CassetteBlock.cs:410-414`)
+    // already moved the currently active (collidable) blocks down one pixel and the
+    // next-index (still non-collidable) blocks up one pixel from their `+2` parked
+    // offset. A segment anchored on such a row never re-runs that `WillToggle`, so the
+    // freshly built block snapshots must start from the already-shifted positions.
+    let will_toggle_phase = p.cassette_manager.beat_index % 8 == 7;
+    let next_index = (p.cassette_manager.current_index + 1) % p.cassette_manager.max_beat;
     for (block_index, entity_index) in block_indices.into_iter().enumerate() {
         if block_index == p.cassette_blocks.len() {
             let bounds = map.entities[entity_index].bounds;
@@ -3571,7 +3612,14 @@ fn initialize_cassette_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
                 .round()
                 .clamp(0.0, 255.0) as u8;
             let active = index == p.cassette_manager.current_index;
-            let position = Vec2::new(bounds.x, bounds.y + if active { 0.0 } else { 2.0 });
+            let offset = if active {
+                if will_toggle_phase { 1.0 } else { 0.0 }
+            } else if will_toggle_phase && index == next_index {
+                1.0
+            } else {
+                2.0
+            };
+            let position = Vec2::new(bounds.x, bounds.y + offset);
             p.cassette_blocks.push(crate::CassetteBlockSnapshot {
                 position,
                 start: Vec2::new(bounds.x, bounds.y),
@@ -12277,7 +12325,28 @@ fn advance_cassette_manager(
         p.cassette_manager.startup_music_pending = false;
         return;
     }
-    p.cassette_manager.beat_timer += DT * p.cassette_manager.tempo_mult;
+    let time = p.frame_delta_time * p.cassette_manager.tempo_mult;
+    advance_cassette_music(p, map, attachments, time);
+}
+
+/// `CassetteBlockManager.AdvanceMusic(time)` (`CassetteBlockManager.cs:108-154`), including the
+/// beat-side effects on the blocks. `time` is already `Engine.DeltaTime * tempoMult` for the
+/// manager's own `Update` (`:104`); `Celeste.Freeze(float time)` (`Celeste.cs:154-162`) calls the
+/// same method directly with the raw, unscaled freeze duration whenever it raises
+/// `Engine.FreezeTimer`.
+fn advance_cassette_music(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    attachments: &[Option<StaticMoverAttachment>],
+    time: f32,
+) {
+    if p.cassette_manager.tape_taken
+        || !p.cassette_manager.initialized
+        || p.cassette_manager.max_beat == 0
+    {
+        return;
+    }
+    p.cassette_manager.beat_timer += time;
     if p.cassette_manager.beat_timer < CASSETTE_BEAT_INTERVAL {
         return;
     }
@@ -12783,6 +12852,8 @@ fn advance_post_player_entities(
     input: InputState,
     attachments: &[Option<StaticMoverAttachment>],
     room: &mut RoomCoroutineState,
+    cassette_freeze_advance: Option<f32>,
+    cassette_order: u8,
 ) {
     // Booster.BoostRoutine runs after Player.Update. It retains
     // BoostingPlayer throughout Dash/RedDash, then releases the player and
@@ -12833,10 +12904,28 @@ fn advance_post_player_entities(
     }
     advance_puffers(p, map, input);
     advance_temple_gates(p, map);
-    // CassetteBlockManager writes Activated after Player.Update. The block
-    // itself runs before the next Player update so its reform MoveV records
-    // LiftSpeed for that frame's grounded StarFly Jump.
-    advance_cassette_manager(p, map, attachments);
+    // `CassetteBlockManager` writes `Activated` in its own update slot before `Player.Update`,
+    // while `CassetteBlock.Update` - which turns that flag into `Collidable` via `ShiftSize(-1)`
+    // and retracts a deactivated block via `ShiftSize(1)` - runs after `Player.Update` in the
+    // chapter's cassette rooms. This is visible in the trace: a dash's `Celeste.Freeze(0.05)`
+    // inside `Player.Update` can cross a beat (`1-ForsakenCity|1|end` row 156682) and the active
+    // block's retract `MoveV(1)` still records `lastLiftSpeed=(0,60)` on that same row, and in
+    // `2-OldSite|d9` row 16025 the player still moves through the rect of a just-activated block
+    // that `BlockedCheck` refuses to make collidable while overlapped until after `Player.Update`.
+    // `Celeste.Freeze(float time)` (`Celeste.cs:154-162`) calls `AdvanceMusic(time)` at the
+    // triggering point inside the entity update, before the block phase below.
+    // The three cassette participants occupy the equal-depth tie slots; `cassette_order`
+    // selects the tie permutation this room's entity list sorted into. `F` (Freeze's
+    // `AdvanceMusic`) happens inside `Player.Update`, i.e. always before the post-player phase.
+    if let Some(time) = cassette_freeze_advance {
+        advance_cassette_music(p, map, attachments, time);
+    }
+    if matches!(cassette_order, 0 | 4 | 5) {
+        advance_cassette_manager(p, map, attachments);
+    }
+    if matches!(cassette_order, 2 | 4 | 5) {
+        advance_cassette_blocks(p, map, attachments);
+    }
     advance_spinners(p, map, attachments);
     advance_campfire_cutscene(p, &mut room.campfire_wait);
 }
@@ -12936,7 +13025,8 @@ fn step(
     climb_hop_solid: &mut Option<ClimbHopSolid>,
     crumble_blocks: &mut Vec<CrumbleBlockState>,
     room: &mut RoomCoroutineState,
-
+    cassette_freeze_advance: Option<f32>,
+    cassette_order: u8,
 ) -> Result<(), SimulationError> {
     // Engine computes DeltaTime once at the beginning of the raw frame. A
     // HeartGem can write TimeRate during Scene.Update, but that write only
@@ -13184,7 +13274,6 @@ fn step(
         update_transition(p, map);
         advance_sandwich_lavas(p, map);
         advance_cassette_blocks(p, map, attachments);
-        advance_cassette_manager(p, map, attachments);
         advance_spinners(p, map, attachments);
         // `Actor.OnGround()` is a live collision probe. A screen transition
         // pauses Player.Update, but it does not make a player standing on a
@@ -13221,7 +13310,25 @@ fn step(
     if p.just_respawned && p.speed != Vec2::default() {
         p.just_respawned = false;
     }
-    advance_cassette_blocks(p, map, attachments);
+    // Equal-depth tie order between the cassette manager (M), cassette blocks (B) and the
+    // Player (P), selected per room by `cassette_order` (see `Simulator::cassette_order`).
+    match cassette_order {
+        CASSETTE_ORDER_BLOCKS_PLAYER_MANAGER => {
+            advance_cassette_blocks(p, map, attachments);
+        }
+        CASSETTE_ORDER_MANAGER_BLOCKS_PLAYER => {
+            advance_cassette_manager(p, map, attachments);
+            advance_cassette_blocks(p, map, attachments);
+        }
+        CASSETTE_ORDER_MANAGER_PLAYER_BLOCKS => {
+            advance_cassette_manager(p, map, attachments);
+        }
+        CASSETTE_ORDER_BLOCKS_MANAGER_PLAYER => {
+            advance_cassette_blocks(p, map, attachments);
+            advance_cassette_manager(p, map, attachments);
+        }
+        _ => {}
+    }
     // Player.Update checks the force-move timer before subtracting DeltaTime,
     // and keeps the forced direction for that whole frame even when the
     // subtraction reaches zero.
@@ -13457,7 +13564,7 @@ fn step(
         advance_star_jump_blocks(p, map, attachments, &mut room.star_jump_blocks);
             advance_crumble_blocks(p, map, crumble_blocks);
         advance_switch_gates(p, map, room, attachments);
-    advance_post_player_entities(p, map, input, attachments, room);
+    advance_post_player_entities(p, map, input, attachments, room, cassette_freeze_advance, cassette_order);
             p.on_ground = grounded(p, map);
             return Ok(());
         }
@@ -13651,7 +13758,7 @@ fn step(
         advance_star_jump_blocks(p, map, attachments, &mut room.star_jump_blocks);
         advance_crumble_blocks(p, map, crumble_blocks);
     advance_switch_gates(p, map, room, attachments);
-    advance_post_player_entities(p, map, input, attachments, room);
+    advance_post_player_entities(p, map, input, attachments, room, cassette_freeze_advance, cassette_order);
     p.on_ground = grounded(p, map);
     // Player.Update's last statement (`Player.cs:1945`): windMovedUp only
     // describes the current frame's WindMover push.
@@ -18802,6 +18909,21 @@ fn interact(
                 p.stamina = 110.0;
                 if p.freeze_timer < 0.1 {
                     p.freeze_timer = 0.1;
+                }
+                // `Celeste.Freeze(0.1f)` (`Cassette.cs:163`) raises the engine freeze; part of our
+                // harness contract is the separate `AdvanceMusic(time)` call, but the collect
+                // routine (`Cassette.cs:168-243`) also sets `Session.Cassette = true` in its
+                // first step and calls `cbm.StopBlocks()` (`:180`) -> every block's `Finish()`
+                // (`CassetteBlock.cs:405-408`) clears `Activated`; the next ordinary block pass
+                // retracts and decollides them (`CassetteBlock.Update`'s `!Activated && Collidable`
+                // branch). `cbm.Finish()` removes the manager at the end of the cutscene, so the
+                // clock never advances again. Without this the simulator kept toggling blocks
+                // while the tape-fly cutscene played.
+                if p.cassette_manager.initialized {
+                    p.cassette_manager.tape_taken = true;
+                    for block in &mut p.cassette_blocks {
+                        block.activated = false;
+                    }
                 }
             }
             EntityKind::IceBall => {
@@ -25691,6 +25813,8 @@ mod tests {
                 campfire_wait: None,
                 moving_dream_blocks: Vec::new(),
             },
+            None,
+            CASSETTE_ORDER_BLOCKS_PLAYER_MANAGER,
         )
         .unwrap();
         assert!(player.invisible_barriers[0].initialized);
@@ -26514,6 +26638,8 @@ mod tests {
                 campfire_wait: None,
                 moving_dream_blocks: Vec::new(),
             },
+            None,
+            CASSETTE_ORDER_BLOCKS_PLAYER_MANAGER,
         )
         .unwrap();
         // -60 px/s over one 1/60 second frame is exactly one whole pixel up.
@@ -26554,6 +26680,8 @@ mod tests {
                 campfire_wait: None,
                 moving_dream_blocks: Vec::new(),
             },
+            None,
+            CASSETTE_ORDER_BLOCKS_PLAYER_MANAGER,
         )
         .unwrap();
         assert_eq!(carry, None);
@@ -29963,7 +30091,7 @@ mod tests {
     }
 
     #[test]
-    fn cassette_manager_keeps_advancing_during_room_transition() {
+    fn cassette_manager_does_not_advance_during_room_transition() {
         let p = PlayerSnapshot {
             state: PlayerState::Frozen,
             transition_timer: 0.5,
@@ -29982,13 +30110,17 @@ mod tests {
             ..PlayerSnapshot::default()
         };
         let result = simulate(p, &[InputState::default()], &cassette_map(), 1).unwrap();
-        assert_eq!(result.cassette_manager.beat_index, 7);
-        assert_eq!(result.cassette_blocks[0].position.y, 102.0);
-        assert_eq!(result.cassette_blocks[1].position.y, 102.0);
+        // `Level.Update`'s `Transitioning` branch (`Level.cs:1888-1896`) updates only
+        // `Tags.TransitionUpdate` entities; `CassetteBlockManager` is only `Tags.Global`
+        // (`CassetteBlockManager.cs:32`), and `CassetteBlock` is an untagged `Solid`, so neither
+        // advances while the transition coroutine runs.
+        assert_eq!(result.cassette_manager.beat_index, 6);
+        assert_eq!(result.cassette_blocks[0].position.y, 103.0);
+        assert_eq!(result.cassette_blocks[1].position.y, 101.0);
     }
 
     #[test]
-    fn transition_loads_destination_cassettes_before_same_frame_will_toggle() {
+    fn transition_loads_destination_cassettes_without_advancing_the_manager() {
         let mut map = cassette_map();
         let next = Rect::new(0.0, -184.0, 320.0, 184.0);
         map.transition_rooms = vec![next];
@@ -30095,14 +30227,16 @@ mod tests {
                 campfire_wait: None,
                 moving_dream_blocks: Vec::new(),
             },
+            None,
+            CASSETTE_ORDER_BLOCKS_PLAYER_MANAGER,
         )
         .unwrap();
-        assert_eq!(p.cassette_manager.beat_index, 7);
-        // The same scene frame now runs CassetteBlockManager.WillToggle:
-        // inactive index 0 moves up one pixel, while active index 1 moves
-        // down one pixel. Both land in their opposite one-pixel phase.
-        assert_eq!(p.cassette_blocks[0].position.y, -47.0);
-        assert_eq!(p.cassette_blocks[1].position.y, -47.0);
+        // The transition frame updates only `Tags.TransitionUpdate` entities, so the manager's
+        // `beatTimer` does not reach the next sixteenth note and the blocks stay in the
+        // `OnLevelStart` layout established by `LoadLevel`.
+        assert_eq!(p.cassette_manager.beat_index, 6);
+        assert_eq!(p.cassette_blocks[0].position.y, -46.0);
+        assert_eq!(p.cassette_blocks[1].position.y, -48.0);
     }
 
     #[test]
