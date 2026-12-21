@@ -552,6 +552,12 @@ restored_fields! {
     camera_anchor_ignore_y: bool = "CameraAnchorIgnoreY",
     force_camera_update: bool = "ForceCameraUpdate",
     movement_remainder: Vec2 = "movementCounter",
+    // `Player.carryOffset` (`Player.cs:515`): exported on every `p` row. It is
+    // the carried-holdable offset, which `PickupCoroutine` tweens from the
+    // creature's actual offset to `(0, -12)`; an anchor taken mid-tween (or one
+    // whose carried entity is still out of the default position) must start
+    // from the recorded value rather than the `(0, -12)` default.
+    carry_offset: Vec2 = "carryOffset",
     current_lift_speed: Vec2 = "currentLiftSpeed",
     last_lift_speed: Vec2 = "lastLiftSpeed",
     lift_speed_timer: f32 = "liftSpeedTimer",
@@ -2996,11 +3002,26 @@ fn simulate_segment(
     // denies a pickup, climb or dash; the carried entity's release position also
     // depends on the animation's carry offset. Treat both as hidden anchor
     // variables and keep whichever hypothesis reproduces more of the trace.
+    // `Glider.OnPickup` (`Glider.cs:408`) and `TheoCrystal.OnPickup`
+    // (`TheoCrystal.cs:441`) add `Tags.Persistent`, so a held holdable survives
+    // `Level.TransitionRoutine` (`Level.cs:1495`) and is not necessarily one of
+    // this room's map entities. The exported `carryOffset` is non-zero from the
+    // first pickup on; use it to allow the carried-in hypotheses in rooms that
+    // contain no holdable of their own.
+    let trace_has_carry_offset = segment.frames.iter().any(|frame| {
+        frame
+            .fields
+            .as_ref()
+            .and_then(|fields| fields.get("carryOffset"))
+            .and_then(<Vec2 as FromTraceValue>::from_trace_value)
+            .is_some_and(|offset| offset != Vec2::default())
+    });
     if outcome.status != "ok"
-        && map
-            .entities
-            .iter()
-            .any(|entity| entity.kind == EntityKind::TheoCrystal)
+        && (trace_has_carry_offset
+            || map
+                .entities
+                .iter()
+                .any(|entity| entity.kind == EntityKind::TheoCrystal))
     {
         for offset in [0.0f32, -1.0, -2.0, -3.0] {
             let held = replay(
@@ -3044,6 +3065,30 @@ fn simulate_segment(
                     previous_state.clone(),
                     false,
                     Some(glider_index),
+                    offset,
+                );
+                let better = held.exact_prefix > outcome.exact_prefix
+                    || (held.exact_prefix == outcome.exact_prefix
+                        && held.status == "ok"
+                        && outcome.status != "ok");
+                if better {
+                    outcome = held;
+                }
+            }
+        }
+        // A carried-in Glider that has no map entity in this room.
+        if outcome.status != "ok" && trace_has_carry_offset {
+            for offset in [0.0f32, -1.0, -2.0, -3.0] {
+                let held = replay(
+                    segment,
+                    map,
+                    None,
+                    None,
+                    dump,
+                    carried,
+                    previous_state.clone(),
+                    false,
+                    Some(glider_count),
                     offset,
                 );
                 let better = held.exact_prefix > outcome.exact_prefix

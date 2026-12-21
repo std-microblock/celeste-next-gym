@@ -815,18 +815,39 @@ impl Simulator {
     /// `TheoCrystal.Update`'s held branch (`theo.position = player.pos - 12`)
     /// and the runtime map entry's hitbox. Returns whether a crystal exists.
     pub fn seed_holding_theo(&mut self) -> bool {
+        let held_position = Vec2::new(
+            self.snapshot.pos.x + self.snapshot.carry_offset.x,
+            self.snapshot.pos.y + self.snapshot.carry_offset.y + self.snapshot.hold_carry_y_offset,
+        );
         if self.snapshot.theo_crystals.is_empty() {
-            return false;
+            // `TheoCrystal.OnPickup` adds `Tags.Persistent` (`TheoCrystal.cs:438-442`),
+            // so a crystal picked up in an earlier room survives `Level.TransitionRoutine`
+            // (`Level.cs:1495` only removes entities without `Tags.Persistent`/`Global`).
+            // The new room therefore need not contain a `theoCrystal` map entity at all:
+            // the carried one is still in the scene. Materialise it in the runtime map;
+            // every positional per-entity side table grows with `entities`.
+            self.runtime_map.entities.push(crate::Entity {
+                kind: EntityKind::TheoCrystal,
+                bounds: Rect::new(held_position.x - 4.0, held_position.y - 10.0, 8.0, 10.0),
+                direction: Vec2::default(),
+                shielded: false,
+                single_use: false,
+                nodes: Vec::new(),
+                name: "theoCrystal".to_owned(),
+            });
+            self.runtime_map.entity_ids.push(-1);
+            self.runtime_map.entity_visuals.push(Default::default());
+            self.static_mover_attachments.push(None);
+            self.snapshot.theo_crystals.push(crate::TheoCrystalSnapshot {
+                position: held_position,
+                ..crate::TheoCrystalSnapshot::default()
+            });
         }
         // The trace cannot export the sprite animation frame; the harness's
         // hidden `hold_carry_y_offset` stands in for `Sprite.CarryYOffset`
         // until an animation change is observed.
         self.snapshot.carry_anim_anchored = true;
         self.snapshot.carry_anim_anchor_pending = true;
-        let held_position = Vec2::new(
-            self.snapshot.pos.x + self.snapshot.carry_offset.x,
-            self.snapshot.pos.y + self.snapshot.carry_offset.y + self.snapshot.hold_carry_y_offset,
-        );
         self.snapshot.holding_theo = Some(0);
         {
             let theo = &mut self.snapshot.theo_crystals[0];
@@ -879,15 +900,38 @@ impl Simulator {
     /// `bubble`; the held position follows the same `carryOffset` target
     /// (`(0, -12)`) the TheoCrystal seed uses.
     pub fn seed_holding_glider(&mut self, index: usize) -> bool {
-        if index >= self.snapshot.gliders.len() {
+        if index > self.snapshot.gliders.len() {
             return false;
         }
-        self.snapshot.carry_anim_anchored = true;
-        self.snapshot.carry_anim_anchor_pending = true;
         let held_position = Vec2::new(
             self.snapshot.pos.x + self.snapshot.carry_offset.x,
             self.snapshot.pos.y + self.snapshot.carry_offset.y + self.snapshot.hold_carry_y_offset,
         );
+        if index == self.snapshot.gliders.len() {
+            // `Glider.OnPickup` adds `Tags.Persistent` (`Glider.cs:408`), so a held
+            // jellyfish survives a room transition even when the destination room
+            // has no `glider` map entity. Materialise the carried one at the end of
+            // the runtime entity list; the per-entity side tables grow with it.
+            self.runtime_map.entities.push(crate::Entity {
+                kind: EntityKind::Glider,
+                bounds: Rect::new(held_position.x - 4.0, held_position.y - 10.0, 8.0, 10.0),
+                direction: Vec2::default(),
+                shielded: false,
+                single_use: false,
+                nodes: Vec::new(),
+                name: "glider".to_owned(),
+            });
+            self.runtime_map.entity_ids.push(-1);
+            self.runtime_map.entity_visuals.push(Default::default());
+            self.static_mover_attachments.push(None);
+            self.snapshot.gliders.push(crate::GliderSnapshot {
+                position: held_position,
+                start: held_position,
+                ..crate::GliderSnapshot::default()
+            });
+        }
+        self.snapshot.carry_anim_anchored = true;
+        self.snapshot.carry_anim_anchor_pending = true;
         self.snapshot.holding_glider = Some(index as u16);
         let glider = &mut self.snapshot.gliders[index];
         glider.held = true;
@@ -10067,6 +10111,21 @@ fn pickup_update(p: &mut PlayerSnapshot, input: InputState) {
     }
 }
 
+/// `Player.Drop` (`Player.cs:2997-3005`): `Holding.Release(Vector2.Zero);
+/// Holding = null;`. Unlike `Throw` it applies no release velocity and leaves the
+/// current sprite animation alone. The callers are state entries that drop the
+/// carried Holdable: `BoostBegin` (`:4702-4705`), `BadelineBoostLaunch`
+/// (`:4991-4994`), `DoFlingBird` (`:5547-5550`) and `StartCassetteFly`
+/// (`:5596-5599`).
+fn drop_holdable(p: &mut PlayerSnapshot, map: &Map) {
+    if !holding_holdable(p) {
+        return;
+    }
+    let mut input = InputState::default();
+    input.move_y = 1;
+    release_holdable(p, input, map);
+}
+
 /// `Content/Graphics/Sprites.xml` `carry="..."` frame metadata. Only the
 /// `idle_carry`, `run_carry` and `jump_carry` texture paths carry entries; the
 /// `jumpSlow_carry` / `fallSlow_carry` animations pick frames 0..1 / 2..3 of
@@ -19159,7 +19218,9 @@ fn interact(
                 p.last_booster_target = p.boost_target;
                 p.booster_reuse_timer = 0.45;
                 p.state_timer = 0.25 + p.frame_delta_time * 2.0;
-                // Player.BoostBegin: RefillDash(); RefillStamina(); (Player.cs).
+                // Player.BoostBegin (`Player.cs:4698-4706`): `RefillDash();
+                // RefillStamina(); if (Holding != null) Drop();`.
+                drop_holdable(p, map);
                 refill_dash(p);
                 p.stamina = 110.0;
             }
@@ -19458,6 +19519,18 @@ fn interact(
                 } else {
                     bounce_truncated(p, map, target.y - 5.0);
                     let q = &mut p.puffers[puffer_index];
+                    // `Puffer.OnPlayer` (`Puffer.cs:566-569`): `GotoHit(player.Center)`,
+                    // `MoveToX(anchorPosition.X)`, `idleSine.Reset()`,
+                    // `anchorPosition = lastSinePosition = Position`. The horizontal
+                    // MoveToX snaps the hit-state puffer back onto its idle anchor
+                    // (with `Platform`-style movementCounter rounding) before it starts
+                    // falling; without it the puffer keeps its bobbed x offset and a
+                    // later PlayerCollider pass can miss the player's hurtbox.
+                    let amount_x = q.anchor.x - (q.center.x + q.remainder.x);
+                    q.remainder.x += amount_x;
+                    let step_x = q.remainder.x.round_ties_even();
+                    q.remainder.x -= step_x;
+                    q.center.x += step_x;
                     q.state = 1;
                     q.hit_speed = Vec2::new(0.0, 200.0);
                     q.idle_sine_counter = 0.0;
@@ -20138,6 +20211,9 @@ fn try_begin_badeline_boost(
     // This takeover happens after `Player.Update` (and after the post-step
     // `was_normal` check below), so without it a pending wall boost survived
     // into StDummy and later paid its +27.5 stamina refund.
+    // `BadelineBoost.BoostRoutine` (`BadelineBoost.cs:138-141`) starts with
+    // `if (player.Holding != null) player.Drop();` before the state takeover.
+    drop_holdable(p, map);
     if p.state == PlayerState::Normal {
         normal_end(p);
     }
@@ -20314,6 +20390,8 @@ fn begin_badeline_launch(p: &mut PlayerSnapshot, map: &mut Map) {
     p.launch_approach_x = Some(p.last_badeline_boost_target.x);
     p.speed = Vec2::new(0.0, -330.0);
     p.auto_jump = true;
+    // `Player.BadelineBoostLaunch` (`Player.cs:4991-4994`): `if (Holding != null) Drop();`
+    drop_holdable(p, map);
     // Player.BadelineBoostLaunch: RefillDash(); RefillStamina(); (Player.cs).
     refill_dash(p);
     p.stamina = 110.0;
