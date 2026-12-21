@@ -5265,3 +5265,40 @@ regressed 0**; **100pct ok 777 -> 799 (+22), mismatch 119, regressed 0, frames +
 Remaining top actionable classes (worklist-r6d-202.md): pos+speed|StNormal 36, pos|StNormal 15,
 speed|StNormal 11 (mostly Floaty lift float / StPickup residuals), pos|StDash 10, pos+speed+state|StDash 7,
 pos+speed+state|StNormal 7, dashes+pos+speed+state|StDash 4, pos|StDreamDash 3, dashes+speed|StNormal 3, ...
+
+## Round 7 FINAL (merged into master `ca89756` + docs)
+
+Round-7 commits cherry-picked on master (from 7c885f4): misc7 `3620d3f` AngryOshiro state machine without
+Puffer priming + prime only when Oshiro exists at anchor (roof00 gated) -> roof05 x2/roof06/3H|21 x2;
+misc7 `c4d3a9c` re-enable DashCoroutine swapCancel using C# Math.Sign for SwapBlock.Direction (vertical
+blocks Direction.X==0) -> 5-MirrorTemple a-06 ok, 5X|00 no longer regressed; misc7 `8d3b6f1` Level.EnforceBounds
+TheoCrystal right-bound clamp + TheoCrystal.Update right-bound RemoveSelf (removed flag) -> MT d-04 x2 stay ok,
+d-00 x2 91->99; dash7 `f872b2a` HeartGem coroutine tie-order slot before Player for OldSite|2|02 -> ok 895;
+posnormal7 `d628bef` DreamBlock tween ordering by depth with `below` decode (+5000 pre-Player, -11000
+post-Player except DreamDash/intro) -> OldSite d1/d2, Summit c-04 ok; posnormal7 `6b2b1bb` after-Player
+WindController before negative-depth solids + drop wind-vs-FallingBlock special case -> wind-room slice +6 ok;
+posnormal7 `68ded07` OnSquish TrySquishWiggle(3,5) with pusher collidable for candidates, pusher excluded for
+the post-wiggle CanUnDuck check -> fixes round-6's 02b regression; MT b-01b, Summit f-08, f-11, GR c-03 x2 ok.
+
+Full gate on `ca89756` (vs r6d `f681fc4`): **202 v8 ok 1304 -> 1325 (+21), mismatch 142 (52 StAttract +
+90 actionable), unsupported 0, no_live_window 1, frames +4,705, exact +4,726, improved 26 / identical 1442 /
+regressed 0**; **100pct ok 799 -> 810 (+11), mismatch 108, regressed 0, frames +3,220, exact +3,231**;
+1a 20/20 ok; `cargo test -p celeste-physics --release --lib` 385 passed. Reports `r7a-202.json` /
+`r7a-100pct.json` / `r7a-1a.json` / `segdiff-r7a-*.json`.
+
+Pending (not merged): posspeed7 `76793de` (MoveBlock cardinal lift snap - GR b-05; wind-before-MoveBlock -
+GR d-02 x2; cassette LiftSpeed adoption for wall jump - OldSite|1|end x2; DashCoroutine tail Speed.Y*=0.75
+outside DashDir.Y<=0 - Summit e-08; slice ok 0->6, regressed=0) - cherry-pick conflicts with posnormal7's
+wind reorder (3 conflicts in sim.rs: wind_before_falling_blocks block, wind_after_player tail block, and
+wind_controller_precedes_move_blocks helper placement). dashcount7 `6769a95` (Oshiro superset: set_oshiro_added_y
+fixes 3H|17 x2, OshiroTrigger decode/deferred spawn fixes 3X|02 spawn, inactive Gondola Solid rect fixes
+MT a-00x, prune_removed_oshiros) - conflicts with the misc7 Oshiro already merged. Others validated on their
+own branches: misc7 `37a29b8` (OnSquish, equivalent to posnormal7 68ded07 - already in master), dash7
+`c6d0827` (Oshiro variant with OSHIRO_AI gating for CR17).
+Remaining actionable classes (r7a): pos+speed|StNormal 32, speed|StNormal 11, pos|StDash 9,
+pos+speed+state|StNormal 7, pos|StNormal 6, pos+speed+state|StDash 5, dashes+pos+speed+state|StDash 4, ...
+Leads: Seeker Stunned PointBounce (c-08/c-10 x2/d-20 x2), StPickup thrown Theo position, HeartGem timing
+(Summit 2|03/g-03, HeartGemDoor Core 0|02/1|01/2|intro), out-of-room Filler cells (Reflection 04), Cloud
+rebound (GR a-08), FallingBlock (Reflection a-06 x2), Floaty lift float residuals, RumbleTrigger/CrumbleWall
+(j-00b/j-04/j-08), Puffer boundary (LL b-03), TalkComponent dash suppression (intro-01-future), CrushBlock
+(h-09), 3X|02 refill freeze timing, j-06/j-16 1px, cassette lift/pickup residuals.
