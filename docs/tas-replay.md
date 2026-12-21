@@ -5170,3 +5170,59 @@ Known leads not landed: moving DreamBlock tween (dashstate3/dash3 rebased), Hear
 level-load stall-row rows, StPickup carryOffset/per-animation CarryYOffset, Seeker AI (Idle/Patrol/Spotted/
 Attack/Pathfinder), MovingPlatform spring/timing residuals, CassetteBlockManager chapter beat phase, ZipMover
 travel, CrushBlock in remaining rooms, Booster reuse timer, PlayerSeeker, Bridge/BridgeTile, moving vehicles.
+
+## Round 4 (2026-12-21 afternoon): master `414dcbb` - 202 ok 1198 -> 1233, 1a 20/20, 0 regressions
+
+Round 4 ran 8 workstreams (`w5-<name>` worktrees, branches `fix5-<name>`, base `4525bd3`). Final gates on
+`414dcbb` (202 = trace-202-v8; 100pct/1a = v7):
+
+| trace | ok | mismatch | unsupported | no_live_window | frames | exact | improved / identical / regressed (vs r3d) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 202 (v8) | **1233** (was 1198, +35) | 234 | **0** | 1 | **323,646** (+8,989) | **323,363** (+9,021) | **58 / 1410 / 0** |
+| 100pct (v7) | **753** (was 732, +21) | 165 | **0** | 0 | **190,530** (+5,316) | **190,336** (+5,334) | **41 / 877 / 0** |
+| 1a (v7) | **20/20 ok** (was 19) | 0 | 0 | 0 | 2,423 | 2,423 | the last 1a mismatch is fixed |
+
+`cargo test -p celeste-physics --release --lib` on `414dcbb`: **381 passed, 0 failed**.
+Reports: `r4a-202.json` = `master-414dcbb-202.json`, `r4a-100pct.json`, `segdiff-r4a-*.json`,
+`worklist-r4a-202.md`. Round-4 brief: `SUBAGENT_BRIEF_ROUND4.md`.
+
+### Landed (commit -> mechanism)
+
+- **cassette4** `9f4b81e` StCassetteFly state machine (`StartCassetteFly` SimpleCurve + `CassetteFlyCoroutine`
+  0.4s wait / Approach(lerp,1,1.6dt) sine-in-out tween / 0.2s wait / Normal), `cassetteFlyLerp` restored:
+  both former `unsupported` segments (`1-ForsakenCity|0|11z|11498`, `6-Reflection|0|04e|87037`) are **ok**.
+- **dashcount4** `8018855` Spring.BounceAnimate triggers attached StaticMover platforms (FallingBlock/MoveBlock/
+  FloatySpaceBlock sinkTimer/dashEase); Puffer Hit-state springs, ledge nudge, ceiling semantics:
+  7-Summit|2|03 x2 and LostLevels h-01 ok.
+- **dash4** `a8258d8` SwapBlock grab at DashDir publish enters Climb (DashCoroutine 4520-4529); `7c78d5c`
+  HeartGemDoor closed runtime solids re-done safely (`opened_heartgem_door_<n>` flag, openDistance shift,
+  `startHidden` contributes nothing; decode heartGemDoor attrs) - LostLevels f-door stays ok, 9-Core 01 and
+  intro x2 improve.
+- **dummy4** `4b361cf` ClutterSwitch.Update + AbsorbRoutine (sink/rider carry, 1.5s absorb -> Normal);
+  BadelineBoost.Update canSkip relocation; NPC09_Granny Outside/Inside cutscene triggers; CS06_Campfire
+  opening NaiveMove walk. 6 StDummy segments ok (Resort 10-d/10-x/12-x, 9-Core 00).
+- **posspeed4** `7cf97a5` WallJump side-solid LiftSpeed fallback (CollideFirst<Solid> Position+3*-dir adopts
+  solid.LiftSpeed); CrushBlock breaks overlapped DashBlocks (thruDashBlocks, Freeze); refined fresh-Player
+  level-load stall row (only inside the replay window, next row also frozen, DoNotLoad changed, player
+  unmoved - the round-3 version was reverted because it hit Summit StIntroJump). +7 ok (OldSite end_6,
+  GoldenRidge d-10 x2, Summit g-03, f-01, MirrorTemple b-07 x2).
+- **posnormal4** `e3a5193` moving DreamBlock yoyo tween + priming + `TreatNaive` riders in MoveExact (the
+  round-3 d23e7c9 version was reverted for missing the anchor phase / naive branch); RedDashBegin keeps duck
+  on ground; DashSwitch.Update holding press (down-facing, GetPlayerOnTop, Holding); StarFly double Atan2 trig.
+  OldSite d2|14777 & d2|279217, MirrorTemple a-03 ok.
+- **death4** `414dcbb` CameraOffsetTrigger decode + live camera_offset; camera follow gated on
+  InControl/ForceCameraUpdate; TempleGate.TheoIsNearby inverted + entity Position X convention;
+  wind-before-FallingBlock order in wind_after_player rooms. 10 dead-cluster segs ok (Reflection 02 x2,
+  Reflection|2|02, Reflection|1|a-01 x2, Summit|1|e-03 x2, MirrorTemple|1|d-04 x2, LostLevels h-06).
+- **statemix4** (in progress at the time of this commit; interim finding: carried Holdables' movementCounter
+  must survive the carry, carryOffset tween + Sprite.CarryYOffset metadata; not yet in this table).
+
+### Remaining after round 4
+
+234 mismatch = **52 StAttract** + **182 actionable**; 0 unsupported; 1 no_live_window
+(`LostLevels|0|end-granny|458833`, granny cutscene rows with zero live Player.Update). Top actionable
+classes (`worklist-r4a-202.md`): `pos+speed|StNormal` 46, `pos|StNormal` 20, `pos+speed+state|StDash` 10,
+`dashes+pos+speed+state|StDash` 9, `dashes+pos+speed|StNormal` 9, `pos|StDash` 9, `pos+speed+state|StNormal` 8,
+`dashes+speed|StNormal` 7, `speed|StNormal` 6, `pos|StClimb` 5, ... Known leads: CassetteBlockManager chapter
+beat phase (several classes), Seeker AI (MirrorTemple c-*/d-*/e-*), AngryOshiro chase, PlayerSeeker (void x2),
+StPickup carryOffset/Sprite.CarryYOffset, LiftBoost/timing residuals, MoveBlock/Cloud/FinalBoss rooms.
