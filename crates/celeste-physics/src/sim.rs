@@ -3002,6 +3002,38 @@ fn initialize_floaty_blocks(map: &mut Map) -> Vec<FloatyBlockGroup> {
             dash_direction: Vec2::default(),
         });
     }
+    // `AddToGroupAndFindChildren`/`AddJumpThru` (`FloatySpaceBlock.cs:173-207`): every
+    // `JumpThru` overlapping a member's two expanded probes joins the group's `Moves` and is
+    // moved by the master's `MoveToTarget` exactly like the blocks. They are `Platform`s, so
+    // their own `JumpThru.MoveHExact`/`MoveVExact` rider carry applies instead of Solid's.
+    let jump_thru_indices: Vec<usize> = map
+        .entities
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entity)| (entity.kind == EntityKind::JumpThru).then_some(index))
+        .collect();
+    for group in &mut groups {
+        let mut added = Vec::new();
+        for &jt in &jump_thru_indices {
+            let jb = map.entities[jt].bounds;
+            let touches = group.members.iter().any(|member| {
+                let b = map.entities[member.entity_index].bounds;
+                Rect::new(b.x - 1.0, b.y, b.width + 2.0, b.height).intersects(jb)
+                    || Rect::new(b.x, b.y - 1.0, b.width, b.height + 2.0).intersects(jb)
+            });
+            if touches && !group.members.iter().any(|m| m.entity_index == jt) {
+                added.push(jt);
+            }
+        }
+        for jt in added {
+            let bounds = map.entities[jt].bounds;
+            group.members.push(FloatyBlockMember {
+                entity_index: jt,
+                original: bounds,
+                remainder: Vec2::default(),
+            });
+        }
+    }
     for group in &mut groups {
         pre_roll_floaty_group(map, group);
     }
@@ -3218,13 +3250,16 @@ fn advance_floaty_blocks(
     for group in groups.iter_mut() {
         let mut ridden = false;
         for member in &group.members {
-            if map
-                .entities
-                .get(member.entity_index)
-                .is_some_and(|entity| player_riding_solid(p, entity.bounds))
-            {
-                ridden = true;
-                break;
+            if let Some(entity) = map.entities.get(member.entity_index) {
+                let is_rider = if entity.kind == EntityKind::JumpThru {
+                    player_is_riding_jump_thru(p, entity.bounds)
+                } else {
+                    player_riding_solid(p, entity.bounds)
+                };
+                if is_rider {
+                    ridden = true;
+                    break;
+                }
             }
         }
         if ridden {
@@ -3239,7 +3274,7 @@ fn advance_floaty_blocks(
         }
         group.sine_wave += dt;
         group.dash_ease = approach(group.dash_ease, 0.0, dt * FLOATY_DASH_EASE_RATE);
-        move_floaty_group_to_target(p, map, group);
+        move_floaty_group_to_target(p, map, attachments, group);
         // `Solid.MoveHExact`/`MoveVExact` -> `MoveStaticMovers`: the spring
         // mounted on a floaty block follows its whole-pixel movement.
         for member in &group.members {
@@ -3267,6 +3302,7 @@ fn advance_floaty_blocks(
 fn move_floaty_group_to_target(
     p: &mut PlayerSnapshot,
     map: &mut Map,
+    attachments: &[Option<StaticMoverAttachment>],
     group: &mut FloatyBlockGroup,
 ) {
     let dt = p.frame_delta_time;
@@ -3284,6 +3320,7 @@ fn move_floaty_group_to_target(
         let original = group.members[index].original;
         let target_y = original.y + sink + sine + dash.y;
         let target_x = original.x + dash.x;
+        let is_jump_thru = map.entities[entity_index].kind == EntityKind::JumpThru;
         let env = solid_collision_env(map, entity_index);
         let mut lift = Vec2::default();
         // `key.MoveToY(...)` then `key.MoveToX(...)` (`FloatySpaceBlock.cs:288-289`).
@@ -3321,14 +3358,26 @@ fn move_floaty_group_to_target(
             } else {
                 group.members[index].remainder.y -= step;
             }
-            move_runtime_solid_exact(
-                p,
-                &mut map.entities[entity_index].bounds,
-                &env,
-                horizontal,
-                step,
-                lift,
-            );
+            if is_jump_thru {
+                jump_thru_move_exact(
+                    p,
+                    map,
+                    attachments,
+                    entity_index,
+                    horizontal,
+                    step as i32,
+                    lift,
+                );
+            } else {
+                move_runtime_solid_exact(
+                    p,
+                    &mut map.entities[entity_index].bounds,
+                    &env,
+                    horizontal,
+                    step,
+                    lift,
+                );
+            }
         }
     }
 }
