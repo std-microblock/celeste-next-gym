@@ -390,6 +390,30 @@ pub struct SnowballState {
     pub sine_counter: f32,
 }
 
+/// One moving `DreamBlock` (`DreamBlock.cs:86-118`). When the map element has
+/// a `node` and the player owns the DreamDash inventory, `Added` installs a
+/// `TweenMode.YoyoLooping` `Ease.SineInOut` tween of duration
+/// `distance / 12` (`/ 36` when `fastMoving`) that calls
+/// `MoveTo(Vector2.Lerp(start, end, t.Eased))` every live frame.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DreamBlockSnapshot {
+    /// Index into `Map.entities`.
+    pub entity_index: u32,
+    /// Tween start (the map position at the room build).
+    pub start: Vec2,
+    /// `node`: `data.FirstNodeNullable(offset)`.
+    pub end: Vec2,
+    /// Tween duration in seconds (`distance / 12`, `/ 36` if fast).
+    pub duration: f32,
+    /// `Platform.movementCounter` of the `MoveToX`/`MoveToY` calls.
+    pub remainder: Vec2,
+    /// `data.Bool("fastMoving")`.
+    pub fast_moving: bool,
+    /// `data.Bool("oneUse")`.
+    pub one_use: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CassetteManagerSnapshot {
@@ -961,6 +985,10 @@ pub struct PlayerSnapshot {
     /// Whether a `windAttackTrigger` has already been entered in this room load. Each trigger
     /// removes itself after its first `OnEnter`, and only the first one ever spawns a snowball.
     pub snowball_triggered: bool,
+    /// Elapsed live engine time used by the moving DreamBlock tween clock.
+    pub dream_block_clock: f32,
+    /// Per moving DreamBlock state, in map entity order.
+    pub dream_blocks: Vec<DreamBlockSnapshot>,
     /// Per-entity CloseBehindPlayerAlways TempleGate state.
     pub temple_gates: Vec<TempleGateSnapshot>,
     /// `CoreModeToggle.cooldownTimer` (`CoreModeToggle.cs:12`, `:105`, `:124`, `:128-135`), one
@@ -1269,6 +1297,8 @@ impl Default for PlayerSnapshot {
             seekers: vec![],
             puffers: Vec::new(),
             fireballs: Vec::new(),
+            dream_block_clock: 0.0,
+            dream_blocks: Vec::new(),
             snowballs: vec![],
             snowball_triggered: false,
             temple_gates: vec![],
