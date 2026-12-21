@@ -2017,9 +2017,15 @@ fn map_from_binary_inner(
                         };
                         (Rect::new(ex, ey, raw_width, raw_height), direction)
                     }
-                    "theoCrystal" | "glider" => {
+                    "theoCrystal" => {
                         (Rect::new(ex - 4.0, ey - 10.0, 8.0, 10.0), Vec2::default())
                     }
+                    "glider" => (
+                        Rect::new(ex - 4.0, ey - 10.0, 8.0, 10.0),
+                        // `Glider(data,offset)` forwards `data.Bool("bubble")`
+                        // (`Glider.cs:84`); direction.x carries that flag.
+                        Vec2::new(if attr_bool(el, "bubble", false) { 1.0 } else { 0.0 }, 0.0),
+                    ),
                     "blackGem" | "heartGem" => {
                         (Rect::new(ex - 8.0, ey - 8.0, 16.0, 16.0), Vec2::default())
                     }

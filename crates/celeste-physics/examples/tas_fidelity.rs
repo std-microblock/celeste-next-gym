@@ -2137,7 +2137,11 @@ fn replay(
                 .dashes
                 .filter(|value| (0..=u8::MAX as i64).contains(value))
                 .map(|value| value as u8);
-            simulator.set_session_inventory(dashes, inventory.no_refills);
+            simulator.set_session_inventory(
+                dashes,
+                inventory.no_refills,
+                inventory.dream_dash,
+            );
         }
         // `Session.DoNotLoad` grows *inside* a room visit too: `RemoveAndFlagAsGone`
         // classes (`DashBlock`, `LockBlock` once its key-follower unlocks it,
@@ -2169,6 +2173,17 @@ fn replay(
             }
         }
         let before = simulator.snapshot().clone();
+        let trace_state = frame.state_name.as_deref().and_then(state_from_name);
+        // `NPC05_Badeline.FirstScene` runs before `Player.Update` in its room's
+        // entity order and assigns `player.StateMachine.State = 20`
+        // (`NPC05_Badeline.cs:100-104`); the very same frame already executes
+        // `TempleFallUpdate`. Adopt it before stepping so the frame's movement
+        // is produced by the new callback.
+        if trace_state == Some(PlayerState::TempleFall)
+            && simulator.snapshot().state != PlayerState::TempleFall
+        {
+            simulator.force_cutscene_state(PlayerState::TempleFall);
+        }
         let step_outcome = simulator.step(input).map(|_| ());
         if step_outcome.is_ok() {
             // Cutscene scripts are not replayed by the simulator. Two entry
@@ -2180,12 +2195,58 @@ fn replay(
             // `Player.Update` from running (`:47-49`). Adopt the state the
             // exported row shows and run only the StateMachine End/Begin
             // callbacks the source setter would run.
-            if let Some(wanted) = frame.state_name.as_deref().and_then(state_from_name) {
+            if let Some(wanted) = trace_state {
                 if simulator.snapshot().state != wanted
                     && (frozen_mutation || wanted == PlayerState::Dummy)
                 {
                     simulator.force_cutscene_state(wanted);
                 }
+            }
+            // `NPC05_Badeline` / cutscene `DummyWalkTo`-style coroutines run
+            // after `Player.Update` (their entity updates later in the same
+            // frame) or from `Tags.FrozenUpdate`. The trace exports the fields
+            // they write; replay the post-step dummy walk approach and adopt
+            // the script's frozen mutations so the next live frame starts from
+            // the recorded player state.
+            if trace_state == Some(PlayerState::Dummy)
+                && simulator.snapshot().state == PlayerState::Dummy
+            {
+                let fields = frame.fields.as_ref();
+                let bool_field = |key: &str| {
+                    fields
+                        .and_then(|fields| fields.get(key))
+                        .and_then(Value::as_bool)
+                };
+                let int_field = |key: &str| {
+                    fields
+                        .and_then(|fields| fields.get(key))
+                        .and_then(Value::as_i64)
+                };
+                simulator.apply_cutscene_dummy_step(
+                    int_field("Facing"),
+                    bool_field("DummyMoving"),
+                    bool_field("DummyGravity"),
+                    bool_field("DummyFriction"),
+                    bool_field("DummyMaxspeed"),
+                    expected.speed.map(|speed| speed[0] as f32),
+                );
+            }
+            if frozen_mutation
+                && (trace_state == Some(PlayerState::Dummy)
+                    || (index > 0
+                        && segment.frames[index - 1].state_name.as_deref()
+                            == Some("StDummy")))
+            {
+                let t = &truth[index];
+                simulator.adopt_cutscene_kinematics(
+                    t.position,
+                    t.speed,
+                    t.movement_counter,
+                    t.facing,
+                    t.dashes.and_then(|dashes| u8::try_from(dashes).ok()),
+                    t.stamina.map(|stamina| stamina as f32),
+                    t.on_ground,
+                );
             }
         }
         let actual = simulator.snapshot();

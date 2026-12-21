@@ -359,12 +359,25 @@ impl Simulator {
     /// `Inventory.Dashes = 2/1`); the simulator has no entity model for those
     /// triggers, so a caller replaying a segment hands the exported values in
     /// before each frame.
-    pub fn set_session_inventory(&mut self, max_dashes: Option<u8>, no_refills: Option<bool>) {
+    pub fn set_session_inventory(
+        &mut self,
+        max_dashes: Option<u8>,
+        no_refills: Option<bool>,
+        dream_dash: Option<bool>,
+    ) {
         if let Some(max_dashes) = max_dashes {
             self.snapshot.max_dashes = max_dashes;
         }
         if let Some(no_refills) = no_refills {
             self.snapshot.no_refills = no_refills;
+        }
+        // `Session.Inventory.DreamDash` (`PlayerInventory.cs`) is set mid-
+        // chapter by the Old Site mirror cutscene (`CS02_Mirror.cs:104`).
+        // The row's exported inventory is post-frame, so the harness passes
+        // the previous row's value; without this `Player.DreamDashCheck`
+        // never sees the unlocked dash (`can_dream_dash`).
+        if let Some(dream_dash) = dream_dash {
+            self.snapshot.can_dream_dash = dream_dash;
         }
     }
 
@@ -682,6 +695,102 @@ impl Simulator {
                 self.snapshot.dummy_gravity = true;
             }
             other => self.snapshot.state = other,
+        }
+    }
+
+    /// Replay one step of a cutscene-driven `Player.Dummy*` coroutine after
+    /// `Player.Update` (`DummyWalkTo` / `DummyWalkToExact` / `DummyRunTo`,
+    /// `Player.cs:5751-5834`). Those coroutines are driven by cutscene scripts
+    /// the simulator does not decode; the trace exports the fields they write:
+    /// `Facing`, `DummyMoving`, the three `Dummy*` behaviour flags, and the
+    /// post-coroutine `Speed.X`. When `DummyMoving` is set the active
+    /// coroutine performs `Speed.X = Calc.Approach(Speed.X, +/-speed, 1000 *
+    /// dt)` on every live frame; its target lies in the direction of the
+    /// exported post-step speed, so applying `Approach` towards that value
+    /// reproduces the script write exactly (an unsaturated approach lands on
+    /// the value; a saturated one moves by exactly `1000 * dt`).
+    pub fn apply_cutscene_dummy_step(
+        &mut self,
+        facing: Option<i64>,
+        moving: Option<bool>,
+        gravity: Option<bool>,
+        friction: Option<bool>,
+        max_speed: Option<bool>,
+        game_speed_x: Option<f32>,
+    ) {
+        if self.snapshot.state != PlayerState::Dummy {
+            return;
+        }
+        if let Some(facing) = facing {
+            self.snapshot.facing = facing > 0;
+        }
+        if let Some(moving) = moving {
+            self.snapshot.dummy_moving = moving;
+        }
+        if let Some(gravity) = gravity {
+            self.snapshot.dummy_gravity = gravity;
+        }
+        if let Some(friction) = friction {
+            self.snapshot.dummy_friction = friction;
+        }
+        if let Some(max_speed) = max_speed {
+            self.snapshot.dummy_maxspeed = max_speed;
+        }
+        if self.snapshot.dummy_moving {
+            if let Some(target) = game_speed_x {
+                let step = 1000.0 * self.snapshot.frame_delta_time;
+                if target != self.snapshot.speed.x
+                    && (target - self.snapshot.speed.x).abs() <= step + 1e-3
+                {
+                    self.snapshot.speed.x = approach(self.snapshot.speed.x, target, step);
+                }
+            }
+        } else if let Some(target) = game_speed_x {
+            // `DummyWalkToExact` ends with `Speed.X = 0f;` (`Player.cs:5804`),
+            // unlike `DummyWalkTo`/`DummyRunTo` which leave the last Speed.X
+            // to `DummyUpdate`'s friction. The exported row shows the zeroed
+            // value on the frame the coroutine finishes.
+            if target == 0.0 && self.snapshot.speed.x != 0.0 {
+                self.snapshot.speed.x = 0.0;
+            }
+        }
+    }
+
+    /// Adopt the player fields a cutscene's `Tags.FrozenUpdate` script wrote
+    /// while `Player.Update` was skipped (teleports, `Speed = Vector2.Zero`,
+    /// facing changes, ...). Only used on stalled rows whose player snapshot
+    /// changed between exported rows, which the gate already treats as an
+    /// out-of-`Player.Update` mutation and never compares.
+    pub fn adopt_cutscene_kinematics(
+        &mut self,
+        position: Option<[f64; 2]>,
+        speed: Option<[f64; 2]>,
+        movement_counter: Option<[f64; 2]>,
+        facing: Option<i64>,
+        dashes: Option<u8>,
+        stamina: Option<f32>,
+        on_ground: Option<bool>,
+    ) {
+        if let Some([x, y]) = position {
+            self.snapshot.pos = Vec2::new(x as f32, y as f32);
+        }
+        if let Some([x, y]) = speed {
+            self.snapshot.speed = Vec2::new(x as f32, y as f32);
+        }
+        if let Some([x, y]) = movement_counter {
+            self.snapshot.movement_remainder = Vec2::new(x as f32, y as f32);
+        }
+        if let Some(facing) = facing {
+            self.snapshot.facing = facing > 0;
+        }
+        if let Some(dashes) = dashes {
+            self.snapshot.dashes = dashes;
+        }
+        if let Some(stamina) = stamina {
+            self.snapshot.stamina = stamina;
+        }
+        if let Some(on_ground) = on_ground {
+            self.snapshot.on_ground = on_ground;
         }
     }
 
@@ -1262,8 +1371,11 @@ fn initialize_gliders(p: &mut PlayerSnapshot, map: &mut Map) {
     for (glider_index, entity_index) in glider_indices.into_iter().enumerate() {
         let entity = &mut map.entities[entity_index];
         if glider_index == p.gliders.len() {
+            let position = Vec2::new(entity.bounds.x + 4.0, entity.bounds.y + 10.0);
             p.gliders.push(crate::GliderSnapshot {
-                position: Vec2::new(entity.bounds.x + 4.0, entity.bounds.y + 10.0),
+                position,
+                start: position,
+                bubble: entity.direction.x > 0.0,
                 ..crate::GliderSnapshot::default()
             });
         }
@@ -7897,11 +8009,28 @@ fn advance_gliders(p: &mut PlayerSnapshot, map: &mut Map) {
         glider.gravity_timer = (glider.gravity_timer - p.frame_delta_time).max(0.0);
         glider.no_gravity_timer = (glider.no_gravity_timer - p.frame_delta_time).max(0.0);
         glider.high_friction_timer = (glider.high_friction_timer - p.frame_delta_time).max(0.0);
+        if glider.bubble {
+            // `platformSine` is `new SineWave(0.3f)` (`Glider.cs:76`); its
+            // `Update` (`Monocle/SineWave.cs`) advances the counter by
+            // `2*PI*frequency*dt` and wraps at `8*PI`.
+            let full = 8.0 * std::f32::consts::PI;
+            glider.platform_sine_counter = (glider.platform_sine_counter
+                + 2.0 * std::f32::consts::PI * 0.3 * p.frame_delta_time)
+                % full;
+        }
         if p.holding_glider == Some(glider_index as u16) {
             glider.held = true;
             glider.position = Vec2::new(p.pos.x, p.pos.y - 12.0);
             glider.speed = Vec2::default();
             glider.remainder = Vec2::default();
+        } else if glider.bubble {
+            // `Glider.Update` (`Glider.cs:244-247`): a non-held bubbled glider
+            // ignores gravity and hovers around its spawn position.
+            glider.held = false;
+            glider.position = Vec2::new(
+                glider.start.x,
+                glider.start.y + glider.platform_sine_counter.sin(),
+            );
         } else {
             glider.held = false;
             let on_ground =
@@ -13033,6 +13162,25 @@ fn interact(
     let mut refill_index = 0usize;
     let mut core_toggle_index = 0usize;
     for (entity_index, entity) in map.entities.iter().enumerate() {
+        // `TempleBigEyeball` (`TempleBigEyeball.cs:9`) is not decoded into its
+        // own EntityKind: the raw map rectangle is the 8x8 data position while
+        // the entity installs `Hitbox(48f, 64f, -24f, -32f)` plus
+        // `PlayerCollider(OnPlayer)` (`:50-52`). `OnPlayer` (`:58-67`) calls
+        // `player.ExplodeLaunch(player.Center + Vector2.UnitX * 20f)` with the
+        // default snapUp/sidesOnly. `triggered` is only ever set by a fast
+        // unheld TheoCrystal in `OnHoldable`, so every player contact bounces.
+        if entity.kind == EntityKind::Unknown && entity.name == "templeBigEyeball" {
+            let rect = Rect::new(entity.bounds.x - 24.0, entity.bounds.y - 32.0, 48.0, 64.0);
+            let hurt = current_player_hurt_rect(p);
+            if rect.intersects(hurt) {
+                let center = Vec2::new(
+                    hurt.x + hurt.width * 0.5,
+                    hurt.y + hurt.height * 0.5,
+                );
+                explode_launch(p, input, Vec2::new(center.x + 20.0, center.y), true, false);
+            }
+            continue;
+        }
         let current_bumper = (entity.kind == EntityKind::Bumper).then(|| {
             let index = bumper_index;
             bumper_index += 1;

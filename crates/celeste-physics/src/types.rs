@@ -241,6 +241,13 @@ pub struct GliderSnapshot {
     pub high_friction_timer: f32,
     /// Glider.OnSquish removes the actor when both wiggle searches fail.
     pub removed: bool,
+    /// `Glider.bubble` (`Glider.cs:40,59`): a bubbled glider ignores gravity
+    /// and instead hovers at `startPos + UnitY * platformSine.Value`
+    /// (`Glider.cs:244-247`).
+    pub bubble: bool,
+    pub start: Vec2,
+    /// `platformSine.Counter` for `new SineWave(0.3f)` (`Glider.cs:76`).
+    pub platform_sine_counter: f32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
