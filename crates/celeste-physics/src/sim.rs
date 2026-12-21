@@ -8814,15 +8814,9 @@ fn player_on_squish(p: &mut PlayerSnapshot, env: &SolidCollisionEnv, pusher: Rec
         p.pos = was;
     }
 
-    // `Player.OnSquish` calls `TrySquishWiggle(data, 3, 5)`. The first pass
-    // checks around the current Position, the second around
-    // `data.TargetPosition`, with wiggleY = 5 (`Actor.cs` TrySquishWiggle).
-    // Crucially TrySquishWiggle re-enables `data.Pusher.Collidable = true`
-    // for both passes, so every candidate must also be checked against the
-    // moved pusher rectangle.
     for origin in [p.pos, target] {
         for x in 0..=3 {
-            for y in 0..=5 {
+            for y in 0..=3 {
                 if x == 0 && y == 0 {
                     continue;
                 }
@@ -8830,15 +8824,18 @@ fn player_on_squish(p: &mut PlayerSnapshot, env: &SolidCollisionEnv, pusher: Rec
                     for y_sign in [1.0, -1.0] {
                         let candidate =
                             Vec2::new(origin.x + x as f32 * x_sign, origin.y + y as f32 * y_sign);
+                        // Player.OnSquish re-enables the pusher only for the
+                        // two initial Solid checks, then sets
+                        // data.Pusher.Collidable = false before calling
+                        // TrySquishWiggle. The wiggle itself must therefore
+                        // search against the room solids alone.
                         if !env_solid_at(
                             env,
                             current_player_rect(p, candidate.x, candidate.y),
-                            Some(pusher),
+                            None,
                         ) {
                             p.pos = candidate;
-                            if ducked
-                                && !env_solid_at(env, player_rect(p.pos.x, p.pos.y), Some(pusher))
-                            {
+                            if ducked && !env_solid_at(env, player_rect(p.pos.x, p.pos.y), None) {
                                 p.ducking = false;
                             }
                             return;
@@ -22009,7 +22006,7 @@ mod tests {
     }
 
     #[test]
-    fn squish_wiggle_keeps_the_pusher_collidable() {
+    fn squish_wiggle_disables_the_pusher_after_target_position_checks() {
         let env = SolidCollisionEnv::default();
         let pusher = Rect::new(52.0, 43.0, 8.0, 11.0);
         let mut p = PlayerSnapshot {
@@ -22020,12 +22017,10 @@ mod tests {
         let target = p.pos;
         player_on_squish(&mut p, &env, pusher, target);
 
-        // `Actor.TrySquishWiggle` (`Actor.cs`) sets `Pusher.Collidable = true`
-        // before both wiggle passes, so the escaped position must clear the
-        // moved pusher rectangle as well as the room solids. With the pusher
-        // spanning y 43..54 and wiggleY 5, the first free candidate is the
-        // duck hitbox just above it at y = 43.
-        assert_eq!(p.pos, Vec2::new(56.0, 43.0));
+        // The original position and TargetPosition are both inside the
+        // pusher. Player.OnSquish disables it before TrySquishWiggle, which
+        // lets the first one-pixel wiggle succeed instead of killing Player.
+        assert_eq!(p.pos, Vec2::new(56.0, 49.0));
         assert!(!p.ducking);
         assert!(!p.dead);
     }
