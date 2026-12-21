@@ -2484,6 +2484,27 @@ struct RoomCoroutineState {
     campfire_wait: Option<f32>,
     /// Per-node `DreamBlock` tween state, in map entity order.
     moving_dream_blocks: Vec<MovingDreamBlockState>,
+    /// Per-`IntroCar` (`introCar`) runtime sink state, in map entity order.
+    intro_cars: Vec<IntroCarState>,
+    /// Per-`WaveDashTutorialMachine` (`wavedashmachine`) `playerInside` state.
+    wavedash_machines: Vec<WaveDashMachineState>,
+}
+
+#[derive(Clone, Copy)]
+struct WaveDashMachineState {
+    entity_index: usize,
+    player_inside: bool,
+}
+
+/// One `Celeste.IntroCar` (`IntroCar.cs:6-62`): a `JumpThru` with `startY` (its
+/// constructor-Y, here the collider's initial top), an `Actor.MoveV` remainder and
+/// `didHaveRider` for the one-time 2 px sink when first ridden.
+#[derive(Clone, Copy)]
+struct IntroCarState {
+    entity_index: usize,
+    start_y: f32,
+    remainder_y: f32,
+    did_have_rider: bool,
 }
 
 /// `FloatySpaceBlock.sinkTimer = 0.3f` (`FloatySpaceBlock.cs:247`): a rider re-arms the sink each
@@ -2763,6 +2784,28 @@ fn initialize_room_coroutines(map: &mut Map) -> RoomCoroutineState {
         .collect();
     let clutter_switches = initialize_clutter_switches(map);
     let moving_dream_blocks = initialize_moving_dream_blocks(map);
+    let intro_cars = map
+        .entities
+        .iter()
+        .enumerate()
+        .filter(|(_, entity)| entity.kind == EntityKind::IntroCar)
+        .map(|(entity_index, entity)| IntroCarState {
+            entity_index,
+            start_y: entity.bounds.y,
+            remainder_y: 0.0,
+            did_have_rider: false,
+        })
+        .collect();
+    let wavedash_machines = map
+        .entities
+        .iter()
+        .enumerate()
+        .filter(|(_, entity)| entity.kind == EntityKind::WaveDashTutorialMachine)
+        .map(|(entity_index, _)| WaveDashMachineState {
+            entity_index,
+            player_inside: false,
+        })
+        .collect();
     RoomCoroutineState {
         crumble_blocks,
         floaty_blocks,
@@ -2779,6 +2822,8 @@ fn initialize_room_coroutines(map: &mut Map) -> RoomCoroutineState {
         granny_inside_talking: false,
         campfire_wait: None,
         moving_dream_blocks,
+        intro_cars,
+        wavedash_machines,
     }
 }
 
@@ -5500,6 +5545,17 @@ fn position_moving_solids(map: &mut Map, time: f32) {
     }
 }
 
+/// The one-way `JumpThru` collider of an entity: `WaveDashTutorialMachine`'s
+/// `JumpThru(position, 88, safe)` hitbox is shifted to `Position + (-41,-59)`, which is
+/// the top 5 px of the `frontWall` rectangle stored in `bounds`.
+fn jump_thru_rect(entity: &crate::Entity) -> Rect {
+    if entity.kind == EntityKind::WaveDashTutorialMachine {
+        Rect::new(entity.bounds.x, entity.bounds.y, entity.bounds.width, 5.0)
+    } else {
+        entity.bounds
+    }
+}
+
 fn player_riding_jump_thru(p: &PlayerSnapshot, bounds: Rect) -> bool {
     // `Actor.IsRiding(JumpThru)` (`Actor.cs:120-127`): `IgnoreJumpThrus` off and
     // `CollideCheckOutside(jumpThru, Position + Vector2.UnitY)` - the current collider must not
@@ -7921,9 +7977,15 @@ fn solid_at_with_gate(map: &Map, rect: Rect, pusher_index: usize, pusher_collida
 
 fn jump_thru_blocks_actor(map: &Map, rect: Rect, previous_bottom: f32) -> bool {
     map.entities.iter().any(|entity| {
-        matches!(entity.kind, EntityKind::JumpThru | EntityKind::Cloud)
-            && previous_bottom <= entity.bounds.y
-            && entity.bounds.intersects(rect)
+        matches!(
+            entity.kind,
+            EntityKind::JumpThru
+                | EntityKind::Cloud
+                | EntityKind::IntroCar
+                | EntityKind::WaveDashTutorialMachine
+        )
+            && previous_bottom <= jump_thru_rect(entity).y
+            && jump_thru_rect(entity).intersects(rect)
     })
 }
 
@@ -8690,6 +8752,13 @@ fn solid_collision_env(map: &Map, pusher_index: usize) -> SolidCollisionEnv {
         if index == pusher_index {
             continue;
         }
+        if entity.kind == EntityKind::WaveDashTutorialMachine {
+            jump_thrus.push(jump_thru_rect(entity));
+            if entity.shielded {
+                solids.push(entity.bounds);
+            }
+            continue;
+        }
         if matches!(
             entity.kind,
             EntityKind::BounceBlock
@@ -8707,7 +8776,10 @@ fn solid_collision_env(map: &Map, pusher_index: usize) -> SolidCollisionEnv {
                 | EntityKind::InvisibleBarrier
         ) {
             solids.push(entity.bounds);
-        } else if matches!(entity.kind, EntityKind::JumpThru | EntityKind::Cloud) {
+        } else if matches!(
+            entity.kind,
+            EntityKind::JumpThru | EntityKind::Cloud | EntityKind::IntroCar
+        ) {
             jump_thrus.push(entity.bounds);
         }
     }
@@ -10372,7 +10444,11 @@ fn puffer_has_clear_line(map: &Map, from: Vec2, to: Vec2) -> bool {
         return false;
     }
     !map.entities.iter().any(|entity| {
-        (is_solid_entity(entity.kind) || matches!(entity.kind, EntityKind::JumpThru | EntityKind::Cloud))
+        (is_solid_entity(entity.kind)
+            || matches!(
+                entity.kind,
+                EntityKind::JumpThru | EntityKind::Cloud | EntityKind::IntroCar
+            ))
             && entity.bounds.x != PARKED_ENTITY_POSITION
             && segment_intersects_rect(from, to, entity.bounds)
     })
@@ -12641,11 +12717,12 @@ fn falling_block_platform_below(map: &Map, entity_index: usize, below: Rect) -> 
     // Platform entity (JumpThrus, Clouds, and Solid entities) below the block.
     map.static_solid_at(below)
         || map.entities.iter().enumerate().any(|(index, entity)| {
-            index != entity_index
-                && matches!(
-                    entity.kind,
-                    EntityKind::JumpThru
-                        | EntityKind::Cloud
+        index != entity_index
+            && matches!(
+                entity.kind,
+                EntityKind::JumpThru
+                    | EntityKind::IntroCar
+                    | EntityKind::Cloud
                         | EntityKind::BounceBlock
                         | EntityKind::CassetteBlock
                         | EntityKind::DreamBlock
@@ -12987,6 +13064,69 @@ fn advance_swap_blocks(
         }
         room.swap_blocks[block_index] = state;
         sync_platform_static_movers(map, attachments, entity_index, true);
+    }
+}
+
+/// `WaveDashTutorialMachine.Update` (`WaveDashTutorialMachine.cs:86-116`):
+/// `Depth = 1000` so it runs before `Player.Update`. `frontWall.Collidable` is set true
+/// for the `playerInside` test, then left as `!playerInside`, where
+/// `playerInside = (player.X > base.X - 37 && player.X < base.X + 46 && player.Y > base.Y - 58)
+/// || frontWall.CollideCheck(player)`. `base` is `Position` = bounds.top_left + (41, 59).
+fn advance_wavedash_machines(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    machines: &mut [WaveDashMachineState],
+) {
+    for state in machines.iter_mut() {
+        let entity = &mut map.entities[state.entity_index];
+        let position_x = entity.bounds.x + 41.0;
+        let position_y = entity.bounds.y + 59.0;
+        let player = current_player_rect(p, p.pos.x, p.pos.y);
+        let inside = (p.pos.x > position_x - 37.0
+            && p.pos.x < position_x + 46.0
+            && p.pos.y > position_y - 58.0)
+            || entity.bounds.intersects(player);
+        state.player_inside = inside;
+        entity.shielded = !inside;
+    }
+}
+
+/// `IntroCar.Update` (`IntroCar.cs:47-62`): `Depth = 1`, so it advances before
+/// `Player.Update`. `flag = HasRider()`; while sinking back (`Y > startY` and not
+/// riding or at least one pixel below) it runs `MoveV(-10*dt)` through `Actor.MoveV`'s
+/// `movementCounter`; at rest, the first ridden frame runs `MoveV(2f)` once.
+fn advance_intro_cars(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    attachments: &[Option<StaticMoverAttachment>],
+    cars: &mut [IntroCarState],
+) {
+    for state in cars.iter_mut() {
+        let index = state.entity_index;
+        let bounds = map.entities[index].bounds;
+        let rider = player_is_riding_jump_thru(p, bounds);
+        if bounds.y > state.start_y && (!rider || bounds.y > state.start_y + 1.0) {
+            state.remainder_y += -10.0 * p.frame_delta_time;
+            let step = state.remainder_y.round_ties_even();
+            state.remainder_y -= step;
+            if step != 0.0 {
+                jump_thru_move_exact(
+                    p,
+                    map,
+                    attachments,
+                    index,
+                    false,
+                    step as i32,
+                    Vec2::default(),
+                );
+            }
+        }
+        let now = map.entities[index].bounds;
+        if now.y <= state.start_y && !state.did_have_rider && rider {
+            // `MoveV(2f)` -> whole two pixels (the one-time sink as the car takes a rider).
+            jump_thru_move_exact(p, map, attachments, index, false, 2, Vec2::default());
+        }
+        state.did_have_rider = rider;
     }
 }
 
@@ -13529,6 +13669,8 @@ fn step(
     } else {
         p.strawberry_collect_index = 0;
     }
+    advance_wavedash_machines(p, map, &mut room.wavedash_machines);
+    advance_intro_cars(p, map, attachments, &mut room.intro_cars);
     let was_on_ground = p.player_on_ground;
     // Player.Update only probes the platform below while Speed.Y >= 0.
     // Upward motion is airborne even when the player starts flush with a
@@ -15399,18 +15541,23 @@ fn enter_normal(p: &mut PlayerSnapshot) {
 /// `movementCounter.Y` when a pixel is blocked. (W1 `8aa41da`.)
 fn close_dash_onto_jump_thru(p: &mut PlayerSnapshot, map: &Map) {
     for entity in &map.entities {
-        if !matches!(entity.kind, EntityKind::JumpThru | EntityKind::Cloud) {
+        if !matches!(
+            entity.kind,
+            EntityKind::JumpThru
+                | EntityKind::Cloud
+                | EntityKind::IntroCar
+                | EntityKind::WaveDashTutorialMachine
+        ) {
             continue;
         }
         let bottom = current_player_rect(p, p.pos.x, p.pos.y).bottom();
-        if !entity
-            .bounds
-            .intersects(current_player_rect(p, p.pos.x, p.pos.y))
-            || bottom - entity.bounds.y > 6.0
+        let bounds = jump_thru_rect(entity);
+        if !bounds.intersects(current_player_rect(p, p.pos.x, p.pos.y))
+            || bottom - bounds.y > 6.0
         {
             continue;
         }
-        let amount = (entity.bounds.y - bottom) as i32;
+        let amount = (bounds.y - bottom) as i32;
         if amount != 0 && !dash_correct_check(p, map, amount as f32) {
             move_v_exact(p, map, amount);
         }
@@ -15847,10 +15994,21 @@ fn try_end_dream_dash(p: &mut PlayerSnapshot, map: &Map, input: InputState) {
             dream_dash_exit_move_h_exact(p, map, 5);
         }
     }
-    let wall = wall_dir(p, map);
+    // `DreamDashUpdate` (`Player.cs:5212-5226`): `ClimbCheck(1)`/`ClimbCheck(-1)` probe
+    // `Position + (dir*2, 0)` for a Solid (the two-pixel reach `ClimbBegin` then walks in),
+    // not the one-pixel `touching_wall` probe `wall_dir` uses.
+    let right_wall = climb_check(p, map, 1, 0.0);
+    let left_wall = climb_check(p, map, -1, 0.0);
+    let wall = if input.move_x == 1 && right_wall {
+        1
+    } else if input.move_x == -1 && left_wall {
+        -1
+    } else {
+        0
+    };
     let dream_grab = input.grab_held
         && (p.dash_dir.y >= 0.0 || horizontal_exit)
-        && ((input.move_x == 1 && wall == 1) || (input.move_x == -1 && wall == -1));
+        && wall != 0;
 
     if dream_jump {
         // DreamDashUpdate calls Jump before the state transition, then
@@ -15875,6 +16033,14 @@ fn try_end_dream_dash(p: &mut PlayerSnapshot, map: &Map, input: InputState) {
         p.auto_jump = false;
         p.speed.x = 0.0;
         p.speed.y *= 0.2;
+        // Player.ClimbBegin (`Player.cs:3895-3900`): walk up to two pixels toward Facing
+        // until a Solid is directly adjacent.
+        for _ in 0..2 {
+            if map.solid_at(current_player_rect(p, p.pos.x + wall as f32, p.pos.y)) {
+                break;
+            }
+            p.pos.x += wall as f32;
+        }
         p.wall_slide_timer = WALL_SLIDE_TIME;
         p.climb_no_move_timer = 0.1;
         p.wall_boost_timer = 0.0;
@@ -17531,12 +17697,18 @@ fn touching_jump_thru(p: &PlayerSnapshot, map: &Map) -> bool {
     let player = current_player_rect(p, p.pos.x, p.pos.y);
     map.entities
         .iter()
-        // `Player.cs:1787` probes `CollideCheck<JumpThru>()`, whose `[Tracked(true)]` tracker
-        // list also holds `JumpThru` subclasses - `Cloud : JumpThru` (`Cloud.cs:7`).
-        .any(|entity| {
-            matches!(entity.kind, EntityKind::JumpThru | EntityKind::Cloud)
-                && entity.bounds.intersects(player)
-        })
+// `Player.cs:1787` probes `CollideCheck<JumpThru>()`, whose `[Tracked(true)]` tracker
+// list also holds `JumpThru` subclasses - `Cloud : JumpThru` (`Cloud.cs:7`).
+.any(|entity| {
+    matches!(
+        entity.kind,
+        EntityKind::JumpThru
+            | EntityKind::Cloud
+            | EntityKind::IntroCar
+            | EntityKind::WaveDashTutorialMachine
+    )
+        && jump_thru_rect(entity).intersects(player)
+})
 }
 
 /// `Player.DashAttacking` (`Player.cs:1062-1072`): the dash-attack window is the
@@ -17552,11 +17724,17 @@ fn dash_attacking(p: &PlayerSnapshot) -> bool {
 fn jump_thru_outside(p: &PlayerSnapshot, map: &Map, offset: f32) -> bool {
     let current = current_player_rect(p, p.pos.x, p.pos.y);
     let probe = current_player_rect(p, p.pos.x, p.pos.y + offset);
-    map.entities.iter().any(|entity| {
-        matches!(entity.kind, EntityKind::JumpThru | EntityKind::Cloud)
-            && entity.bounds.intersects(probe)
-            && !entity.bounds.intersects(current)
-    })
+map.entities.iter().any(|entity| {
+    matches!(
+        entity.kind,
+        EntityKind::JumpThru
+            | EntityKind::Cloud
+            | EntityKind::IntroCar
+            | EntityKind::WaveDashTutorialMachine
+    )
+        && jump_thru_rect(entity).intersects(probe)
+        && !jump_thru_rect(entity).intersects(current)
+})
 }
 
 /// `Player.JumpThruBoostBlockedCheck` (`Player.cs:4179-4189`): the JumpThru
@@ -26048,6 +26226,8 @@ mod tests {
                 granny_inside_talking: false,
                 campfire_wait: None,
                 moving_dream_blocks: Vec::new(),
+                intro_cars: Vec::new(),
+                wavedash_machines: Vec::new(),
             },
         );
         assert!(!player.invisible_barriers[0].initialized);
@@ -26075,6 +26255,8 @@ mod tests {
                 granny_inside_talking: false,
                 campfire_wait: None,
                 moving_dream_blocks: Vec::new(),
+                intro_cars: Vec::new(),
+                wavedash_machines: Vec::new(),
             },
             None,
             CASSETTE_ORDER_BLOCKS_PLAYER_MANAGER,
@@ -26900,6 +27082,8 @@ mod tests {
                 granny_inside_talking: false,
                 campfire_wait: None,
                 moving_dream_blocks: Vec::new(),
+                intro_cars: Vec::new(),
+                wavedash_machines: Vec::new(),
             },
             None,
             CASSETTE_ORDER_BLOCKS_PLAYER_MANAGER,
@@ -26942,6 +27126,8 @@ mod tests {
                 granny_inside_talking: false,
                 campfire_wait: None,
                 moving_dream_blocks: Vec::new(),
+                intro_cars: Vec::new(),
+                wavedash_machines: Vec::new(),
             },
             None,
             CASSETTE_ORDER_BLOCKS_PLAYER_MANAGER,
@@ -30472,6 +30658,8 @@ mod tests {
                 granny_inside_talking: false,
                 campfire_wait: None,
                 moving_dream_blocks: Vec::new(),
+                intro_cars: Vec::new(),
+                wavedash_machines: Vec::new(),
             },
         );
 
@@ -30507,6 +30695,8 @@ mod tests {
                 granny_inside_talking: false,
                 campfire_wait: None,
                 moving_dream_blocks: Vec::new(),
+                intro_cars: Vec::new(),
+                wavedash_machines: Vec::new(),
             },
             None,
             CASSETTE_ORDER_BLOCKS_PLAYER_MANAGER,
@@ -30810,6 +31000,8 @@ mod tests {
         granny_inside_talking: false,
         campfire_wait: None,
         moving_dream_blocks: Vec::new(),
+        intro_cars: Vec::new(),
+        wavedash_machines: Vec::new(),
     };
         begin_transition(
             &mut p,

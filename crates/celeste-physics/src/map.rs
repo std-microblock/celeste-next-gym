@@ -46,6 +46,17 @@ pub enum EntityKind {
     /// it deliberately has no physics interaction.
     Decoration,
     JumpThru,
+    /// Vanilla `Celeste.IntroCar : JumpThru` (`IntroCar.cs:6`, map name `introCar`).
+    /// `base(position, 25, safe: true)` replaces the collider with
+    /// `ColliderList(Hitbox(25, 4, -15, -17), Hitbox(19, 4, 8, -11))`; only the first
+    /// (25x4, offset -15,-17) box is represented in `bounds`. It is a one-way
+    /// `JumpThru` whose `Update` sinks 2 px when first ridden and eases back up.
+    IntroCar,
+    /// Vanilla `Celeste.WaveDashTutorialMachine : JumpThru` (`WaveDashTutorialMachine.cs:8`,
+    /// map name `wavedashmachine`). Its `bounds` is the runtime `frontWall` Solid
+    /// `Solid(Position + (-41, -59), 88, 38)`; the JumpThru is that rectangle's top 5 px.
+    /// `shielded` carries `frontWall.Collidable` = `!playerInside`, updated every frame.
+    WaveDashTutorialMachine,
     DreamBlock,
     Spikes,
     Water,
@@ -606,6 +617,28 @@ pub(crate) fn encode_celeste_rooms(
                         ("width", BinaryValue::Int(width)),
                         ("x", BinaryValue::Int(x)),
                         ("y", BinaryValue::Int(y)),
+                    ],
+                    vec![],
+                )),
+                EntityKind::IntroCar => Some(element(
+                    "introCar",
+                    [
+                        ("id", BinaryValue::Int(id)),
+                        ("originX", BinaryValue::Int(0)),
+                        ("originY", BinaryValue::Int(0)),
+                        ("x", BinaryValue::Int(x + 15)),
+                        ("y", BinaryValue::Int(y + 17)),
+                    ],
+                    vec![],
+                )),
+                EntityKind::WaveDashTutorialMachine => Some(element(
+                    "wavedashmachine",
+                    [
+                        ("id", BinaryValue::Int(id)),
+                        ("originX", BinaryValue::Int(0)),
+                        ("originY", BinaryValue::Int(0)),
+                        ("x", BinaryValue::Int(x + 41)),
+                        ("y", BinaryValue::Int(y + 59)),
                     ],
                     vec![],
                 )),
@@ -1900,6 +1933,8 @@ fn map_from_binary_inner(
                 .extend(crate::entity_decode::additional_solids(el, ex, ey));
             let kind = match el.name.as_str() {
                 "jumpThru" => EntityKind::JumpThru,
+                "introCar" => EntityKind::IntroCar,
+                "wavedashmachine" => EntityKind::WaveDashTutorialMachine,
                 "dreamBlock" => EntityKind::DreamBlock,
                 "spikesUp" | "spikesDown" | "spikesLeft" | "spikesRight" => EntityKind::Spikes,
                 "water" => EntityKind::Water,
@@ -2051,6 +2086,14 @@ fn map_from_binary_inner(
                 )
             } else {
                 match el.name.as_str() {
+                    "introCar" => (
+                        Rect::new(ex - 15.0, ey - 17.0, 25.0, 4.0),
+                        Vec2::default(),
+                    ),
+                    "wavedashmachine" => (
+                        Rect::new(ex - 41.0, ey - 59.0, 88.0, 38.0),
+                        Vec2::default(),
+                    ),
                     "spikesUp" => (
                         Rect::new(ex, ey - 3.0, raw_width, 3.0),
                         Vec2::new(0.0, -1.0),
@@ -2613,7 +2656,10 @@ fn map_from_binary_inner(
                     // the whole steering block when false (`:393-419`). Stored inverted in
                     // the otherwise-unused `shielded` slot so existing fixtures keep
                     // steering enabled by default.
-                    || (kind == EntityKind::MoveBlock && !attr_bool(el, "canSteer", true)),
+                    || (kind == EntityKind::MoveBlock && !attr_bool(el, "canSteer", true))
+                    // `WaveDashTutorialMachine.Added` installs `frontWall` collidable; `Update`
+                    // rewrites `frontWall.Collidable = !playerInside` every frame. Rides `shielded`.
+                    || kind == EntityKind::WaveDashTutorialMachine,
                 single_use: match kind {
                     EntityKind::RisingLava => attr_bool(el, "intro", false),
                     EntityKind::Refill => attr_bool(el, "oneUse", false),
@@ -3020,6 +3066,9 @@ impl Map {
                         )
                         .intersects(rect);
                 }
+                if entity.kind == EntityKind::WaveDashTutorialMachine {
+                    return entity.shielded && entity.bounds.intersects(rect);
+                }
                 matches!(
                     entity.kind,
                     EntityKind::BounceBlock
@@ -3049,9 +3098,20 @@ impl Map {
 
     pub fn jump_thru_at(&self, rect: Rect, previous_bottom: f32) -> bool {
         self.entities.iter().any(|e| {
-            matches!(e.kind, EntityKind::JumpThru | EntityKind::Cloud)
-                && previous_bottom <= e.bounds.y
-                && e.bounds.intersects(rect)
+            let bounds = if e.kind == EntityKind::WaveDashTutorialMachine {
+                Rect::new(e.bounds.x, e.bounds.y, e.bounds.width, 5.0)
+            } else {
+                e.bounds
+            };
+            matches!(
+                e.kind,
+                EntityKind::JumpThru
+                    | EntityKind::Cloud
+                    | EntityKind::IntroCar
+                    | EntityKind::WaveDashTutorialMachine
+            )
+                && previous_bottom <= bounds.y
+                && bounds.intersects(rect)
         })
     }
 }
