@@ -6594,7 +6594,7 @@ fn move_runtime_solid_exact(
         bounds.y += amount;
     }
 
-    let player = current_player_rect(p, p.pos.x, p.pos.y);
+    let mut player = current_player_rect(p, p.pos.x, p.pos.y);
     if horizontal {
         // `Solid.MoveHExact` (`Solid.cs:156-166`): a player running in the same
         // direction as the advancing solid, not one of its riders, whose
@@ -6639,6 +6639,9 @@ fn move_runtime_solid_exact(
                 remaining -= dir;
                 p.pos.y += dir as f32;
             }
+            // The push pass below reads the player's live collider after
+            // `player.MoveV(1f)`.
+            player = current_player_rect(p, p.pos.x, p.pos.y);
         }
     }
     if bounds.intersects(player) {
