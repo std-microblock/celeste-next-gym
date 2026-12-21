@@ -5948,14 +5948,56 @@ fn camera_target(p: &PlayerSnapshot, map: &Map) -> Vec2 {
         PlayerState::ReflectionFall => vector.y += 32.0,
         _ => {}
     }
-    Vec2::new(
+    // `Player.CameraAnchor*` (`Player.cs:835-854`), maintained by the room's
+    // `CameraTargetTrigger`/`CameraAdvanceTargetTrigger`s (`Player.Update`'s trigger pass,
+    // see `update_camera_triggers`). The lerp is unconditional on `CameraLockMode`.
+    let lerp = p.camera_anchor_lerp;
+    if lerp.x * lerp.x + lerp.y * lerp.y > 0.0 {
+        let anchor = p.camera_anchor;
+        if p.camera_anchor_ignore_x && !p.camera_anchor_ignore_y {
+            vector.y += (anchor.y - vector.y) * lerp.y;
+        } else if !p.camera_anchor_ignore_x && p.camera_anchor_ignore_y {
+            vector.x += (anchor.x - vector.x) * lerp.x;
+        } else if lerp.x == lerp.y {
+            vector.x += (anchor.x - vector.x) * lerp.x;
+            vector.y += (anchor.y - vector.y) * lerp.x;
+        } else {
+            vector.x += (anchor.x - vector.x) * lerp.x;
+            vector.y += (anchor.y - vector.y) * lerp.y;
+        }
+    }
+    let mut result = Vec2::new(
         vector
             .x
             .clamp(bounds.x, (bounds.right() - 320.0).max(bounds.x)),
         vector
             .y
             .clamp(bounds.y, (bounds.bottom() - 180.0).max(bounds.y)),
-    )
+    );
+    // `Player.CameraTarget`'s Killbox clamp (`Player.cs:893-899`): a Collidable Killbox
+    // horizontally overlapping the player's live collider caps the target's Y at
+    // `entity.Top - 180f`. `advance_killboxes` parks the entity bounds while it is not
+    // Collidable and `p.killboxes` is indexed in map entity order, like `initialize_killboxes`.
+    let player = current_player_rect(p, p.pos.x, p.pos.y);
+    let mut killbox_index = 0usize;
+    for entity in &map.entities {
+        if entity.kind != EntityKind::Killbox {
+            continue;
+        }
+        let collidable = p
+            .killboxes
+            .get(killbox_index)
+            .is_some_and(|killbox| killbox.collidable);
+        killbox_index += 1;
+        if collidable
+            && player.y < entity.bounds.bottom()
+            && player.right() > entity.bounds.x
+            && player.x < entity.bounds.right()
+        {
+            result.y = result.y.min(entity.bounds.y - 180.0);
+        }
+    }
+    result
 }
 
 fn initialize_rising_lavas(p: &mut PlayerSnapshot, map: &mut Map) {
@@ -10032,6 +10074,7 @@ fn step(
     // callback and the MoveH/MoveV pass and before the camera update and the
     // `PlayerCollider` pass. `WindAttackTrigger` is a `Trigger`, which is polled
     // by that pass (not by `interact`'s room-entity loop).
+    update_camera_triggers(p, map);
     update_snowball_triggers(p, map);
     update_camera(p, map);
     // Bumper.Update advances its SineWave and anchor tween and then publishes
@@ -14423,6 +14466,85 @@ fn interact(
             bounce_truncated(p, map, snowball_position.y - 4.0);
             p.snowballs[snowball_index].collidable = false;
         }
+    }
+}
+
+/// `Player.Update`'s `Trigger` pass (`Player.cs:1863-1882`) for the room's camera triggers.
+///
+/// `CameraTargetTrigger.OnStay` (`CameraTargetTrigger.cs:31-40`) and
+/// `CameraAdvanceTargetTrigger.OnStay` (`CameraAdvanceTargetTrigger.cs:27-35`) rewrite the
+/// persistent `Player.CameraAnchor*` fields every live frame the player's live collider
+/// overlaps the trigger; `OnLeave` (`CameraTargetTrigger.cs:42-66`,
+/// `CameraAdvanceTargetTrigger.cs:37-61`) clears `CameraAnchorLerp` only once no camera
+/// trigger is still `PlayerIsInside`. The sim has no per-frame restore of those exported
+/// `p` fields, so the pass has to maintain them here - otherwise a lerp restored from an
+/// anchor row stays active after the game's trigger has already cleared it.
+fn update_camera_triggers(p: &mut PlayerSnapshot, map: &Map) {
+    if map.camera_triggers.is_empty() || p.state == PlayerState::ReflectionFall {
+        return;
+    }
+    let player = current_player_rect(p, p.pos.x, p.pos.y);
+    let center = Vec2::new(player.x + player.width * 0.5, player.y + player.height * 0.5);
+    if p.camera_triggers_inside.len() != map.camera_triggers.len() {
+        p.camera_triggers_inside
+            .resize(map.camera_triggers.len(), false);
+    }
+    for index in 0..map.camera_triggers.len() {
+        let trigger = &map.camera_triggers[index];
+        if trigger.rect.intersects(player) {
+            p.camera_triggers_inside[index] = true;
+            if trigger.target_trigger {
+                let position_lerp =
+                    camera_position_lerp(center, trigger.rect, trigger.position_mode_x);
+                let lerp = (trigger.lerp_x * position_lerp).clamp(0.0, 1.0);
+                p.camera_anchor = trigger.target;
+                p.camera_anchor_lerp = Vec2::new(lerp, lerp);
+                p.camera_anchor_ignore_x = trigger.y_only;
+                p.camera_anchor_ignore_y = trigger.x_only;
+            } else {
+                let lx = (trigger.lerp_x
+                    * camera_position_lerp(center, trigger.rect, trigger.position_mode_x))
+                    .clamp(0.0, 1.0);
+                let ly = (trigger.lerp_y
+                    * camera_position_lerp(center, trigger.rect, trigger.position_mode_y))
+                    .clamp(0.0, 1.0);
+                p.camera_anchor = trigger.target;
+                p.camera_anchor_lerp = Vec2::new(lx, ly);
+                p.camera_anchor_ignore_x = trigger.y_only;
+                p.camera_anchor_ignore_y = trigger.x_only;
+            }
+        } else if p.camera_triggers_inside[index] {
+            p.camera_triggers_inside[index] = false;
+            if !p.camera_triggers_inside.iter().any(|inside| *inside) {
+                p.camera_anchor_lerp = Vec2::default();
+            }
+        }
+    }
+}
+
+/// `Trigger.GetPositionLerp` (`Trigger.cs:86-108`) for one axis (or both, for
+/// `CameraTargetTrigger`'s single `PositionMode`). `center` is the player's live
+/// `Entity.Center` (its current collider's centre).
+fn camera_position_lerp(center: Vec2, rect: Rect, mode: u8) -> f32 {
+    let clamped_map = |value: f32, from: f32, to: f32| -> f32 {
+        ((value - from) / (to - from)).clamp(0.0, 1.0)
+    };
+    let cx = rect.x + rect.width * 0.5;
+    let cy = rect.y + rect.height * 0.5;
+    match mode {
+        // HorizontalCenter
+        1 => clamped_map(center.x, rect.x, cx).min(clamped_map(center.x, rect.right(), cx)),
+        // VerticalCenter
+        2 => clamped_map(center.y, rect.y, cy).min(clamped_map(center.y, rect.bottom(), cy)),
+        // TopToBottom
+        3 => clamped_map(center.y, rect.y, rect.bottom()),
+        // BottomToTop
+        4 => clamped_map(center.y, rect.bottom(), rect.y),
+        // LeftToRight
+        5 => clamped_map(center.x, rect.x, rect.right()),
+        // RightToLeft
+        6 => clamped_map(center.x, rect.right(), rect.x),
+        _ => 1.0,
     }
 }
 
@@ -28378,5 +28500,74 @@ mod tests {
         assert_eq!(rising_map.entities[0].bounds.y, 100.0);
         assert_eq!(rising.pos.y, 100.0);
         assert_eq!(rising_room.sinking_platforms[0].rise_timer, 0.0);
+    }
+
+    #[test]
+    fn camera_target_trigger_lerps_vertical_anchor_and_clears_on_leave() {
+        let trigger = crate::CameraTrigger {
+            target_trigger: true,
+            rect: Rect::new(40.0, -8704.0, 72.0, 168.0),
+            target: Vec2::new(0.0, -8738.0),
+            lerp_x: 0.5,
+            lerp_y: 0.5,
+            position_mode_x: 0,
+            position_mode_y: 0,
+            x_only: false,
+            y_only: true,
+        };
+        let map = Map {
+            bounds: Rect::new(0.0, -10000.0, 320.0, 2000.0),
+            camera_triggers: vec![trigger],
+            ..Map::default()
+        };
+        let mut p = PlayerSnapshot {
+            pos: Vec2::new(60.0, -8600.0),
+            ..PlayerSnapshot::default()
+        };
+        // Inside the trigger: OnStay writes the anchor, a 0.5 lerp (NoEffect = 1) and
+        // IgnoreX = YOnly, like CameraTargetTrigger.OnStay (CameraTargetTrigger.cs:31-40).
+        update_camera_triggers(&mut p, &map);
+        assert!(p.camera_triggers_inside[0]);
+        assert_eq!(p.camera_anchor, Vec2::new(0.0, -8738.0));
+        assert_eq!(p.camera_anchor_lerp, Vec2::new(0.5, 0.5));
+        assert!(p.camera_anchor_ignore_x && !p.camera_anchor_ignore_y);
+        // vector.Y = pos.y - 90 = -8690; Lerp(-8690, -8738, 0.5) = -8714.
+        assert_eq!(camera_target(&p, &map).y, -8714.0);
+        // Leaving runs OnLeave, which zeroes CameraAnchorLerp when no camera trigger is inside.
+        p.pos = Vec2::new(200.0, -8600.0);
+        update_camera_triggers(&mut p, &map);
+        assert!(!p.camera_triggers_inside[0]);
+        assert_eq!(p.camera_anchor_lerp, Vec2::default());
+        assert_eq!(camera_target(&p, &map).y, -8690.0);
+    }
+
+    #[test]
+    fn camera_target_clamps_to_a_collidable_killbox() {
+        let killbox = crate::Entity {
+            kind: EntityKind::Killbox,
+            bounds: Rect::new(0.0, 400.0, 320.0, 32.0),
+            direction: Vec2::default(),
+            shielded: false,
+            single_use: false,
+            nodes: vec![],
+            name: "killbox".to_owned(),
+        };
+        let map = Map {
+            bounds: Rect::new(0.0, 0.0, 320.0, 2000.0),
+            entities: vec![killbox],
+            ..Map::default()
+        };
+        let mut p = PlayerSnapshot {
+            pos: Vec2::new(160.0, 380.0),
+            ..PlayerSnapshot::default()
+        };
+        p.killboxes.push(crate::KillboxSnapshot {
+            position: Vec2::new(0.0, 400.0),
+            collidable: true,
+        });
+        // Base target is pos.y - 90 = 290; the Killbox top (400) - 180 caps it at 220.
+        assert_eq!(camera_target(&p, &map).y, 220.0);
+        p.killboxes[0].collidable = false;
+        assert_eq!(camera_target(&p, &map).y, 290.0);
     }
 }

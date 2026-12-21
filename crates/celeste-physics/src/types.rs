@@ -751,6 +751,10 @@ pub struct PlayerSnapshot {
     pub camera_anchor_lerp: Vec2,
     pub camera_anchor_ignore_x: bool,
     pub camera_anchor_ignore_y: bool,
+    /// Per-`Map::camera_triggers` `Trigger.PlayerIsInside` flag (false = "not triggered"
+    /// for the camera triggers). `Player.Update`'s trigger pass flips it and runs the
+    /// trigger's `OnStay`/`OnLeave`, which is what writes the `camera_anchor*` fields above.
+    pub camera_triggers_inside: Vec<bool>,
     /// Session.CoreMode observed by CoreModeListener entities.
     pub core_mode: CoreMode,
     /// `Level.InSpace` (`Level.cs:449`, set from `LevelData.Space` at load): the Core's
@@ -1106,6 +1110,7 @@ impl Default for PlayerSnapshot {
             camera_anchor_lerp: Vec2::default(),
             camera_anchor_ignore_x: false,
             camera_anchor_ignore_y: false,
+            camera_triggers_inside: vec![],
             core_mode: CoreMode::None,
             in_space: false,
             just_respawned: false,

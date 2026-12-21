@@ -340,6 +340,49 @@ pub struct Map {
     /// adds it to the player-centred target (`Player.cs:815`).
     #[serde(default)]
     pub camera_offset: Vec2,
+    /// `CameraTargetTrigger` / `CameraAdvanceTargetTrigger`s of the room, in the order
+    /// `Level.LoadLevel` adds them (the order `Player.Update`'s trigger pass walks).
+    #[serde(default)]
+    pub camera_triggers: Vec<CameraTrigger>,
+}
+
+/// One camera-positioning trigger: `CameraTargetTrigger` (`CameraTargetTrigger.cs`) or
+/// `CameraAdvanceTargetTrigger` (`CameraAdvanceTargetTrigger.cs`). Both set the persistent
+/// `Player.CameraAnchor*` fields from their `OnStay` each frame while the player's live
+/// collider overlaps the trigger rectangle; their `OnLeave` clears `CameraAnchorLerp` once no
+/// camera trigger remains inside.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CameraTrigger {
+    /// `true` for `CameraTargetTrigger`, `false` for `CameraAdvanceTargetTrigger`.
+    pub target_trigger: bool,
+    /// `Trigger.Collider = new Hitbox(data.Width, data.Height)` at `data.Position + offset`.
+    pub rect: Rect,
+    /// `Target = data.Nodes[0] + offset - new Vector2(320f, 180f) * 0.5f`
+    /// (`CameraTargetTrigger.cs:23`, `CameraAdvanceTargetTrigger.cs:20`).
+    pub target: Vec2,
+    /// `LerpStrength` (`CameraTargetTrigger`) or `LerpStrength.X` (`CameraAdvanceTargetTrigger`).
+    pub lerp_x: f32,
+    /// `LerpStrength` (`CameraTargetTrigger`) or `LerpStrength.Y` (`CameraAdvanceTargetTrigger`).
+    pub lerp_y: f32,
+    /// `Trigger.PositionModes` index for X (`CameraTargetTrigger.PositionMode` on both axes).
+    pub position_mode_x: u8,
+    /// `Trigger.PositionModes` index for Y (`CameraTargetTrigger.PositionMode` on both axes).
+    pub position_mode_y: u8,
+    pub x_only: bool,
+    pub y_only: bool,
+}
+
+/// `Trigger.PositionModes` (`Trigger.cs:11-20`) by the name `EntityData.Enum` matches.
+fn trigger_position_mode(value: &str) -> u8 {
+    match value {
+        "HorizontalCenter" => 1,
+        "VerticalCenter" => 2,
+        "TopToBottom" => 3,
+        "BottomToTop" => 4,
+        "LeftToRight" => 5,
+        "RightToLeft" => 6,
+        _ => 0,
+    }
 }
 
 /// Raw per-room contents used by offline compatibility scanners. Unlike
@@ -374,6 +417,7 @@ impl Default for Map {
             load_seed: 0,
             wind_attack_triggers: vec![],
             camera_offset: Vec2::default(),
+            camera_triggers: vec![],
         }
     }
 }
@@ -2390,6 +2434,64 @@ fn map_from_binary_inner(
                     attr_f32(trigger, "width", 8.0),
                     attr_f32(trigger, "height", 8.0),
                 ));
+                continue;
+            }
+            if trigger.name == "cameraTargetTrigger" || trigger.name == "cameraAdvanceTargetTrigger" {
+                let target_trigger = trigger.name == "cameraTargetTrigger";
+                let rect = Rect::new(
+                    x + attr_f32(trigger, "x", 0.0),
+                    y + attr_f32(trigger, "y", 0.0),
+                    attr_f32(trigger, "width", 8.0),
+                    attr_f32(trigger, "height", 8.0),
+                );
+                // `Target = data.Nodes[0] + offset - new Vector2(320f, 180f) * 0.5f`
+                let target = trigger
+                    .children
+                    .iter()
+                    .find(|node| node.name == "node")
+                    .map(|node| {
+                        Vec2::new(
+                            x + attr_f32(node, "x", 0.0) - 160.0,
+                            y + attr_f32(node, "y", 0.0) - 90.0,
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        Vec2::new(
+                            rect.x + rect.width * 0.5 - 160.0,
+                            rect.y + rect.height * 0.5 - 90.0,
+                        )
+                    });
+                let (lerp_x, lerp_y, mode_x, mode_y) = if target_trigger {
+                    // `CameraTargetTrigger(EntityData, Vector2)`:
+                    // `LerpStrength = data.Float("lerpStrength"); PositionMode = data.Enum("positionMode", NoEffect)`.
+                    let lerp = attr_f32(trigger, "lerpStrength", 0.0);
+                    let mode = trigger_position_mode(attr_text(trigger, "positionMode").unwrap_or("NoEffect"));
+                    (lerp, lerp, mode, mode)
+                } else {
+                    // `CameraAdvanceTargetTrigger`: `lerpStrengthX/Y` (no default in the data;
+                    // `data.Float` returns 0 when absent) and `positionModeX/Y`.
+                    (
+                        attr_f32(trigger, "lerpStrengthX", 0.0),
+                        attr_f32(trigger, "lerpStrengthY", 0.0),
+                        trigger_position_mode(
+                            attr_text(trigger, "positionModeX").unwrap_or("NoEffect"),
+                        ),
+                        trigger_position_mode(
+                            attr_text(trigger, "positionModeY").unwrap_or("NoEffect"),
+                        ),
+                    )
+                };
+                map.camera_triggers.push(CameraTrigger {
+                    target_trigger,
+                    rect,
+                    target,
+                    lerp_x,
+                    lerp_y,
+                    position_mode_x: mode_x,
+                    position_mode_y: mode_y,
+                    x_only: attr_bool(trigger, "xOnly", false),
+                    y_only: attr_bool(trigger, "yOnly", false),
+                });
                 continue;
             }
             if trigger.name != "windTrigger" {

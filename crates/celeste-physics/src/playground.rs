@@ -340,5 +340,6 @@ pub fn mechanics_playground() -> Map {
         source_package: Some(PLAYGROUND_PACKAGE.to_owned()),
         wind_attack_triggers: vec![],
         camera_offset: Vec2::default(),
+        camera_triggers: vec![],
     }
 }
