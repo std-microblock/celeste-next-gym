@@ -5317,3 +5317,46 @@ Reports `r7b-202.json` / `r7b-100pct.json` / `r7b-1a.json` / `segdiff-r7b-*.json
 Note: posnormal7's branch also has `eb1855a` (TheoCrystal left/top bounds clips in addition to the right-bound
 RemoveSelf already in master via misc7 8d3b6f1/723a9fe) - not merged. Still pending: posspeed7 `76793de`,
 dashcount7 `6769a95`.
+
+## Round 8 FINAL (master code `58283a4`)
+
+Round-8 commits cherry-picked on master (from f045141): 3c0bf0f re-land posspeed7 (MoveBlock cardinal lift
+snap |v|<1e-4, cassette LiftSpeed adoption on wall jump, DashCoroutine tail Speed.Y*=0.75 outside DashDir.Y<=0)
++ adf3ad0 Oshiro load-time Y (`set_oshiro_added_y`), OshiroTrigger decode + deferred spawn, inactive Gondola
+Solid rect (dashcount7 pieces re-applied) + 802a66c TheoCrystal left/top bounds clips + left-edge nudge
+(null OnCollide) + de29853 Seeker stunned PointBounce uses bounceHitbox centre (Position+(0,-5)) and TheoCrystal
+before-Player order + f6faaa2 HeartGem before-player tie order for 7-Summit 2|03 / 1|g-03 + 8aac9d7
+RumbleTrigger decode + CrumbleWallOnRumble break coroutines (LostLevels j-03/j-05/j-06) + 463f350
+NPC10_Gravestone talk cursor (TalkComponent dash suppression), dummy cutscene Speed.Y adoption, SwitchGate in
+solid collision env stops CrushBlock travel + fd78529 revert of the TheoCrystal pre-Player order (regressed
+5-MirrorTemple|0|e-03 x2 on 202 + x1 on 100pct; game StPickup at 171 vs rust StNormal; Seeker half kept) +
+84d7fc6 Puffer idle priming before anchor + RefillRoutine freeze deferral while Player.Depth < -100 +
+a893d32 HeartGemDoor Routine (Counter fill, open waits, CubeIn solid slide with BotSolid rider carry; harness
+seeds gem target from opened flag) + 58283a4 ChangeRespawnTrigger/RespawnTargetTrigger decode + respawn
+selection in Player.Update trigger pass / update_transition (FC s1 IntroRespawn).
+
+Gate history (vs r7b-202.json): r8a on de29853 = ok 1339 (+11), improved 16, regressed 2 (MT|0|e-03 x2 from
+TheoCrystal pre-Player) / 100pct 820 (+8) reg 1; r8b on fd78529 = ok 1349 (+21), improved 26, regressed 0 /
+100pct 829 (+17) reg 0; **r8c on 58283a4 = 202 v8 ok 1328 -> 1353 (+25), mismatch 114 (52 StAttract + 62
+actionable), unsupported 0, no_live_window 1, improved 31 / identical 1437 / regressed 0, frames +4583,
+exact +4607; 100pct ok 812 -> 832 (+20), mismatch 86, improved 25 / identical 893 / regressed 0, frames
++4015, exact +4034; 1a 20/20 ok; `cargo test -p celeste-physics --release --lib` 385 passed.**
+Reports `r8a-*`, `r8b-*`, `r8c-202.json` / `r8c-100pct.json` / `r8c-1a.json` / `segdiff-r8c-*.json` /
+`worklist-r8c-202.md`.
+Not merged: dash8 `6266a51` (TheoCrystal depth split free +100 before Player / held -1 after Player + Solid
+MoveHExact/MoveVExact actor push/carry + grounded prevLiftSpeed hop + OnCollideV SwapBlock/DashSwitch no-bounce
+exception -> e-07 x2 ok, e-05 pickups; SummitGem SmashRoutine pre-player deferral flag for 7-Summit|0|c-06c ->
+ok; RumbleTrigger/CrumbleWallOnRumble superset conflicting with master's 8aac9d7 -> j-00b/j-04/j-08 ok;
+slice +6 ok regressed=0) - conflicts in map.rs/sim.rs/types.rs with the RumbleTrigger implementation.
+Remaining actionable classes (r8c): pos+speed|StNormal 15, pos|StDash 9, pos|StNormal 8, speed|StNormal 7,
+pos+speed+state|StNormal 7, pos+speed+state|StDash 5, pos+speed|StDash 2, on_ground+pos+speed|StNormal 2,
+pos+speed+stamina|StNormal 1, speed|StDash 1, dashes+pos+speed+state|StDash 1, pos+speed+state|StRedDash 1,
+dead+speed|StSummitLaunch 1, pos+speed+stamina+state|StDash 1, on_ground+pos+speed|StDash 1.
+Leads: dash8's Theo held/free ordering + Solid carry (e-07/e-05), SummitGem pre-player flag (c-06c), dash8's
+RumbleTrigger refinement (j-00b/j-04/j-08), Floaty lift float residuals (LL e-00z/c-00/d-00/i-00, g-02),
+MT e-05 gate context, LL b-03 puffer (done via 84d7fc6), j-16 LightningBreakerBox 1px, j-19 glider pickup,
+RumbleTrigger Awake random crumble sort order (j-01/j-02/j-14), Reflection a-06 x2 FallingBlock order,
+Reflection 04 out-of-room Filler cells, Reflection boss-* x6 FinalBossMovingBlock, MT 1|d-02 x2 held Theo
+swatted by Seeker HoldableCollider, LL i-04 cassette active-phase, Core 0|c-00 1px wall-jump retain,
+Intro 0|3 Bridge, Summit c-04 113084 0.011 speed drift, c-06c after fix, 3X|02 refill freeze (done), h-09/h-10
+spinner collidable-timing one frame early.
