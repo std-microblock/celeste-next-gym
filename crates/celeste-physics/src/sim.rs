@@ -10893,7 +10893,7 @@ fn move_theo_axis(
     } else {
         theo.speed.y * delta_time
     };
-    move_theo_amount(p, theo, map, horizontal, amount);
+    move_theo_amount(p, theo, map, horizontal, amount, true);
 }
 
 /// `Actor.MoveH` / `MoveV` with an explicit displacement. The right-bounds
@@ -10905,6 +10905,7 @@ fn move_theo_amount(
     map: &mut Map,
     horizontal: bool,
     amount: f32,
+    on_collide: bool,
 ) {
     let remainder = if horizontal {
         &mut theo.remainder.x
@@ -10925,6 +10926,16 @@ fn move_theo_amount(
             // `:359-361`): a DashSwitch hit by the thrown crystal gets
             // `OnDashCollide(null, UnitX/UnitY * Math.Sign(Speed))` - this is
             // what lets the thrown Theo press the mirror-temple buttons.
+            if !on_collide {
+                // `MoveH`/`MoveV` with a null `onCollide` (`TheoCrystal.cs:206`):
+                // `Actor.MoveHExact` only zeroes the movementCounter.
+                if horizontal {
+                    theo.remainder.x = 0.0;
+                } else {
+                    theo.remainder.y = 0.0;
+                }
+                break;
+            }
             if let Some(switch_index) = map.entities.iter().position(|entity| {
                 entity.kind == EntityKind::DashSwitch
                     && entity.bounds.intersects(theo_body_rect(next))
@@ -12237,10 +12248,26 @@ fn advance_theo_crystals(p: &mut PlayerSnapshot, map: &mut Map) {
             // `position.x` and `Left - 8` is `position.x - 12`.
             let bounds = p.current_room_bounds.unwrap_or(map.bounds);
             if theo.position.x > bounds.right() {
-                move_theo_amount(p, &mut theo, map, true, 32.0 * delta_time);
+                move_theo_amount(p, &mut theo, map, true, 32.0 * delta_time, true);
                 if theo.position.x - 12.0 > bounds.right() {
                     theo.removed = true;
                 }
+            } else if theo.position.x - 4.0 < bounds.x {
+                // `TheoCrystal.Update` (`TheoCrystal.cs:184-188`): `base.Left =
+                // Level.Bounds.Left; Speed.X *= -0.4f;`.
+                theo.position.x = bounds.x + 4.0;
+                theo.speed.x *= -0.4;
+            } else if theo.position.y - 10.0 < bounds.y - 4.0 {
+                // `TheoCrystal.Update` (`TheoCrystal.cs:189-193`): `base.Top =
+                // Level.Bounds.Top + 4; Speed.Y = 0f;`.
+                theo.position.y = bounds.y + 14.0;
+                theo.speed.y = 0.0;
+            }
+            if !theo.removed && theo.position.x < bounds.x + 10.0 {
+                // `TheoCrystal.Update` (`TheoCrystal.cs:204-207`): `if (base.X <
+                // Level.Bounds.Left + 10) MoveH(32f * Engine.DeltaTime);` - the
+                // default null `onCollide` only zeroes the movementCounter.
+                move_theo_amount(p, &mut theo, map, true, 32.0 * delta_time, false);
             }
         }
         let entity = &mut map.entities[entity_index];
