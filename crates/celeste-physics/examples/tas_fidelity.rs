@@ -2646,6 +2646,7 @@ fn replay(
                     bool_field("DummyFriction"),
                     bool_field("DummyMaxspeed"),
                     expected.speed.map(|speed| speed[0] as f32),
+                    expected.speed.map(|speed| speed[1] as f32),
                 );
             }
             // A stalled row whose exported player snapshot changed between

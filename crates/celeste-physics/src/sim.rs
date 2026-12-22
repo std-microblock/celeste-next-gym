@@ -1225,6 +1225,7 @@ impl Simulator {
         friction: Option<bool>,
         max_speed: Option<bool>,
         game_speed_x: Option<f32>,
+        game_speed_y: Option<f32>,
     ) {
         if self.snapshot.state != PlayerState::Dummy {
             return;
@@ -1261,6 +1262,12 @@ impl Simulator {
             if target == 0.0 && self.snapshot.speed.x != 0.0 {
                 self.snapshot.speed.x = 0.0;
             }
+        }
+        // Cutscene scripts write `Speed.Y` directly (e.g. `CS10_Gravestone`
+        // sets `player.Speed.Y = 0f` on its first step); the trace exports
+        // that post-script value.
+        if let Some(target) = game_speed_y {
+            self.snapshot.speed.y = target;
         }
     }
 
@@ -9417,6 +9424,7 @@ fn solid_collision_env(map: &Map, pusher_index: usize) -> SolidCollisionEnv {
                 | EntityKind::TempleCrackedBlock
                 | EntityKind::ExitBlock
                 | EntityKind::InvisibleBarrier
+                | EntityKind::SwitchGate
         ) {
             solids.push(entity.bounds);
         } else if matches!(
@@ -13013,6 +13021,24 @@ fn talk_component_player_over(p: &PlayerSnapshot, map: &Map) -> bool {
         let position = Vec2::new(entity.bounds.x + 2.0, entity.bounds.y + 4.0);
         let talk = Rect::new(position.x - 24.0, position.y - 8.0, 48.0, 8.0);
         if talk.intersects(player) && player.bottom() < position.y + 8.0 + 4.0 {
+            return true;
+        }
+    }
+    // `NPC10_Gravestone` (`npc` variant `gravestone_10`, `NPC10_Gravestone.cs:16-22`):
+    // `TalkComponent(new Rectangle(-24,-8,32,8), ...)` with
+    // `PlayerMustBeFacing = false` (`:21`).
+    for (entity_index, entity) in map.entities.iter().enumerate() {
+        if map
+            .entity_visuals
+            .get(entity_index)
+            .and_then(|visual| visual.variant.as_deref())
+            != Some("gravestone_10")
+        {
+            continue;
+        }
+        let position = Vec2::new(entity.bounds.x, entity.bounds.y);
+        let talk = Rect::new(position.x - 24.0, position.y - 8.0, 32.0, 8.0);
+        if talk.intersects(player) && player.bottom() < talk.bottom() + 4.0 {
             return true;
         }
     }
