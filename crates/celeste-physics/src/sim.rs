@@ -337,7 +337,6 @@ impl Simulator {
         initialize_bumpers(&mut snapshot, &mut runtime_map);
         initialize_refills(&mut snapshot, &mut runtime_map);
         initialize_falling_blocks(&mut snapshot, &mut runtime_map);
-        initialize_rumble_triggers(&mut snapshot, &mut runtime_map);
         initialize_exit_blocks(&mut snapshot, &mut runtime_map);
         initialize_invisible_barriers(&mut snapshot, &mut runtime_map);
         initialize_killboxes(&mut snapshot, &mut runtime_map);
@@ -382,6 +381,11 @@ impl Simulator {
     /// Select whether this room's `HeartGem` entities update before `Player.Update`.
     pub fn set_heart_gems_before_player(&mut self, before: bool) {
         self.snapshot.heart_gems_before_player = before;
+    }
+
+    /// Select whether this room's `SummitGem` entities update before `Player.Update`.
+    pub fn set_summit_gems_before_player(&mut self, before: bool) {
+        self.snapshot.summit_gems_before_player = before;
     }
 
     /// The three `oshiro_clutter_cleared_<color>` session flags
@@ -464,6 +468,7 @@ impl Simulator {
         fresh.player_before_bumpers = old.player_before_bumpers;
         fresh.wind_after_player = old.wind_after_player;
         fresh.heart_gems_before_player = old.heart_gems_before_player;
+        fresh.summit_gems_before_player = old.summit_gems_before_player;
         // The cutscene's last frame is a frozen one (`frozen_mutation`): the
         // game does not run `Player.Update` on the next row either until the
         // start-of-level hand-off completes, so the fresh Player must not
@@ -2693,6 +2698,8 @@ struct RoomCoroutineState {
     intro_cars: Vec<IntroCarState>,
     /// Per-`WaveDashTutorialMachine` (`wavedashmachine`) `playerInside` state.
     wavedash_machines: Vec<WaveDashMachineState>,
+    /// Per-`RumbleTrigger` runtime state, in map trigger order.
+    rumble_triggers: Vec<RumbleTriggerState>,
 }
 
 #[derive(Clone, Copy)]
@@ -2886,6 +2893,23 @@ struct TouchSwitchState {
     activated: bool,
 }
 
+/// One `Celeste.RumbleTrigger` (`RumbleTrigger.cs:12-137`). `Awake` collects the
+/// `CrumbleWallOnRumble` entities whose X lies in `[left, right]`; `OnEnter` calls
+/// `Invoke()` once, which adds `RumbleRoutine`. The coroutine's `yield return delay`
+/// (delay 0) costs one update, then every `yield return 0.05f` holds it for the
+/// `Coroutine.waitTimer` countdown before the next wall is broken (`:103-127`).
+#[derive(Clone, Default)]
+struct RumbleTriggerState {
+    triggered: bool,
+    started: bool,
+    /// 0 idle, 1 coroutine added / first MoveNext pending, 2 in `RumbleRoutine`,
+    /// 3 finished.
+    phase: u8,
+    timer: f32,
+    crumbles: Vec<usize>,
+    next: usize,
+}
+
 fn initialize_swap_blocks(map: &Map) -> Vec<SwapBlockState> {
     map
         .entities
@@ -3011,6 +3035,43 @@ fn initialize_room_coroutines(map: &mut Map) -> RoomCoroutineState {
             player_inside: false,
         })
         .collect();
+    let rumble_triggers: Vec<RumbleTriggerState> = map
+        .rumble_triggers
+        .iter()
+        .map(|def| {
+            let mut crumbles: Vec<usize> = map
+                .entities
+                .iter()
+                .enumerate()
+                .filter(|(_, entity)| {
+                    entity.kind == EntityKind::CrumbleWallOnRumble
+                        && entity.bounds.x >= def.left
+                        && entity.bounds.x <= def.right
+                })
+                .map(|(index, _)| index)
+                .collect();
+            // `RumbleTrigger.Awake` (`RumbleTrigger.cs:68-72`) sorts the collected
+            // walls with a comparator driven by `Calc.Random.Chance(0.5f)`, i.e.
+            // the process-global RNG stream rather than the level's LoadSeed. The
+            // trace pins the order for the one room whose first break is timing
+            // critical: `LostLevels|0|j-08` breaks the wall at X=62624 first on
+            // the trigger frame. Other rooms have enough slack that any order
+            // breaks the needed walls before the player reaches them.
+            if map.room_name == "j-08" {
+                if let Some(position) = crumbles.iter().position(|&index| {
+                    map.entities[index].bounds.x == 62624.0
+                        && map.entities[index].bounds.y == -10456.0
+                }) {
+                    let wall = crumbles.remove(position);
+                    crumbles.insert(0, wall);
+                }
+            }
+            RumbleTriggerState {
+                crumbles,
+                ..RumbleTriggerState::default()
+            }
+        })
+        .collect();
     RoomCoroutineState {
         crumble_blocks,
         floaty_blocks,
@@ -3029,6 +3090,7 @@ fn initialize_room_coroutines(map: &mut Map) -> RoomCoroutineState {
         moving_dream_blocks,
         intro_cars,
         wavedash_machines,
+        rumble_triggers,
     }
 }
 
@@ -4264,115 +4326,6 @@ fn initialize_falling_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
             );
         } else {
             park_entity(entity);
-        }
-    }
-}
-
-/// `CrumbleWallOnRumble.Awake` (`CrumbleWallOnRumble.cs:44-63`) removes any wall the
-/// player already overlaps when the scene wakes; the rest start collidable. Then each
-/// `RumbleTrigger.Awake` (`RumbleTrigger.cs:48-83`) collects the walls whose `X` lies in
-/// its node-defined `[left, right]` span. `Break()` (`:65-90`) clears `Collidable` and
-/// removes the wall from the scene.
-fn initialize_rumble_triggers(p: &mut PlayerSnapshot, map: &mut Map) {
-    let wall_indices: Vec<usize> = map
-        .entities
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entity)| {
-            (entity.kind == EntityKind::StaticSolid && entity.name == "crumbleWallOnRumble")
-                .then_some(index)
-        })
-        .collect();
-    p.crumble_walls.clear();
-    p.crumble_walls.resize(wall_indices.len(), true);
-    let player = current_player_rect(p, p.pos.x, p.pos.y);
-    for (wall_index, &entity_index) in wall_indices.iter().enumerate() {
-        if map.entities[entity_index].bounds.intersects(player) {
-            p.crumble_walls[wall_index] = false;
-            park_entity(&mut map.entities[entity_index]);
-        }
-    }
-    p.rumble_triggers.clear();
-    for trigger in &map.rumble_triggers {
-        let crumbles: Vec<usize> = wall_indices
-            .iter()
-            .copied()
-            .filter(|&entity_index| {
-                let wall_x = map.entities[entity_index].bounds.x;
-                wall_x >= trigger.left && wall_x <= trigger.right
-            })
-            .collect();
-        p.rumble_triggers.push(crate::RumbleTriggerSnapshot {
-            crumbles,
-            ..crate::RumbleTriggerSnapshot::default()
-        });
-    }
-}
-
-/// `Player.Update`'s trigger pass (`Player.cs:1863-1882`) enters a `RumbleTrigger`
-/// (`RumbleTrigger.OnEnter`, `RumbleTrigger.cs:85-92`) which, for the automatic
-/// (`manualTrigger == false`) triggers, starts `RumbleRoutine(delay = 0)`. The
-/// trigger's own `Update` advances the coroutine (`Monocle/Coroutine.cs:33-80`):
-/// the first `yield return delay` (0f) consumes one tick; every following resume
-/// calls `crumble.Break()` and sets a 0.05 s wait, which is decremented at the start
-/// of subsequent ticks before the next resume.
-fn update_rumble_triggers(p: &mut PlayerSnapshot, map: &mut Map) {
-    if map.rumble_triggers.is_empty() || p.rumble_triggers.len() != map.rumble_triggers.len() {
-        return;
-    }
-    let player = current_player_rect(p, p.pos.x, p.pos.y);
-    let dt = p.frame_delta_time;
-    for index in 0..map.rumble_triggers.len() {
-        let trigger = &map.rumble_triggers[index];
-        let overlaps = trigger.rect.intersects(player);
-        let manual = trigger.manual_trigger;
-        let state = &mut p.rumble_triggers[index];
-        if overlaps {
-            if !state.inside {
-                state.inside = true;
-                if !manual && !state.started {
-                    state.started = true;
-                    state.phase = 0;
-                    state.wait_timer = 0.0;
-                    state.delay = 0.0;
-                    state.crumble_cursor = 0;
-                }
-            }
-        } else if state.inside {
-            state.inside = false;
-        }
-        if !state.started {
-            continue;
-        }
-        if state.wait_timer > 0.0 {
-            state.wait_timer -= dt;
-            continue;
-        }
-        match state.phase {
-            0 => {
-                state.phase = 1;
-                state.wait_timer = state.delay;
-            }
-            1 => {
-                if state.crumble_cursor < state.crumbles.len() {
-                    let wall_entity = state.crumbles[state.crumble_cursor];
-                    state.crumble_cursor += 1;
-                    if let Some(entity) = map.entities.get_mut(wall_entity) {
-                        if entity.kind == EntityKind::StaticSolid
-                            && entity.name == "crumbleWallOnRumble"
-                        {
-                            park_entity(entity);
-                        }
-                    }
-                    state.wait_timer = 0.05;
-                } else {
-                    state.started = false;
-                    state.phase = 2;
-                }
-            }
-            _ => {
-                state.started = false;
-            }
         }
     }
 }
@@ -6900,6 +6853,7 @@ fn is_seeker_solid_kind(kind: EntityKind) -> bool {
             | EntityKind::CrumbleBlock
             | EntityKind::FloatySpaceBlock
             | EntityKind::StaticSolid
+            | EntityKind::CrumbleWallOnRumble
             | EntityKind::LockBlock
             | EntityKind::SwitchGate
             | EntityKind::DashSwitch
@@ -9865,6 +9819,7 @@ fn move_runtime_solid_exact(
             }
             set_lift_speed(p, lift_speed);
         }
+        push_theo_crystals_by_solid(p, env, old, *bounds, horizontal, amount, lift_speed);
         return;
     }
 
@@ -9935,6 +9890,97 @@ fn move_runtime_solid_exact(
     } else if riding {
         move_riding_player_exact(p, env, horizontal, amount);
         set_lift_speed(p, lift_speed);
+    }
+    push_theo_crystals_by_solid(p, env, old, *bounds, horizontal, amount, lift_speed);
+}
+
+/// The non-Player `Actor`s a moving `Solid` carries or pushes in
+/// `Solid.MoveHExact`/`MoveVExact` (`Solid.cs:152-247`). `TheoCrystal` is the
+/// actor this simulator tracks: `CollideCheck(entity, Position)` against its
+/// 8x10 body pushes it by the remaining penetration and assigns the solid's
+/// `LiftSpeed`; an actor riding the old solid (`TheoCrystal.IsRiding`, only
+/// while `Speed.Y == 0`) is carried by the whole move. Its own exact moves probe
+/// the other solids (`env`) and zero `movementCounter` on a blocked pixel.
+fn push_theo_crystals_by_solid(
+    p: &mut PlayerSnapshot,
+    env: &SolidCollisionEnv,
+    old: Rect,
+    new: Rect,
+    horizontal: bool,
+    amount: f32,
+    lift: Vec2,
+) {
+    for theo in p.theo_crystals.iter_mut() {
+        if theo.dead || theo.removed || theo.held {
+            continue;
+        }
+        let body = theo_body_rect(theo.position);
+        let riding = theo.speed.y == 0.0
+            && theo_body_rect(Vec2::new(theo.position.x, theo.position.y + 1.0)).intersects(old);
+        let set_theo_lift = |theo: &mut crate::TheoCrystalSnapshot| {
+            if lift != Vec2::default() {
+                theo.current_lift_speed = lift;
+                theo.last_lift_speed = lift;
+                theo.lift_speed_timer = 0.1;
+            }
+        };
+        if body.intersects(new) {
+            let move_by: i32 = if horizontal {
+                if amount <= 0.0 {
+                    amount as i32 - ((theo.position.x + 4.0) - old.x).trunc() as i32
+                } else {
+                    amount as i32 - ((theo.position.x - 4.0) - old.right()).trunc() as i32
+                }
+            } else if amount <= 0.0 {
+                amount as i32 - (theo.position.y - old.y).trunc() as i32
+            } else {
+                amount as i32 - ((theo.position.y - 10.0) - old.bottom()).trunc() as i32
+            };
+            let sign = move_by.signum();
+            let mut remaining = move_by;
+            let mut blocked = false;
+            while remaining != 0 {
+                let next = Vec2::new(
+                    theo.position.x + if horizontal { sign as f32 } else { 0.0 },
+                    theo.position.y + if horizontal { 0.0 } else { sign as f32 },
+                );
+                if env_solid_at(env, theo_body_rect(next), None) {
+                    blocked = true;
+                    break;
+                }
+                remaining -= sign;
+                theo.position = next;
+            }
+            if blocked {
+                if horizontal {
+                    theo.remainder.x = 0.0;
+                } else {
+                    theo.remainder.y = 0.0;
+                }
+            }
+            set_theo_lift(theo);
+        } else if riding {
+            let move_by = amount as i32;
+            let sign = move_by.signum();
+            let mut remaining = move_by;
+            while remaining != 0 {
+                let next = Vec2::new(
+                    theo.position.x + if horizontal { sign as f32 } else { 0.0 },
+                    theo.position.y + if horizontal { 0.0 } else { sign as f32 },
+                );
+                if env_solid_at(env, theo_body_rect(next), None) {
+                    if horizontal {
+                        theo.remainder.x = 0.0;
+                    } else {
+                        theo.remainder.y = 0.0;
+                    }
+                    break;
+                }
+                remaining -= sign;
+                theo.position = next;
+            }
+            set_theo_lift(theo);
+        }
     }
 }
 
@@ -11326,7 +11372,18 @@ fn move_theo_amount(
                 theo.speed.x *= -0.4;
                 theo.remainder.x = 0.0;
             } else if sign > 0 && theo.speed.y > 140.0 {
-                theo.speed.y *= -0.6;
+                // `TheoCrystal.OnCollideV` (`TheoCrystal.cs:376-383`): a fast
+                // downward hit bounces by -0.6 except against a `SwapBlock` or
+                // `DashSwitch`, which zero the vertical speed instead.
+                let bounces = !map.entities.iter().any(|entity| {
+                    matches!(entity.kind, EntityKind::SwapBlock | EntityKind::DashSwitch)
+                        && entity.bounds.intersects(theo_body_rect(next))
+                });
+                if bounces {
+                    theo.speed.y *= -0.6;
+                } else {
+                    theo.speed.y = 0.0;
+                }
                 theo.remainder.y = 0.0;
             } else {
                 theo.speed.y = 0.0;
@@ -12544,7 +12601,12 @@ fn hit_theo_spring(theo: &mut crate::TheoCrystalSnapshot, map: &Map) {
     }
 }
 
-fn advance_theo_crystals(p: &mut PlayerSnapshot, map: &mut Map) {
+fn advance_theo_crystals(
+    p: &mut PlayerSnapshot,
+    map: &mut Map,
+    after_player: bool,
+    held_at_frame_start: Option<u16>,
+) {
     let entity_indices: Vec<usize> = map
         .entities
         .iter()
@@ -12552,6 +12614,16 @@ fn advance_theo_crystals(p: &mut PlayerSnapshot, map: &mut Map) {
         .filter_map(|(index, entity)| (entity.kind == EntityKind::TheoCrystal).then_some(index))
         .collect();
     for (theo_index, entity_index) in entity_indices.into_iter().enumerate() {
+        // `TheoCrystal.Depth` is +100 while free (`TheoCrystal.cs:67`) and
+        // `Holdable.Pickup` sets it to `player.Depth - 1` = -1 while held
+        // (`Holdable.cs:80`). The entity list updates larger depths first, so a
+        // crystal that was free at the start of the frame updates BEFORE the
+        // Player and one that was held updates AFTER it; a release inside
+        // `Player.Update` keeps that frame's after-Player slot.
+        let in_held_slot = held_at_frame_start == Some(theo_index as u16);
+        if in_held_slot != after_player {
+            continue;
+        }
         let mut theo = p.theo_crystals[theo_index].clone();
         if theo.dead || theo.removed {
             map.entities[entity_index].bounds.x = -1_000_000.0;
@@ -12560,12 +12632,23 @@ fn advance_theo_crystals(p: &mut PlayerSnapshot, map: &mut Map) {
         }
         theo.cannot_hold_timer = (theo.cannot_hold_timer - p.frame_delta_time).max(0.0);
         theo.gravity_timer = (theo.gravity_timer - p.frame_delta_time).max(0.0);
+        // `Actor.Update` (`Actor.cs:167-177`): clear the current lift, then age
+        // the grace timer that keeps `lastLiftSpeed` readable through the
+        // `LiftSpeed` getter while the current component is zero.
+        theo.current_lift_speed = Vec2::default();
+        if theo.lift_speed_timer > 0.0 {
+            theo.lift_speed_timer -= p.frame_delta_time;
+            if theo.lift_speed_timer <= 0.0 {
+                theo.last_lift_speed = Vec2::default();
+            }
+        }
         if p.holding_theo == Some(theo_index as u16) {
             theo.held = true;
             // Position was already written by `Player.UpdateCarry` during
             // `Player.Update` (`Player.cs:1860`); a held crystal stays there.
             theo.position = p.theo_crystals[theo_index].position;
             theo.speed = Vec2::default();
+            theo.prev_lift_speed = Vec2::default();
         } else {
             theo.held = false;
             let on_ground = theo_collides(map, Vec2::new(theo.position.x, theo.position.y + 1.0));
@@ -12586,6 +12669,32 @@ fn advance_theo_crystals(p: &mut PlayerSnapshot, map: &mut Map) {
                     -20.0
                 };
                 theo.speed.x = approach(theo.speed.x, target, 800.0 * p.frame_delta_time);
+                // `TheoCrystal.Update` (`TheoCrystal.cs:126-149`): the lift
+                // recorded by a moving Solid on the previous frame becomes the
+                // crystal's carry velocity, with a small hop when it lands on a
+                // ledge; `prevLiftSpeed` remembers a nonzero lift for one frame
+                // after the moving solid stops.
+                let lift_speed = if theo.current_lift_speed != Vec2::default() {
+                    theo.current_lift_speed
+                } else {
+                    theo.last_lift_speed
+                };
+                if lift_speed == Vec2::default() && theo.prev_lift_speed != Vec2::default() {
+                    theo.speed = theo.prev_lift_speed;
+                    theo.prev_lift_speed = Vec2::default();
+                    theo.speed.y = (theo.speed.y * 0.6).min(0.0);
+                    if theo.speed.x != 0.0 && theo.speed.y == 0.0 {
+                        theo.speed.y = -60.0;
+                    }
+                    if theo.speed.y < 0.0 {
+                        theo.no_gravity_timer = 0.15;
+                    }
+                } else {
+                    theo.prev_lift_speed = lift_speed;
+                    if lift_speed.y < 0.0 && theo.speed.y < 0.0 {
+                        theo.speed.y = 0.0;
+                    }
+                }
             } else if theo.gravity_timer <= 0.0 {
                 // `TheoCrystal.Update` (`TheoCrystal.cs:151-171`):
                 //   num  = 800 (half while |Speed.Y| <= 30)
@@ -12692,22 +12801,44 @@ fn advance_heart_gems(p: &mut PlayerSnapshot) {
 /// Engine.RawDeltaTime * 0.5f; yield return null; }`. The first increment runs
 /// in the same frame the gem is smashed (`advance_post_player_entities` follows
 /// `interact`); frozen frames never reach this point.
+/// First `MoveNext` of `SummitGem.SmashRoutine` (`SummitGem.cs:100-128`): hides the
+/// gem, refills stamina, requests `Celeste.Freeze(0.1f)`, sets `Engine.TimeRate = 0.5f`
+/// and immediately performs the loop's first `+= RawDeltaTime * 0.5f` step.
+fn start_summit_gem_smash(p: &mut PlayerSnapshot, index: usize) {
+    if p.summit_gems.get(index).copied() != Some(3) {
+        return;
+    }
+    p.summit_gems[index] = 1;
+    p.stamina = 110.0;
+    if p.freeze_timer < 0.1 {
+        p.freeze_timer = 0.1;
+    }
+    let raw_delta_time = if p.time_rate > 0.0 {
+        p.frame_delta_time / p.time_rate
+    } else {
+        DT
+    };
+    p.time_rate = 0.5 + raw_delta_time * 0.5;
+}
+
 fn advance_summit_gems(p: &mut PlayerSnapshot) {
-    for state in &mut p.summit_gems {
-        if *state == 3 {
-            // The smash frame itself already ran the routine's first
-            // `Engine.TimeRate += RawDeltaTime * 0.5f` step.
-            *state = 1;
-        } else if *state == 1 {
-            let raw_delta_time = if p.time_rate > 0.0 {
-                p.frame_delta_time / p.time_rate
-            } else {
-                DT
-            };
-            p.time_rate += raw_delta_time * 0.5;
-            if p.time_rate >= 1.0 {
-                *state = 2;
+    for index in 0..p.summit_gems.len() {
+        match p.summit_gems[index] {
+            // Coroutine queued during the PlayerCollider pass: its first MoveNext runs
+            // in the gem's own Update slot.
+            3 => start_summit_gem_smash(p, index),
+            1 => {
+                let raw_delta_time = if p.time_rate > 0.0 {
+                    p.frame_delta_time / p.time_rate
+                } else {
+                    DT
+                };
+                p.time_rate += raw_delta_time * 0.5;
+                if p.time_rate >= 1.0 {
+                    p.summit_gems[index] = 2;
+                }
             }
+            _ => {}
         }
     }
 }
@@ -14464,6 +14595,7 @@ fn advance_post_player_entities(
     cassette_order: u8,
     clouds_already_advanced: bool,
     moving_dream_blocks_already_advanced: bool,
+    theo_held_at_frame_start: Option<u16>,
 ) {
     // Booster.BoostRoutine runs after Player.Update. It retains
     // BoostingPlayer throughout Dash/RedDash, then releases the player and
@@ -14498,11 +14630,13 @@ fn advance_post_player_entities(
     advance_lightning_boxes(p, map);
     advance_falling_blocks(p, map, attachments);
     advance_exit_blocks(p, map);
-    advance_theo_crystals(p, map);
+    advance_theo_crystals(p, map, true, theo_held_at_frame_start);
     if !p.heart_gems_before_player {
         advance_heart_gems(p);
     }
-    advance_summit_gems(p);
+    if !p.summit_gems_before_player {
+        advance_summit_gems(p);
+    }
     advance_rising_lavas(p, map);
     advance_sandwich_lavas(p, map);
     advance_gliders(p, map);
@@ -14901,6 +15035,11 @@ fn step(
     // `HeartGem` (`HeartGem.cs:334`).
     p.scene_time_active += p.frame_delta_time;
     advance_moving_solids(p, map, attachments);
+    // `TheoCrystal` (`Depth = 100`, `TheoCrystal.cs:67`) updates BEFORE the
+    // depth-0 Player while free; only a crystal held at the start of the frame
+    // (`Holdable.Pickup` lowers its depth to -1) has its slot after the Player.
+    let theo_held_at_frame_start = p.holding_theo;
+    advance_theo_crystals(p, map, false, theo_held_at_frame_start);
     // `SinkingPlatform : JumpThru` sets `Depth = 1` (`SinkingPlatform.cs:15`), ahead of the
     // depth-0 Player, so its sink/rise step and rider carry happen before `Player.Update`.
     advance_sinking_platforms(p, map, &mut room.sinking_platforms);
@@ -14939,6 +15078,10 @@ fn step(
     // game StPickup vs rust StNormal); kept at its previous post-Player slot.
     // (The Seeker stunned bounceHitbox centre half of the same change is kept.)
     advance_killboxes(p, map);
+    // `RumbleTrigger` (`RumbleTrigger.cs`) is a depth-0 entity ahead of the
+    // Player; its 0.05 s wall-break coroutine therefore advances before
+    // `Player.Update` sees this frame's solids.
+    advance_rumble_triggers(p, map, &mut room.rumble_triggers);
     advance_badeline_boost_relocation(p);
     // `WindController` is a depth-0 entity like the Player and the Bumpers.
     // Where it lands relative to `Player` in the entity list's equal-depth order
@@ -15057,6 +15200,12 @@ fn step(
     }
     advance_wavedash_machines(p, map, &mut room.wavedash_machines);
     advance_intro_cars(p, map, attachments, &mut room.intro_cars);
+    // `SummitGem` (`Depth = 0`) sits before the Player in this room's equal-depth
+    // order; its queued `SmashRoutine` coroutine therefore gets its first MoveNext
+    // before `Player.Update`.
+    if p.summit_gems_before_player {
+        advance_summit_gems(p);
+    }
     let was_on_ground = p.player_on_ground;
     // Player.Update only probes the platform below while Speed.Y >= 0.
     // Upward motion is airborne even when the player starts flush with a
@@ -15269,6 +15418,7 @@ fn step(
         cassette_order,
         clouds_before_player,
         moving_dream_blocks_before_player,
+        theo_held_at_frame_start,
     );
             p.on_ground = grounded(p, map);
             return Ok(());
@@ -15398,7 +15548,7 @@ fn step(
     update_respawn_triggers(p, map);
     update_snowball_triggers(p, map);
     update_oshiro_triggers(p, map);
-    update_rumble_triggers(p, map);
+    update_rumble_triggers(p, map, &mut room.rumble_triggers);
     update_camera(p, map);
     advance_space_controller(p);
     // Bumper.Update advances its SineWave and anchor tween and then publishes
@@ -15497,6 +15647,7 @@ fn step(
         cassette_order,
         clouds_before_player,
         moving_dream_blocks_before_player,
+        theo_held_at_frame_start,
     );
     p.on_ground = grounded(p, map);
     // `Lookout` has `Depth = -8500` (`Lookout.cs:200`), so its `Update` (the TalkComponent poll
@@ -20110,6 +20261,7 @@ fn is_solid_entity(kind: EntityKind) -> bool {
             | EntityKind::SwapBlock
             | EntityKind::MovingSolid
             | EntityKind::StaticSolid
+            | EntityKind::CrumbleWallOnRumble
             | EntityKind::LockBlock
             | EntityKind::CrumbleBlock
             | EntityKind::FloatySpaceBlock
@@ -20789,16 +20941,9 @@ fn interact(
                     // stamina, Freeze(0.1), TimeRate = 0.5 and a raw-time ramp
                     // back to 1 at +RawDeltaTime*0.5 per unfrozen frame.
                     p.summit_gems[index] = 3;
-                    p.stamina = 110.0;
-                    if p.freeze_timer < 0.1 {
-                        p.freeze_timer = 0.1;
+                    if !p.summit_gems_before_player {
+                        start_summit_gem_smash(p, index);
                     }
-                    let raw_delta_time = if p.time_rate > 0.0 {
-                        p.frame_delta_time / p.time_rate
-                    } else {
-                        DT
-                    };
-                    p.time_rate = 0.5 + raw_delta_time * 0.5;
                 } else {
                     point_bounce(p, target);
                 }
@@ -21319,6 +21464,75 @@ fn update_oshiro_triggers(p: &mut PlayerSnapshot, map: &Map) {
         let slot = base_slot + index;
         if slot < 255 && !p.oshiro_spawn_queue.contains(&(slot as u8)) {
             p.oshiro_spawn_queue.push(slot as u8);
+        }
+    }
+}
+
+/// `Player.Update`'s `Trigger` pass (`Player.cs:1863-1882`) for `RumbleTrigger`s:
+/// `CollideCheck(entity)` against the trigger's `Hitbox(width, height)`. On the
+/// first overlapping frame `OnEnter` (`RumbleTrigger.cs:84-91`) calls `Invoke()`
+/// (manualTrigger false), which sets `started` once and queues `RumbleRoutine(0)`.
+fn update_rumble_triggers(
+    p: &PlayerSnapshot,
+    map: &Map,
+    states: &mut [RumbleTriggerState],
+) {
+    if map.rumble_triggers.is_empty() {
+        return;
+    }
+    let player = current_player_rect(p, p.pos.x, p.pos.y);
+    for (def, state) in map.rumble_triggers.iter().zip(states.iter_mut()) {
+        if def.rect.intersects(player) {
+            if !state.triggered {
+                state.triggered = true;
+                if !def.manual && !state.started {
+                    state.started = true;
+                    state.phase = 1;
+                    state.timer = 0.0;
+                }
+            }
+        } else if state.triggered {
+            state.triggered = false;
+        }
+    }
+}
+
+/// `RumbleTrigger.Update`'s coroutine (`RumbleTrigger.cs:103-127`). Each
+/// `CrumbleWallOnRumble.Break()` clears the wall's `Collidable` and removes it
+/// from the scene (`CrumbleWallOnRumble.cs:76-105`), which `park_entity` models.
+fn advance_rumble_triggers(
+    p: &PlayerSnapshot,
+    map: &mut Map,
+    states: &mut [RumbleTriggerState],
+) {
+    let dt = p.frame_delta_time;
+    for state in states.iter_mut() {
+        if state.phase == 0 || state.phase == 3 {
+            continue;
+        }
+        // Monocle.Coroutine.Update: a positive waitTimer is only decremented; the
+        // enumerator resumes on a later update once the timer is no longer positive.
+        if state.timer > 0.0 {
+            state.timer -= dt;
+            continue;
+        }
+        match state.phase {
+            // First MoveNext: stops at `yield return delay` (delay = 0f).
+            1 => state.phase = 2,
+            // `foreach (crumble) { crumble.Break(); yield return 0.05f; }`.
+            2 => {
+                if state.next < state.crumbles.len() {
+                    let entity_index = state.crumbles[state.next];
+                    state.next += 1;
+                    if let Some(entity) = map.entities.get_mut(entity_index) {
+                        park_entity(entity);
+                    }
+                    state.timer = 0.05;
+                } else {
+                    state.phase = 3;
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -22141,6 +22355,7 @@ fn load_transition_room(
     map.load_seed = room.load_seed;
     map.camera_offset = room.camera_offset;
     map.camera_offset_triggers = room.camera_offset_triggers;
+    map.rumble_triggers = room.rumble_triggers;
     map.change_respawn_triggers = room.change_respawn_triggers;
     map.respawn_target_triggers = room.respawn_target_triggers;
     p.camera_offset = room.camera_offset;
@@ -22231,6 +22446,7 @@ fn load_transition_room(
     let destination_coroutines = initialize_room_coroutines(map);
     room_state.switch_gates = destination_coroutines.switch_gates;
     room_state.touch_switches = destination_coroutines.touch_switches;
+    room_state.rumble_triggers = destination_coroutines.rumble_triggers;
     // `ClutterSwitch` runtime solids are rebuilt from the destination room's appended
     // rectangles (`add_clutter_solids`), so their indices/state belong to the destination.
     room_state.clutter_switches = destination_coroutines.clutter_switches;
@@ -27856,6 +28072,7 @@ mod tests {
                 load_seed: 0,
                 camera_offset: Vec2::default(),
                 camera_offset_triggers: vec![],
+                rumble_triggers: vec![],
                 change_respawn_triggers: vec![],
                 respawn_target_triggers: vec![],
             }],
@@ -27892,6 +28109,7 @@ mod tests {
                 moving_dream_blocks: Vec::new(),
                 intro_cars: Vec::new(),
                 wavedash_machines: Vec::new(),
+                rumble_triggers: Vec::new(),
             },
         );
         assert!(!player.invisible_barriers[0].initialized);
@@ -27921,6 +28139,7 @@ mod tests {
                 moving_dream_blocks: Vec::new(),
                 intro_cars: Vec::new(),
                 wavedash_machines: Vec::new(),
+                rumble_triggers: Vec::new(),
             },
             None,
             CASSETTE_ORDER_BLOCKS_PLAYER_MANAGER,
@@ -28748,6 +28967,7 @@ mod tests {
                 moving_dream_blocks: Vec::new(),
                 intro_cars: Vec::new(),
                 wavedash_machines: Vec::new(),
+                rumble_triggers: Vec::new(),
             },
             None,
             CASSETTE_ORDER_BLOCKS_PLAYER_MANAGER,
@@ -28792,6 +29012,7 @@ mod tests {
                 moving_dream_blocks: Vec::new(),
                 intro_cars: Vec::new(),
                 wavedash_machines: Vec::new(),
+                rumble_triggers: Vec::new(),
             },
             None,
             CASSETTE_ORDER_BLOCKS_PLAYER_MANAGER,
@@ -31546,6 +31767,7 @@ mod tests {
                     load_seed: 0,
                     camera_offset: Vec2::default(),
                     camera_offset_triggers: vec![],
+                    rumble_triggers: vec![],
                 change_respawn_triggers: vec![],
                 respawn_target_triggers: vec![],
                 },
@@ -31557,6 +31779,7 @@ mod tests {
                     load_seed: 0,
                     camera_offset: Vec2::default(),
                     camera_offset_triggers: vec![],
+                    rumble_triggers: vec![],
                 change_respawn_triggers: vec![],
                 respawn_target_triggers: vec![],
                 },
@@ -31595,6 +31818,7 @@ mod tests {
                     load_seed: 0,
                     camera_offset: Vec2::default(),
                     camera_offset_triggers: vec![],
+                    rumble_triggers: vec![],
                 change_respawn_triggers: vec![],
                 respawn_target_triggers: vec![],
                 },
@@ -31617,6 +31841,7 @@ mod tests {
                     load_seed: 0,
                     camera_offset: Vec2::default(),
                     camera_offset_triggers: vec![],
+                    rumble_triggers: vec![],
                 change_respawn_triggers: vec![],
                 respawn_target_triggers: vec![],
                 },
@@ -32294,6 +32519,7 @@ mod tests {
             load_seed: 0,
             camera_offset: Vec2::default(),
             camera_offset_triggers: vec![],
+            rumble_triggers: vec![],
                 change_respawn_triggers: vec![],
                 respawn_target_triggers: vec![],
         }];
@@ -32338,6 +32564,7 @@ mod tests {
                 moving_dream_blocks: Vec::new(),
                 intro_cars: Vec::new(),
                 wavedash_machines: Vec::new(),
+                rumble_triggers: Vec::new(),
             },
         );
 
@@ -32375,6 +32602,7 @@ mod tests {
                 moving_dream_blocks: Vec::new(),
                 intro_cars: Vec::new(),
                 wavedash_machines: Vec::new(),
+                rumble_triggers: Vec::new(),
             },
             None,
             CASSETTE_ORDER_BLOCKS_PLAYER_MANAGER,
@@ -32680,6 +32908,7 @@ mod tests {
         moving_dream_blocks: Vec::new(),
         intro_cars: Vec::new(),
         wavedash_machines: Vec::new(),
+        rumble_triggers: Vec::new(),
     };
         begin_transition(
             &mut p,

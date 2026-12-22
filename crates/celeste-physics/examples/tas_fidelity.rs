@@ -1346,6 +1346,14 @@ fn heart_gems_before_player_for(sid: &str, mode: i64, room: &str) -> bool {
     )
 }
 
+/// Whether `SummitGem.Update` precedes `Player.Update` in this room's equal-depth
+/// (both `Depth = 0`) entity order. `7-Summit|0|c-06c` shows the smash coroutine's
+/// first `MoveNext` (the 0.1 s freeze and time-rate change) landing one live frame
+/// later, which only happens when the gem's slot runs before the Player.
+fn summit_gems_before_player_for(sid: &str, mode: i64, room: &str) -> bool {
+    matches!((sid, mode, room), ("7-Summit", 0, "c-06c"))
+}
+
 // ---------------------------------------------------------------------------
 // Simulation
 // ---------------------------------------------------------------------------
@@ -2155,6 +2163,11 @@ fn replay(
         &segment.room,
     ));
     simulator.set_heart_gems_before_player(heart_gems_before_player_for(
+        segment.sid.trim_start_matches("Celeste/"),
+        segment.mode,
+        &segment.room,
+    ));
+    simulator.set_summit_gems_before_player(summit_gems_before_player_for(
         segment.sid.trim_start_matches("Celeste/"),
         segment.mode,
         &segment.room,

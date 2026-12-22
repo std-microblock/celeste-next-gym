@@ -207,6 +207,12 @@ pub enum EntityKind {
     /// up to 0.4 s of further standing, sets `Collidable = false`, waits 2 s and re-arms once
     /// nothing overlaps it. Standing *on* one is the case that matters for the trace.
     CrumbleBlock,
+    /// Vanilla `Celeste.CrumbleWallOnRumble : Solid` (`CrumbleWallOnRumble.cs:8`,
+    /// map name `crumbleWallOnRumble`): `Solid(position, width, height, safe: true)`
+    /// with default depth -12999. A room `RumbleTrigger` calls `Break()` on it after
+    /// its coroutine's sequential `yield return 0.05f` steps, which clears
+    /// `Collidable` and removes the entity.
+    CrumbleWallOnRumble,
     /// Vanilla `Celeste.FloatySpaceBlock : Solid` (`FloatySpaceBlock.cs:9`, map name
     /// `floatySpaceBlock`): the bobbing Farewell block. `base(position, width, height, safe: true)`
     /// (`:44`) takes the raw map rectangle as the collider, and `Depth = -9000` (`:47`) puts its
@@ -325,6 +331,8 @@ pub struct RoomRuntime {
     #[serde(default)]
     pub camera_offset_triggers: Vec<CameraOffsetTrigger>,
     #[serde(default)]
+    pub rumble_triggers: Vec<RumbleTriggerDef>,
+    #[serde(default)]
     pub change_respawn_triggers: Vec<ChangeRespawnTrigger>,
     #[serde(default)]
     pub respawn_target_triggers: Vec<RespawnTargetTrigger>,
@@ -416,26 +424,26 @@ pub struct Map {
     /// `CameraOffsetTrigger`s of the room (`CameraOffsetTrigger.cs:5-21`), in map order.
     #[serde(default)]
     pub camera_offset_triggers: Vec<CameraOffsetTrigger>,
-    /// `RumbleTrigger`s of the room (`RumbleTrigger.cs:11-130`), in map order.
+    /// `RumbleTrigger`s of the room (`RumbleTrigger.cs:12-84`), in map order.
     #[serde(default)]
-    pub rumble_triggers: Vec<RumbleTrigger>,
+    pub rumble_triggers: Vec<RumbleTriggerDef>,
     #[serde(default)]
     pub change_respawn_triggers: Vec<ChangeRespawnTrigger>,
     #[serde(default)]
     pub respawn_target_triggers: Vec<RespawnTargetTrigger>,
 }
 
-/// One `RumbleTrigger`: its `Trigger.Collider` rectangle (`Hitbox(width, height)` at
-/// `data.Position + offset`), its two `NodesOffset(offset)` endpoints defining the
-/// x range of `CrumbleWallOnRumble` entities it owns, and the flags from its data.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RumbleTrigger {
+/// One `Celeste.RumbleTrigger` (`RumbleTrigger.cs:12-84`). `Trigger`'s collider is
+/// `Hitbox(data.Width, data.Height)` at the trigger position. `Awake` collects every
+/// `CrumbleWallOnRumble` whose `X` lies in `[left, right]`, where `left`/`right` are
+/// the min/max X of the trigger's first two nodes.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RumbleTriggerDef {
     pub rect: Rect,
-    pub manual_trigger: bool,
-    pub persistent: bool,
     pub left: f32,
     pub right: f32,
-    pub id: i32,
+    pub manual: bool,
+    pub persistent: bool,
 }
 
 /// One camera-positioning trigger: `CameraTargetTrigger` (`CameraTargetTrigger.cs`) or
@@ -1497,7 +1505,7 @@ pub(crate) fn encode_celeste_rooms(
                     ],
                     vec![],
                 )),
-                EntityKind::LockBlock | EntityKind::StaticSolid => Some(element(
+                EntityKind::LockBlock | EntityKind::StaticSolid | EntityKind::CrumbleWallOnRumble => Some(element(
                     if entity.kind == EntityKind::LockBlock {
                         "lockBlock"
                     } else {
@@ -2058,7 +2066,8 @@ fn map_from_binary_inner(
                 "wallBooster" => EntityKind::WallBooster,
                 "coreModeToggle" => EntityKind::CoreModeToggle,
                 "SummitBackgroundManager" => EntityKind::SummitBackgroundManager,
-                "plateau" | "bridgeFixed" | "starJumpBlock" | "crumbleWallOnRumble" => EntityKind::StaticSolid,
+                "plateau" | "bridgeFixed" | "starJumpBlock" => EntityKind::StaticSolid,
+                "crumbleWallOnRumble" => EntityKind::CrumbleWallOnRumble,
                 "lockBlock" => EntityKind::LockBlock,
                 "resortRoofEnding" => EntityKind::StaticSolid,
                 "crumbleBlock" => EntityKind::CrumbleBlock,
@@ -2915,6 +2924,36 @@ fn map_from_binary_inner(
                 }
                 continue;
             }
+            if trigger.name == "rumbleTrigger" {
+                // `RumbleTrigger(EntityData data, Vector2 offset, EntityID id) : base(data, offset)`
+                // (`RumbleTrigger.cs:32-49`): `Trigger` installs `Hitbox(data.Width, data.Height)`
+                // at the trigger position (`Trigger.cs:24-28`), and the two node X coordinates
+                // bound the `CrumbleWallOnRumble` selection (`:40-46`).
+                let node_xs: Vec<f32> = trigger
+                    .children
+                    .iter()
+                    .filter(|node| node.name == "node")
+                    .map(|node| x + attr_f32(node, "x", 0.0))
+                    .collect();
+                let (left, right) = if node_xs.len() >= 2 {
+                    (node_xs[0].min(node_xs[1]), node_xs[0].max(node_xs[1]))
+                } else {
+                    (0.0, 0.0)
+                };
+                map.rumble_triggers.push(RumbleTriggerDef {
+                    rect: Rect::new(
+                        x + attr_f32(trigger, "x", 0.0),
+                        y + attr_f32(trigger, "y", 0.0),
+                        attr_f32(trigger, "width", 8.0),
+                        attr_f32(trigger, "height", 8.0),
+                    ),
+                    left,
+                    right,
+                    manual: attr_bool(trigger, "manualTrigger", false),
+                    persistent: attr_bool(trigger, "persistent", false),
+                });
+                continue;
+            }
             if trigger.name == "windAttackTrigger" {
                 // `WindAttackTrigger(EntityData data, Vector2 offset) : base(data, offset)`
                 // (`WindAttackTrigger.cs:9-12`) with `Trigger`'s
@@ -3013,38 +3052,6 @@ fn map_from_binary_inner(
                 });
                 continue;
             }
-            if trigger.name == "rumbleTrigger" {
-                // `RumbleTrigger(EntityData data, Vector2 offset, EntityID id)`
-                // (`RumbleTrigger.cs:33-45`): `Trigger(data, offset)` gives the
-                // `Hitbox(data.Width, data.Height)` at `data.Position + offset`;
-                // `data.NodesOffset(offset)` supplies the two x endpoints of the
-                // owned `CrumbleWallOnRumble` range.
-                let nodes: Vec<f32> = trigger
-                    .children
-                    .iter()
-                    .filter(|child| child.name == "node")
-                    .map(|node| x + attr_f32(node, "x", 0.0))
-                    .collect();
-                let (left, right) = if nodes.len() >= 2 {
-                    (nodes[0].min(nodes[1]), nodes[0].max(nodes[1]))
-                } else {
-                    (0.0, 0.0)
-                };
-                map.rumble_triggers.push(RumbleTrigger {
-                    rect: Rect::new(
-                        x + attr_f32(trigger, "x", 0.0),
-                        y + attr_f32(trigger, "y", 0.0),
-                        attr_f32(trigger, "width", 8.0),
-                        attr_f32(trigger, "height", 8.0),
-                    ),
-                    manual_trigger: attr_bool(trigger, "manualTrigger", false),
-                    persistent: attr_bool(trigger, "persistent", false),
-                    left,
-                    right,
-                    id: attr_f32(trigger, "id", -1.0) as i32,
-                });
-                continue;
-            }
             if trigger.name != "windTrigger" {
                 continue;
             }
@@ -3133,6 +3140,7 @@ fn map_from_binary_inner(
                     load_seed: decoded.load_seed,
                     camera_offset: decoded.camera_offset,
                     camera_offset_triggers: decoded.camera_offset_triggers,
+                    rumble_triggers: decoded.rumble_triggers,
                     change_respawn_triggers: decoded.change_respawn_triggers,
                     respawn_target_triggers: decoded.respawn_target_triggers,
                 })
@@ -3398,6 +3406,7 @@ impl Map {
                         | EntityKind::CrumbleBlock
                         | EntityKind::FloatySpaceBlock
                         | EntityKind::StaticSolid
+                        | EntityKind::CrumbleWallOnRumble
                         | EntityKind::LockBlock
                         | EntityKind::SwitchGate
                         | EntityKind::DashSwitch

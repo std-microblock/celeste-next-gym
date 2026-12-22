@@ -215,6 +215,16 @@ pub struct TheoCrystalSnapshot {
     /// room's right bound (`TheoCrystal.cs:176-183`). A removed crystal is no
     /// longer returned by `Tracker.GetEntity<TheoCrystal>()`.
     pub removed: bool,
+    /// `Actor.currentLiftSpeed` / `lastLiftSpeed` / `liftSpeedTimer`
+    /// (`Actor.cs:20-50,169-177`). A moving `Solid`/`JumpThru` that carries or
+    /// pushes the crystal assigns `LiftSpeed`; `TheoCrystal.Update` reads it in
+    /// its grounded branch (`TheoCrystal.cs:127-149`).
+    pub current_lift_speed: Vec2,
+    pub last_lift_speed: Vec2,
+    pub lift_speed_timer: f32,
+    /// `TheoCrystal.prevLiftSpeed` (`TheoCrystal.cs:31,127-149`): remembers a
+    /// nonzero lift for the frame after the moving solid stops lifting.
+    pub prev_lift_speed: Vec2,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -224,27 +234,6 @@ pub struct HeartGemSnapshot {
     pub phase: u8,
     pub wait_frames: u8,
     pub collected: bool,
-}
-
-/// Per-entity `RumbleTrigger` runtime coroutine (`RumbleTrigger.cs:33-130`), in map
-/// order. `phase` 0 = `RumbleRoutine`'s initial `yield return delay`, 1 = breaking
-/// its `crumbles` list one entry per `yield return 0.05f`, 2 = finished.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RumbleTriggerSnapshot {
-    /// `Trigger.Triggered` / `PlayerIsInside`.
-    pub inside: bool,
-    /// `Invoke` ran (`started`); the coroutine keeps ticking until `phase == 2`.
-    pub started: bool,
-    pub phase: u8,
-    /// `Coroutine.waitTimer` in seconds.
-    pub wait_timer: f32,
-    /// `RumbleRoutine(float delay)` argument.
-    pub delay: f32,
-    /// Index of the next `CrumbleWallOnRumble` to `Break()`.
-    pub crumble_cursor: usize,
-    /// Map entity indices of the walls in `crumbles` (in break order).
-    pub crumbles: Vec<usize>,
 }
 
 /// Per-entity `HeartGemDoor` runtime (`HeartGemDoor.cs:126-157`, `:176-291`), in
@@ -1456,13 +1445,14 @@ pub struct PlayerSnapshot {
     /// on the next live frame, shifting `Celeste.Freeze(0.2f)` by one frame.
     /// `tas_fidelity` seeds this from the room table that the trace pins.
     pub heart_gems_before_player: bool,
-    /// Per-`RumbleTrigger` runtime coroutine state in map order.
-    #[serde(default)]
-    pub rumble_triggers: Vec<RumbleTriggerSnapshot>,
-    /// Per-`CrumbleWallOnRumble` entity alive flag in map order (`Break`/`Awake`
-    /// remove it from the scene). Parked entities are no longer collidable.
-    #[serde(default)]
-    pub crumble_walls: Vec<bool>,
+    /// Whether the room's `SummitGem` entities update before `Player.Update` in the
+    /// equal-depth entity list. `SummitGem` (`Depth = 0`) adds `SmashRoutine` from its
+    /// `PlayerCollider.OnPlayer`; if the gem's slot precedes the Player's, the
+    /// coroutine's first `MoveNext` (full stamina, `Celeste.Freeze(0.1f)`,
+    /// `Engine.TimeRate = 0.5f` + one raw-time increment) runs on the next frame
+    /// instead of later in the collision frame.
+    /// `tas_fidelity` seeds this from the room table that the trace pins.
+    pub summit_gems_before_player: bool,
     /// Per-`HeartGemDoor` runtime animation state in map order.
     #[serde(default)]
     pub heart_gem_doors: Vec<HeartGemDoorSnapshot>,
@@ -1806,8 +1796,7 @@ impl Default for PlayerSnapshot {
             player_before_bumpers: false,
             wind_after_player: false,
             heart_gems_before_player: false,
-            rumble_triggers: vec![],
-            crumble_walls: vec![],
+            summit_gems_before_player: false,
             heart_gem_doors: vec![],
             heart_gem_door_targets: vec![],
             strawberry_picked_mask: 0,
