@@ -5106,6 +5106,12 @@ fn advance_crush_and_dash_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
                             state.phase = 7;
                             park_entity(&mut map.entities[entity_pos]);
                         } else if flag {
+                            crush_block_trigger_falling_block(
+                                p,
+                                map,
+                                entity_pos,
+                                state.crush_dir,
+                            );
                             state.crush_dir = Vec2::default();
                             if chill_out {
                                 state.phase = 0;
@@ -5122,6 +5128,12 @@ fn advance_crush_and_dash_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
                         state.phase = 7;
                         park_entity(&mut map.entities[entity_pos]);
                     } else if flag {
+                        crush_block_trigger_falling_block(
+                            p,
+                            map,
+                            entity_pos,
+                            state.crush_dir,
+                        );
                         state.crush_dir = Vec2::default();
                         if chill_out {
                             state.phase = 0;
@@ -5529,6 +5541,33 @@ fn crush_block_travel_step(
         crush_block_move_h_check(p, map, entity_index, state, amount * dir.x)
     } else {
         crush_block_move_v_check(p, map, entity_index, state, amount * dir.y)
+    }
+}
+
+/// `CrushBlock.AttackSequence` (`CrushBlock.cs:493-497`): after the travel
+/// loop breaks on a collision, `CollideFirst<FallingBlock>(Position + crushDir)`
+/// sets `Triggered = true` on the first `FallingBlock` overlapped by the
+/// crusher's collider shifted one pixel along `crushDir`. The block then
+/// shakes for `0.2s` and falls, which is how `6-Reflection|1|a-06` drops the
+/// pillar the player lands on at the end of the room.
+fn crush_block_trigger_falling_block(
+    p: &mut PlayerSnapshot,
+    map: &Map,
+    entity_index: usize,
+    crush_dir: Vec2,
+) {
+    let bounds = map.entities[entity_index].bounds;
+    let probe = Rect::new(
+        bounds.x + crush_dir.x,
+        bounds.y + crush_dir.y,
+        bounds.width,
+        bounds.height,
+    );
+    for (block_index, falling_index) in falling_block_entity_indices(map).into_iter().enumerate() {
+        if map.entities[falling_index].bounds.intersects(probe) {
+            p.falling_blocks[block_index].triggered = true;
+            return;
+        }
     }
 }
 
