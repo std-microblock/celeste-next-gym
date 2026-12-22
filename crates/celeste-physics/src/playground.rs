@@ -347,5 +347,7 @@ pub fn mechanics_playground() -> Map {
         camera_triggers: vec![],
         camera_offset_triggers: vec![],
         rumble_triggers: vec![],
+        change_respawn_triggers: vec![],
+        respawn_target_triggers: vec![],
     }
 }

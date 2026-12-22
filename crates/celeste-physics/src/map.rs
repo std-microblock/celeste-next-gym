@@ -324,6 +324,10 @@ pub struct RoomRuntime {
     pub camera_offset: Vec2,
     #[serde(default)]
     pub camera_offset_triggers: Vec<CameraOffsetTrigger>,
+    #[serde(default)]
+    pub change_respawn_triggers: Vec<ChangeRespawnTrigger>,
+    #[serde(default)]
+    pub respawn_target_triggers: Vec<RespawnTargetTrigger>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Map {
@@ -415,6 +419,10 @@ pub struct Map {
     /// `RumbleTrigger`s of the room (`RumbleTrigger.cs:11-130`), in map order.
     #[serde(default)]
     pub rumble_triggers: Vec<RumbleTrigger>,
+    #[serde(default)]
+    pub change_respawn_triggers: Vec<ChangeRespawnTrigger>,
+    #[serde(default)]
+    pub respawn_target_triggers: Vec<RespawnTargetTrigger>,
 }
 
 /// One `RumbleTrigger`: its `Trigger.Collider` rectangle (`Hitbox(width, height)` at
@@ -463,6 +471,18 @@ pub struct CameraTrigger {
 pub struct CameraOffsetTrigger {
     pub rect: Rect,
     pub offset: Vec2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChangeRespawnTrigger {
+    pub rect: Rect,
+    pub target: Vec2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RespawnTargetTrigger {
+    pub rect: Rect,
+    pub target: Vec2,
 }
 
 /// `Trigger.PositionModes` (`Trigger.cs:11-20`) by the name `EntityData.Enum` matches.
@@ -517,6 +537,8 @@ impl Default for Map {
             camera_triggers: vec![],
             camera_offset_triggers: vec![],
             rumble_triggers: vec![],
+            change_respawn_triggers: vec![],
+            respawn_target_triggers: vec![],
         }
     }
 }
@@ -2849,6 +2871,50 @@ fn map_from_binary_inner(
 
     if let Some(triggers) = level.children.iter().find(|e| e.name == "triggers") {
         for trigger in &triggers.children {
+            let rect = Rect::new(
+                x + attr_f32(trigger, "x", 0.0),
+                y + attr_f32(trigger, "y", 0.0),
+                attr_f32(trigger, "width", 8.0),
+                attr_f32(trigger, "height", 8.0),
+            );
+            let node_target = trigger
+                .children
+                .iter()
+                .find(|node| node.name == "node")
+                .map(|node| {
+                    Vec2::new(
+                        x + attr_f32(node, "x", 0.0),
+                        y + attr_f32(node, "y", 0.0),
+                    )
+                });
+            if trigger.name == "changeRespawnTrigger" {
+                let raw = node_target.unwrap_or_else(|| {
+                    Vec2::new(
+                        rect.x + rect.width * 0.5,
+                        rect.y + rect.height * 0.5,
+                    )
+                });
+                let target = map
+                    .room_spawns
+                    .iter()
+                    .copied()
+                    .min_by(|left, right| {
+                        let dl = (left.x - raw.x).powi(2) + (left.y - raw.y).powi(2);
+                        let dr = (right.x - raw.x).powi(2) + (right.y - raw.y).powi(2);
+                        dl.partial_cmp(&dr).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .unwrap_or(raw);
+                map.change_respawn_triggers
+                    .push(ChangeRespawnTrigger { rect, target });
+                continue;
+            }
+            if trigger.name == "respawnTargetTrigger" {
+                if let Some(target) = node_target {
+                    map.respawn_target_triggers
+                        .push(RespawnTargetTrigger { rect, target });
+                }
+                continue;
+            }
             if trigger.name == "windAttackTrigger" {
                 // `WindAttackTrigger(EntityData data, Vector2 offset) : base(data, offset)`
                 // (`WindAttackTrigger.cs:9-12`) with `Trigger`'s
@@ -3067,6 +3133,8 @@ fn map_from_binary_inner(
                     load_seed: decoded.load_seed,
                     camera_offset: decoded.camera_offset,
                     camera_offset_triggers: decoded.camera_offset_triggers,
+                    change_respawn_triggers: decoded.change_respawn_triggers,
+                    respawn_target_triggers: decoded.respawn_target_triggers,
                 })
             })
             .collect::<Result<Vec<_>, MapError>>()?;

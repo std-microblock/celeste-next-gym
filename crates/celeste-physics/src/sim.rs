@@ -15395,6 +15395,7 @@ fn step(
     // `PlayerCollider` pass. `WindAttackTrigger` is a `Trigger`, which is polled
     // by that pass (not by `interact`'s room-entity loop).
     update_camera_triggers(p, map);
+    update_respawn_triggers(p, map);
     update_snowball_triggers(p, map);
     update_oshiro_triggers(p, map);
     update_rumble_triggers(p, map);
@@ -21223,6 +21224,52 @@ fn camera_position_lerp(center: Vec2, rect: Rect, mode: u8) -> f32 {
 /// `windAttackTrigger`s: `Trigger.Collider` is `Hitbox(data.Width, data.Height)` and is tested
 /// with the player's live collider (`CollideCheck(entity)`). `WindAttackTrigger.OnEnter`
 /// (`WindAttackTrigger.cs:13-21`) adds a `Snowball` when the scene has none, then `RemoveSelf()`.
+/// `Player.Update`'s `Trigger` pass for `ChangeRespawnTrigger`
+/// (`ChangeRespawnTrigger.cs:31-51`): on entry it snaps `Session.RespawnPoint`
+/// (`map.spawn` here) to `Target` when `SolidCheck()` holds. `Target` was
+/// already snapped to the closest room spawn at room load (`:25-29`).
+fn update_respawn_triggers(p: &mut PlayerSnapshot, map: &mut Map) {
+    if map.change_respawn_triggers.is_empty() {
+        return;
+    }
+    let player = current_player_rect(p, p.pos.x, p.pos.y);
+    let point_in = |r: Rect, point: Vec2| {
+        point.x >= r.x && point.x < r.right() && point.y >= r.y && point.y < r.bottom()
+    };
+    for index in 0..map.change_respawn_triggers.len() {
+        let trigger = map.change_respawn_triggers[index];
+        if !trigger.rect.intersects(player) {
+            continue;
+        }
+        let point = Vec2::new(trigger.target.x, trigger.target.y - 4.0);
+        let static_solid = map
+            .solids
+            .iter()
+            .any(|rect| point_in(*rect, point));
+        let mut solid = static_solid;
+        let mut floaty = false;
+        if !solid {
+            for entity in &map.entities {
+                if is_solid_entity(entity.kind)
+                    && solid_is_collidable(entity)
+                    && point_in(entity.bounds, point)
+                {
+                    solid = true;
+                    floaty = entity.kind == EntityKind::FloatySpaceBlock;
+                    break;
+                }
+            }
+        }
+        let solid_check = if solid { floaty } else { true };
+        if !solid_check {
+            continue;
+        }
+        if map.spawn != trigger.target {
+            map.spawn = trigger.target;
+        }
+    }
+}
+
 fn update_snowball_triggers(p: &mut PlayerSnapshot, map: &Map) {
     if p.snowball_triggered || map.wind_attack_triggers.is_empty() {
         return;
@@ -22094,6 +22141,8 @@ fn load_transition_room(
     map.load_seed = room.load_seed;
     map.camera_offset = room.camera_offset;
     map.camera_offset_triggers = room.camera_offset_triggers;
+    map.change_respawn_triggers = room.change_respawn_triggers;
+    map.respawn_target_triggers = room.respawn_target_triggers;
     p.camera_offset = room.camera_offset;
     p.camera_offset_triggers_inside.clear();
     *attachments = initialize_static_mover_attachments(map);
@@ -22329,11 +22378,18 @@ fn update_transition(p: &mut PlayerSnapshot, map: &mut Map) {
                 .iter()
                 .find(|room| room.bounds == next)
             {
+                let player_rect = current_player_rect(p, p.pos.x, p.pos.y);
+                let to = map
+                    .respawn_target_triggers
+                    .iter()
+                    .find(|trigger| trigger.rect.intersects(player_rect))
+                    .map(|trigger| trigger.target)
+                    .unwrap_or(p.pos);
                 if let Some(spawn) = room.spawns.iter().copied().min_by(|left, right| {
-                    let left_dx = left.x - p.pos.x;
-                    let left_dy = left.y - p.pos.y;
-                    let right_dx = right.x - p.pos.x;
-                    let right_dy = right.y - p.pos.y;
+                    let left_dx = left.x - to.x;
+                    let left_dy = left.y - to.y;
+                    let right_dx = right.x - to.x;
+                    let right_dy = right.y - to.y;
                     (left_dx * left_dx + left_dy * left_dy)
                         .partial_cmp(&(right_dx * right_dx + right_dy * right_dy))
                         .unwrap_or(std::cmp::Ordering::Equal)
@@ -27800,6 +27856,8 @@ mod tests {
                 load_seed: 0,
                 camera_offset: Vec2::default(),
                 camera_offset_triggers: vec![],
+                change_respawn_triggers: vec![],
+                respawn_target_triggers: vec![],
             }],
             ..Map::default()
         };
@@ -31488,6 +31546,8 @@ mod tests {
                     load_seed: 0,
                     camera_offset: Vec2::default(),
                     camera_offset_triggers: vec![],
+                change_respawn_triggers: vec![],
+                respawn_target_triggers: vec![],
                 },
                 crate::RoomRuntime {
                     bounds: upper,
@@ -31497,6 +31557,8 @@ mod tests {
                     load_seed: 0,
                     camera_offset: Vec2::default(),
                     camera_offset_triggers: vec![],
+                change_respawn_triggers: vec![],
+                respawn_target_triggers: vec![],
                 },
             ],
             ..Map::default()
@@ -31533,6 +31595,8 @@ mod tests {
                     load_seed: 0,
                     camera_offset: Vec2::default(),
                     camera_offset_triggers: vec![],
+                change_respawn_triggers: vec![],
+                respawn_target_triggers: vec![],
                 },
                 crate::RoomRuntime {
                     bounds: upper,
@@ -31553,6 +31617,8 @@ mod tests {
                     load_seed: 0,
                     camera_offset: Vec2::default(),
                     camera_offset_triggers: vec![],
+                change_respawn_triggers: vec![],
+                respawn_target_triggers: vec![],
                 },
             ],
             ..Map::default()
@@ -32228,6 +32294,8 @@ mod tests {
             load_seed: 0,
             camera_offset: Vec2::default(),
             camera_offset_triggers: vec![],
+                change_respawn_triggers: vec![],
+                respawn_target_triggers: vec![],
         }];
         let mut p = PlayerSnapshot {
             pos: Vec2::new(250.0, -172.0),
