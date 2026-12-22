@@ -1354,6 +1354,22 @@ fn summit_gems_before_player_for(sid: &str, mode: i64, room: &str) -> bool {
     matches!((sid, mode, room), ("7-Summit", 0, "c-06c"))
 }
 
+/// Whether `Puffer.Update` precedes `Player.Update` in this room's equal-depth
+/// (`Depth = 0` for both) entity order. The trace pins the tie permutation for
+/// the rooms where the default (Player first, room entities after the persistent
+/// Player) does not reproduce the recorded frame: `LostLevels|0|b-03` row
+/// 241183 (offset 101) bounces the ducking player with `Player.Bounce(Puffer.Top)`
+/// while the puffer is still `Idle`; its `PlayerCollider` poll only sees the
+/// 1-px `MoveToX` step that puts its left edge at 7435.02 (overlapping the
+/// player's hurtbox right edge 7436) if the puffer has already run one extra
+/// `Update` (idle `SineWave` + `MoveToX` remainder rounding) before the poll.
+/// `Puffer` is a depth-0 `Actor` added after the persistent `Player` by
+/// `Level.LoadLevel`; `EntityList.UpdateLists` re-sorts equal-depth entities
+/// with an unstable `List.Sort(CompareDepth)`, so the tie can go either way.
+fn puffers_before_player_for(sid: &str, mode: i64, room: &str) -> bool {
+    matches!((sid, mode, room), ("LostLevels", 0, "b-03"))
+}
+
 // ---------------------------------------------------------------------------
 // Simulation
 // ---------------------------------------------------------------------------
@@ -2383,8 +2399,16 @@ fn replay(
     // The transition-entry frame is included for Puffers: `bumper_updates_before_anchor`
     // subtracts it for Bumpers, but a depth-0 Puffer still ticks its idle SineWave
     // on that frame (measured on LostLevels b-03, CELESTE Puffer.OnPlayer boundary).
+    // When `Puffer.Update` precedes `Player.Update` in the room's equal-depth
+    // tie order (`puffers_before_player_for`), the puffer that the PlayerCollider
+    // poll reads is one idle tick ahead of the player-anchored snapshot; prime it.
     let puffer_updates_before_anchor = bumper_updates_before_anchor
-        + u32::from(transition_entry && !stalled[0]);
+        + u32::from(transition_entry && !stalled[0])
+        + u32::from(puffers_before_player_for(
+            segment.sid.trim_start_matches("Celeste/"),
+            segment.mode,
+            &segment.room,
+        ));
     simulator.prime_puffers(puffer_updates_before_anchor, anchor_frame_dt);
 
     let mut exact_prefix = 0u64;

@@ -693,6 +693,12 @@ pub struct SpinnerSnapshot {
     pub offset: f32,
     pub visible: bool,
     pub collidable: bool,
+    /// `CrystalStaticSpinner.Destroy` (`CrystalStaticSpinner.cs:416-440`)
+    /// calls `RemoveSelf()`, which queues the entity for removal from the
+    /// scene/tracker on the next `EntityList.UpdateLists`. A removed spinner
+    /// no longer ticks `Update` and no longer registers a `PlayerCollider` or
+    /// a `CollideFirst<CrystalStaticSpinner>` hit.
+    pub destroyed: bool,
 }
 
 /// Per-entity `Celeste.CrushBlock` attack state. `CrushBlock` is a `Solid`

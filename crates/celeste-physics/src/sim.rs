@@ -4033,6 +4033,7 @@ fn initialize_spinners(p: &mut PlayerSnapshot, map: &mut Map) {
                     .unwrap_or_else(|| ((spinner_index as f32 + 1.0) * 0.618_034).fract()),
                 visible: false,
                 collidable: true,
+                destroyed: false,
             });
         }
         sync_spinner_entity(&mut map.entities[entity_index], &p.spinners[spinner_index]);
@@ -14115,6 +14116,12 @@ fn advance_spinners(
         .collect();
     for (spinner_index, entity_index) in spinner_indices.into_iter().enumerate() {
         let mut state = p.spinners[spinner_index].clone();
+        // `Destroy` queued `RemoveSelf()`; after the next `UpdateLists` the
+        // spinner is gone from the scene/tracker and its `Update` never runs
+        // again (`CrystalStaticSpinner.cs:416-440`, `EntityList.UpdateLists`).
+        if state.destroyed {
+            continue;
+        }
         // A spinner constructed with `attachToSolid` carries a `StaticMover`
         // whose `SolidChecker = IsRiding` (`CollideCheck(solid)`,
         // `CrystalStaticSpinner.cs:388-391`). `Solid.Awake` claims it and every
@@ -18020,6 +18027,53 @@ fn summit_launch_update(p: &mut PlayerSnapshot, map: &mut Map) {
     p.facing = true;
     move_towards_x(p, map, p.summit_launch_target_x, 20.0 * p.frame_delta_time);
     p.speed = Vec2::new(0.0, -DASH_SPEED);
+    // `Player.SummitLaunchUpdate` (`Player.cs:5072-5079`): destroy the first
+    // `CrystalStaticSpinner` colliding with the 8x12 probe 40 px above the
+    // player, then `Celeste.Freeze(0.01f)`. The probe uses the integer
+    // `Rectangle((int)(X - 4f), (int)(Y - 40f), 8, 12)` and the tracker's
+    // `Collidable && CollideRect` test; a destroyed spinner is removed from
+    // the tracker on the next frame's `UpdateLists`.
+    let probe = Rect::new(
+        (p.pos.x - 4.0) as i32 as f32,
+        (p.pos.y - 40.0) as i32 as f32,
+        8.0,
+        12.0,
+    );
+    let spinner_indices: Vec<usize> = map
+        .entities
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entity)| {
+            (entity.kind == EntityKind::CrystalStaticSpinner).then_some(index)
+        })
+        .collect();
+    let hit = p
+        .spinners
+        .iter()
+        .position(|state| {
+            if state.destroyed || !state.collidable {
+                return false;
+            }
+            let center = state.position;
+            circle_rect_intersects(center, 6.0, probe)
+                || Rect::new(center.x - 8.0, center.y - 3.0, 16.0, 4.0).intersects(probe)
+        });
+    if let Some(spinner_index) = hit
+        && spinner_index < spinner_indices.len()
+    {
+        p.spinners[spinner_index].destroyed = true;
+        p.spinners[spinner_index].visible = false;
+        p.spinners[spinner_index].collidable = false;
+        sync_spinner_entity(
+            &mut map.entities[spinner_indices[spinner_index]],
+            &p.spinners[spinner_index],
+        );
+        // `Celeste.Freeze` (`Celeste.cs:152-162`): raise only when the timer is
+        // below `time`.
+        if p.freeze_timer < 0.01 {
+            p.freeze_timer = 0.01;
+        }
+    }
 }
 
 fn dummy_update(p: &mut PlayerSnapshot, input: InputState, map: &Map) {
@@ -32700,6 +32754,7 @@ mod tests {
                 offset: 0.0,
                 visible: true,
                 collidable: false,
+                destroyed: false,
             }],
             ..PlayerSnapshot::default()
         };
@@ -32719,6 +32774,7 @@ mod tests {
                 offset: 0.0,
                 visible: true,
                 collidable: true,
+                destroyed: false,
             }],
             ..PlayerSnapshot::default()
         };
