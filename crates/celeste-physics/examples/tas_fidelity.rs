@@ -2344,8 +2344,16 @@ fn replay(
     if oshiro_exists_at_anchor {
         simulator.prime_oshiros(bumper_updates_before_anchor, anchor_frame_dt);
     }
-    // Puffer updates are deliberately NOT primed: the trace anchor already
-    // reflects Puffer.Update, and replaying them is not needed for any segment.
+    // `Puffer.Update` advances the constructor-randomized idle `SineWave`
+    // (and its integer `MoveToX`/`MoveToY` rounding) on the same live frames
+    // as the Bumper; replay them so the puffer is at the anchor frame's
+    // live position (LostLevels b-03, CELESTE Puffer.OnPlayer boundary).
+    // The transition-entry frame is included for Puffers: `bumper_updates_before_anchor`
+    // subtracts it for Bumpers, but a depth-0 Puffer still ticks its idle SineWave
+    // on that frame (measured on LostLevels b-03, CELESTE Puffer.OnPlayer boundary).
+    let puffer_updates_before_anchor = bumper_updates_before_anchor
+        + u32::from(transition_entry && !stalled[0]);
+    simulator.prime_puffers(puffer_updates_before_anchor, anchor_frame_dt);
 
     let mut exact_prefix = 0u64;
     let mut replayed = 0u64;
@@ -2463,6 +2471,14 @@ fn replay(
         // before the transition coroutine or `Simulator::step` uses it.
         if let Some(rate) = segment.frames[index - 1].time_rate {
             simulator.set_engine_time_rate(rate as f32);
+        }
+        if let Some(depth) = segment.frames[index - 1]
+            .fields
+            .as_ref()
+            .and_then(|fields| fields.get("depth"))
+            .and_then(Value::as_i64)
+        {
+            simulator.set_player_depth(depth as i32);
         }
         let delta = frame.raw_dt.unwrap_or(frame.dt);
         if trace_transition {

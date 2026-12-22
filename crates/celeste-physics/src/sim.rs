@@ -886,6 +886,40 @@ impl Simulator {
         self.snapshot.frame_delta_time = saved_delta;
     }
 
+    /// `Puffer.Update` (idle `SineWave`, `MoveToX`/`MoveToY` integer
+    /// stepping) runs on every live frame between the room build and the
+    /// anchor row. Its randomized idle phase is constructed from the room's
+    /// LoadSeed, but `PufferSnapshot::center` starts at the constructor
+    /// position; replay those updates on a far dummy player so the idle
+    /// bob/rounding reaches the anchor frame's live position.
+    pub fn prime_puffers(&mut self, updates: u32, delta: f32) {
+        if updates == 0 || delta <= 0.0 || self.snapshot.puffers.is_empty() {
+            return;
+        }
+        let saved_delta = self.snapshot.frame_delta_time;
+        let mut far = PlayerSnapshot::default();
+        far.pos = Vec2::new(-1_000_000.0, -1_000_000.0);
+        far.frame_delta_time = delta;
+        far.puffers = self.snapshot.puffers.clone();
+        for _ in 0..updates {
+            advance_puffers(
+                &mut far,
+                &mut self.runtime_map,
+                InputState::default(),
+                &mut self.room.touch_switches,
+            );
+        }
+        self.snapshot.frame_delta_time = saved_delta;
+        self.snapshot.puffers = far.puffers;
+    }
+
+    /// Adopt `Monocle.Entity.Depth` of the trace's Player (`p.depth`); read
+    /// only for entity-order decisions such as Refill vs Player (`-2000000`
+    /// during the `CassetteFlyCoroutine` tail).
+    pub fn set_player_depth(&mut self, depth: i32) {
+        self.snapshot.player_depth = depth;
+    }
+
     /// `AngryOshiro.Added` (`AngryOshiro.cs:163-184`) removes a map
     /// `friendlyGhost` when `oshiroEnding` is set, or when `oshiro_resort_roof`
     /// is not set and the room is `roof00` (the first-visit rooftop cutscene
@@ -14578,6 +14612,15 @@ fn step(
         p.freeze_timer = (p.freeze_timer - DT).max(0.0);
         return Ok(());
     }
+    // `Refill.Update` (depth -100) runs before a Player at depth < -100 on
+    // this live frame; its RefillRoutine's first MoveNext is the
+    // `Celeste.Freeze(0.05f)` line, and the rest of the frame still runs.
+    if p.pending_refill_freeze {
+        p.pending_refill_freeze = false;
+        if p.freeze_timer < REFILL_FREEZE_TIME {
+            p.freeze_timer = REFILL_FREEZE_TIME;
+        }
+    }
     // `Scene.BeforeUpdate` -> `EntityList.UpdateLists`: an `AngryOshiro` that
     // an `oshiroTrigger` added through `Scene.Add` last frame runs its `Added`
     // now (`AngryOshiro.cs:171-179`: state Waiting=4, `base.Y = TargetY`), and
@@ -20474,8 +20517,16 @@ fn interact(
                     p.stamina = 110.0;
                     state.collidable = false;
                     state.respawn_timer = REFILL_RESPAWN_TIME;
-                    // RefillRoutine begins with Celeste.Freeze(0.05f).
-                    p.freeze_timer = REFILL_FREEZE_TIME;
+                    // RefillRoutine begins with Celeste.Freeze(0.05f). A Refill
+                    // is depth -100: when the Player is deeper (CassetteFly
+                    // leaves Depth = -2000000) the Refill updates first, so
+                    // its freshly added coroutine's first MoveNext runs next
+                    // frame instead of this one.
+                    if p.player_depth < -100 {
+                        p.pending_refill_freeze = true;
+                    } else {
+                        p.freeze_timer = REFILL_FREEZE_TIME;
+                    }
                     if state.one_use {
                         state.removed = true;
                     }

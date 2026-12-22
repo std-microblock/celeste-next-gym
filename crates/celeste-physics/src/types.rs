@@ -1324,6 +1324,15 @@ pub struct PlayerSnapshot {
     /// becomes live on the next frame's `EntityList.UpdateLists`.
     #[serde(default)]
     pub oshiro_spawn_queue: Vec<u8>,
+    /// Live `Player.Depth` from the trace. `CassetteFlyCoroutine` leaves it at
+    /// -2000000 for its tail, which puts the Refill (depth -100) ahead of the
+    /// Player in the entity update order (`RefillRoutine` freezes next frame).
+    #[serde(default)]
+    pub player_depth: i32,
+    /// `RefillRoutine`'s `Celeste.Freeze(0.05f)` when the Refill updates
+    /// before the Player; applied on the next live frame before `Player.Update`.
+    #[serde(default)]
+    pub pending_refill_freeze: bool,
     /// Map-order TheoCrystal index currently held by Player.
     pub holding_theo: Option<u16>,
     /// Map-order Glider index currently held by Player.
@@ -1727,6 +1736,8 @@ impl Default for PlayerSnapshot {
             oshiros: vec![],
             oshiro_triggers_fired: vec![],
             oshiro_spawn_queue: vec![],
+            player_depth: 0,
+            pending_refill_freeze: false,
             holding_theo: None,
             holding_glider: None,
             min_hold_timer: 0.0,
