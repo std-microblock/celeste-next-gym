@@ -225,6 +225,12 @@ pub struct TheoCrystalSnapshot {
     /// `TheoCrystal.prevLiftSpeed` (`TheoCrystal.cs:31,127-149`): remembers a
     /// nonzero lift for the frame after the moving solid stops lifting.
     pub prev_lift_speed: Vec2,
+    /// Set by `Holdable.Release` (via `Player.Throw`/`Drop`): while held the
+    /// crystal's Depth is `player.Depth - 1`, so its own Update already ran
+    /// before `Player.Update` this frame; the release restores `idleDepth`
+    /// but the entity list re-sorts only at the next `BeforeUpdate`, so the
+    /// crystal does not run its free motion until the following frame.
+    pub just_released: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
