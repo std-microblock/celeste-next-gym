@@ -5360,3 +5360,44 @@ Reflection 04 out-of-room Filler cells, Reflection boss-* x6 FinalBossMovingBloc
 swatted by Seeker HoldableCollider, LL i-04 cassette active-phase, Core 0|c-00 1px wall-jump retain,
 Intro 0|3 Bridge, Summit c-04 113084 0.011 speed drift, c-06c after fix, 3X|02 refill freeze (done), h-09/h-10
 spinner collidable-timing one frame early.
+
+## Round 9 FINAL (master code `d80ce2d`)
+
+Round-9 commits cherry-picked on master (from b82028c): 60da9b8 = dash8 `6266a51` integrated (TheoCrystal depth
+split free +100 pre-Player / held -1 post-Player, Solid MoveHExact/MoveVExact actor push/carry, grounded
+prevLiftSpeed hop, OnCollideV SwapBlock/DashSwitch no-bounce; SummitGem before-player deferral flag
+`summit_gems_before_player` for 7-Summit|0|c-06c; RumbleTrigger/CrumbleWallOnRumble replaced wholesale by
+dash8's version: RumbleTriggerDef, EntityKind::CrumbleWallOnRumble, trace-pinned j-08 first wall, j-03/j-05/j-06
+stay ok, j-00b/j-04/j-08 ok); 4980f36 FloatySpaceBlock OnDash delegate hits whole group + floaty blocks in solid
+collision env (LL e-00z, c-00|456415 ok); 4ddec39 Theo hitbox grid truncation on MoveH/MoveV + Drop() when
+ducking while holding (MT|0 e-10 x2 ok); 769f2e4 CrushBlock.AttackSequence triggers FallingBlock it stops
+against (Reflection 1|a-06 x2 +124 exact frames); bd7361d held Theo release-frame skip (REVERTED in d80ce2d:
+regressed MT|0 e-03 x2 + e-07|82485 after the dash8 depth split); c741712 Puffer pre-player tie order for
+LostLevels b-03 (room-scoped puffers_before_player_for) + Player.SummitLaunchUpdate spinner probe destroy
+(SpinnerSnapshot.destroyed; LL h-10 ok 1055, continues into i-00); d80ce2d revert of bd7361d.
+
+Gate history (vs r8c-202.json 1353): r9a on 60da9b8 = ok 1357 (+4), improved 8, regressed 3 (all mismatch->
+mismatch exact -1: e-06 81916 267->266, MT|1 d-00 x2 99->98; sole status regression 0) / 100pct 835 (+3) reg 2;
+r9b on 769f2e4 = ok 1361 (+8), improved 18, regressed 3 (same three exact-1) / 100pct 837 (+5) reg 2; r9c on
+c741712 (with bd7361d) = ok 1360, regressed 2 STATUS (e-03 x2) + e-07|82485 loss; **r9d on d80ce2d = 202 v8
+ok 1353 -> 1363 (+10), mismatch 104 (52 StAttract + 52 actionable), unsupported 0, no_live_window 1, improved
+20 / identical 1445 / regressed 3 (all mismatch->mismatch exact -1: e-06 81916 267/266->266/265, MT|1 d-00 x2
+99/98->98/97; zero ok->mismatch), frames +3099 exact +3109; 100pct ok 832 -> 839 (+7), mismatch 79, improved
+13 / identical 903 / regressed 2 (same e-06/d-00 exact-1 on 100pct), frames +1081 exact +1088; 1a 20/20 ok;
+`cargo test -p celeste-physics --release --lib` 385 passed.**
+Newly ok on 202: MT|0 e-07|82485, e-07|317367, e-10|82802, e-10|317685; Summit|0 c-06c|114064; LL|0 b-03|241041,
+h-10|257257, j-08|265315, e-00z|244649, c-00|456415.
+Reports `r9a-*` .. `r9d-202.json` / `r9d-100pct.json` / `r9d-1a.json` / `segdiff-r9d-*.json`.
+Remaining actionable classes (r9d, 52): pos+speed|StNormal 18, speed|StNormal 9, pos|StNormal 7, pos|StDash 7,
+pos+speed+state|StNormal 3, pos+speed|StDash 2, on_ground+pos+speed|StNormal 2, speed|StDash 1,
+pos+speed+state|StRedDash 1, pos+speed+stamina+state|StDash 1, pos+speed+state|StDash 1.
+Leads: StPickup cluster (MT e-10 done; e-05/e-07 next at closed TouchSwitches gate; MT|1 d-03 x2, LL j-09/j-10/c-alt-00);
+MT|1 d-00 x2 restored from ok to mismatch 98 by the dash8 depth split (held-Theo release frame; bd7361d tried to
+fix it + e-06 but regressed e-03 x2 / e-07|82485 -> reverted; the proper fix likely needs both the held release
+frame skip and a correction of e-03/e-07 Theo trajectory); MT|0 e-06 (exact-1 earlier, mismatch 266);
+Reflection 1|a-06 x2 residual 1px CrushBlock push at 290; RumbleTrigger.Awake random crumble sort order
+(LL j-01/j-02/j-14); Floaty lift float residuals (LL c-00|456885, i-00 speed, g-02, d-00); MT d-20 x2 (TempleGate
+TouchSwitches timing); Summit c-04 113084 tiny drift; LL i-04 cassette active-phase; Core 0|02 / 1|01 HeartGemDoor
+1px rider; MT b-09 x2 ground probe; LL j-16 LightningBreakerBox 1px; j-19 glider pickup; Intro 0|3 Bridge;
+Reflection 04 out-of-room Filler cells; Reflection boss-* x6 FinalBossMovingBlock; i-03 cassette context; c-00
+later StDash/StNormal divergence at row 457554; h-09/h-10 spinner timing (h-10 ok now).
