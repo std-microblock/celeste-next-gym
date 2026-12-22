@@ -412,6 +412,22 @@ pub struct Map {
     /// `CameraOffsetTrigger`s of the room (`CameraOffsetTrigger.cs:5-21`), in map order.
     #[serde(default)]
     pub camera_offset_triggers: Vec<CameraOffsetTrigger>,
+    /// `RumbleTrigger`s of the room (`RumbleTrigger.cs:11-130`), in map order.
+    #[serde(default)]
+    pub rumble_triggers: Vec<RumbleTrigger>,
+}
+
+/// One `RumbleTrigger`: its `Trigger.Collider` rectangle (`Hitbox(width, height)` at
+/// `data.Position + offset`), its two `NodesOffset(offset)` endpoints defining the
+/// x range of `CrumbleWallOnRumble` entities it owns, and the flags from its data.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RumbleTrigger {
+    pub rect: Rect,
+    pub manual_trigger: bool,
+    pub persistent: bool,
+    pub left: f32,
+    pub right: f32,
+    pub id: i32,
 }
 
 /// One camera-positioning trigger: `CameraTargetTrigger` (`CameraTargetTrigger.cs`) or
@@ -500,6 +516,7 @@ impl Default for Map {
             camera_offset: Vec2::default(),
             camera_triggers: vec![],
             camera_offset_triggers: vec![],
+            rumble_triggers: vec![],
         }
     }
 }
@@ -2927,6 +2944,38 @@ fn map_from_binary_inner(
                     position_mode_y: mode_y,
                     x_only: attr_bool(trigger, "xOnly", false),
                     y_only: attr_bool(trigger, "yOnly", false),
+                });
+                continue;
+            }
+            if trigger.name == "rumbleTrigger" {
+                // `RumbleTrigger(EntityData data, Vector2 offset, EntityID id)`
+                // (`RumbleTrigger.cs:33-45`): `Trigger(data, offset)` gives the
+                // `Hitbox(data.Width, data.Height)` at `data.Position + offset`;
+                // `data.NodesOffset(offset)` supplies the two x endpoints of the
+                // owned `CrumbleWallOnRumble` range.
+                let nodes: Vec<f32> = trigger
+                    .children
+                    .iter()
+                    .filter(|child| child.name == "node")
+                    .map(|node| x + attr_f32(node, "x", 0.0))
+                    .collect();
+                let (left, right) = if nodes.len() >= 2 {
+                    (nodes[0].min(nodes[1]), nodes[0].max(nodes[1]))
+                } else {
+                    (0.0, 0.0)
+                };
+                map.rumble_triggers.push(RumbleTrigger {
+                    rect: Rect::new(
+                        x + attr_f32(trigger, "x", 0.0),
+                        y + attr_f32(trigger, "y", 0.0),
+                        attr_f32(trigger, "width", 8.0),
+                        attr_f32(trigger, "height", 8.0),
+                    ),
+                    manual_trigger: attr_bool(trigger, "manualTrigger", false),
+                    persistent: attr_bool(trigger, "persistent", false),
+                    left,
+                    right,
+                    id: attr_f32(trigger, "id", -1.0) as i32,
                 });
                 continue;
             }

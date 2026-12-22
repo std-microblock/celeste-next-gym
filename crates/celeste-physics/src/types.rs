@@ -226,6 +226,27 @@ pub struct HeartGemSnapshot {
     pub collected: bool,
 }
 
+/// Per-entity `RumbleTrigger` runtime coroutine (`RumbleTrigger.cs:33-130`), in map
+/// order. `phase` 0 = `RumbleRoutine`'s initial `yield return delay`, 1 = breaking
+/// its `crumbles` list one entry per `yield return 0.05f`, 2 = finished.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RumbleTriggerSnapshot {
+    /// `Trigger.Triggered` / `PlayerIsInside`.
+    pub inside: bool,
+    /// `Invoke` ran (`started`); the coroutine keeps ticking until `phase == 2`.
+    pub started: bool,
+    pub phase: u8,
+    /// `Coroutine.waitTimer` in seconds.
+    pub wait_timer: f32,
+    /// `RumbleRoutine(float delay)` argument.
+    pub delay: f32,
+    /// Index of the next `CrumbleWallOnRumble` to `Break()`.
+    pub crumble_cursor: usize,
+    /// Map entity indices of the walls in `crumbles` (in break order).
+    pub crumbles: Vec<usize>,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CoreMode {
@@ -1397,6 +1418,13 @@ pub struct PlayerSnapshot {
     /// on the next live frame, shifting `Celeste.Freeze(0.2f)` by one frame.
     /// `tas_fidelity` seeds this from the room table that the trace pins.
     pub heart_gems_before_player: bool,
+    /// Per-`RumbleTrigger` runtime coroutine state in map order.
+    #[serde(default)]
+    pub rumble_triggers: Vec<RumbleTriggerSnapshot>,
+    /// Per-`CrumbleWallOnRumble` entity alive flag in map order (`Break`/`Awake`
+    /// remove it from the scene). Parked entities are no longer collidable.
+    #[serde(default)]
+    pub crumble_walls: Vec<bool>,
     /// Bitset of ordinary strawberries already attached to the player's
     /// follower train. The bit index is the map entity index.
     pub strawberry_picked_mask: u64,
@@ -1731,6 +1759,8 @@ impl Default for PlayerSnapshot {
             player_before_bumpers: false,
             wind_after_player: false,
             heart_gems_before_player: false,
+            rumble_triggers: vec![],
+            crumble_walls: vec![],
             strawberry_picked_mask: 0,
             carried_strawberries: 0,
             strawberry_follow_delay_timer: 0.0,

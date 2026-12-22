@@ -181,6 +181,7 @@ pub fn encode_map_fixture(fixture: &CelesteMapFixture) -> Result<Vec<u8>, MapFix
                 camera_offset: Vec2::default(),
                 camera_triggers: vec![],
                 camera_offset_triggers: vec![],
+                rumble_triggers: vec![],
             };
             (room.name.clone(), map)
         })

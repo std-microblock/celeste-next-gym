@@ -28,6 +28,7 @@ pub use binary_packer::{
 };
 pub use map::{
     CameraTrigger, CelesteRoomAudit, Entity, EntityKind, Map, MapEncodeError, Rect, RoomRuntime,
+    RumbleTrigger,
     audit_celeste_map, celeste_map_rooms, decode_map, decode_map_room, decode_map_room_local,
     decode_map_room_mode,
     encode_celeste_map, encode_map,
@@ -52,4 +53,4 @@ pub use types::{
     PlayerSeekerSnapshot, RefillSnapshot, RisingLavaSnapshot, SandwichLavaSnapshot, SeekerSnapshot, SpinnerSnapshot,
     TempleGateSnapshot, TheoCrystalSnapshot, Vec2, ZipMoverSnapshot,
 
-    FireBallSnapshot, PufferSnapshot, SnowballState,};
+    FireBallSnapshot, PufferSnapshot, RumbleTriggerSnapshot, SnowballState,};

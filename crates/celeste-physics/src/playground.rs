@@ -346,5 +346,6 @@ pub fn mechanics_playground() -> Map {
         camera_offset: Vec2::default(),
         camera_triggers: vec![],
         camera_offset_triggers: vec![],
+        rumble_triggers: vec![],
     }
 }

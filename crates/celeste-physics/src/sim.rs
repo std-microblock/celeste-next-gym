@@ -336,6 +336,7 @@ impl Simulator {
         initialize_bumpers(&mut snapshot, &mut runtime_map);
         initialize_refills(&mut snapshot, &mut runtime_map);
         initialize_falling_blocks(&mut snapshot, &mut runtime_map);
+        initialize_rumble_triggers(&mut snapshot, &mut runtime_map);
         initialize_exit_blocks(&mut snapshot, &mut runtime_map);
         initialize_invisible_barriers(&mut snapshot, &mut runtime_map);
         initialize_killboxes(&mut snapshot, &mut runtime_map);
@@ -4210,6 +4211,115 @@ fn initialize_falling_blocks(p: &mut PlayerSnapshot, map: &mut Map) {
             );
         } else {
             park_entity(entity);
+        }
+    }
+}
+
+/// `CrumbleWallOnRumble.Awake` (`CrumbleWallOnRumble.cs:44-63`) removes any wall the
+/// player already overlaps when the scene wakes; the rest start collidable. Then each
+/// `RumbleTrigger.Awake` (`RumbleTrigger.cs:48-83`) collects the walls whose `X` lies in
+/// its node-defined `[left, right]` span. `Break()` (`:65-90`) clears `Collidable` and
+/// removes the wall from the scene.
+fn initialize_rumble_triggers(p: &mut PlayerSnapshot, map: &mut Map) {
+    let wall_indices: Vec<usize> = map
+        .entities
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entity)| {
+            (entity.kind == EntityKind::StaticSolid && entity.name == "crumbleWallOnRumble")
+                .then_some(index)
+        })
+        .collect();
+    p.crumble_walls.clear();
+    p.crumble_walls.resize(wall_indices.len(), true);
+    let player = current_player_rect(p, p.pos.x, p.pos.y);
+    for (wall_index, &entity_index) in wall_indices.iter().enumerate() {
+        if map.entities[entity_index].bounds.intersects(player) {
+            p.crumble_walls[wall_index] = false;
+            park_entity(&mut map.entities[entity_index]);
+        }
+    }
+    p.rumble_triggers.clear();
+    for trigger in &map.rumble_triggers {
+        let crumbles: Vec<usize> = wall_indices
+            .iter()
+            .copied()
+            .filter(|&entity_index| {
+                let wall_x = map.entities[entity_index].bounds.x;
+                wall_x >= trigger.left && wall_x <= trigger.right
+            })
+            .collect();
+        p.rumble_triggers.push(crate::RumbleTriggerSnapshot {
+            crumbles,
+            ..crate::RumbleTriggerSnapshot::default()
+        });
+    }
+}
+
+/// `Player.Update`'s trigger pass (`Player.cs:1863-1882`) enters a `RumbleTrigger`
+/// (`RumbleTrigger.OnEnter`, `RumbleTrigger.cs:85-92`) which, for the automatic
+/// (`manualTrigger == false`) triggers, starts `RumbleRoutine(delay = 0)`. The
+/// trigger's own `Update` advances the coroutine (`Monocle/Coroutine.cs:33-80`):
+/// the first `yield return delay` (0f) consumes one tick; every following resume
+/// calls `crumble.Break()` and sets a 0.05 s wait, which is decremented at the start
+/// of subsequent ticks before the next resume.
+fn update_rumble_triggers(p: &mut PlayerSnapshot, map: &mut Map) {
+    if map.rumble_triggers.is_empty() || p.rumble_triggers.len() != map.rumble_triggers.len() {
+        return;
+    }
+    let player = current_player_rect(p, p.pos.x, p.pos.y);
+    let dt = p.frame_delta_time;
+    for index in 0..map.rumble_triggers.len() {
+        let trigger = &map.rumble_triggers[index];
+        let overlaps = trigger.rect.intersects(player);
+        let manual = trigger.manual_trigger;
+        let state = &mut p.rumble_triggers[index];
+        if overlaps {
+            if !state.inside {
+                state.inside = true;
+                if !manual && !state.started {
+                    state.started = true;
+                    state.phase = 0;
+                    state.wait_timer = 0.0;
+                    state.delay = 0.0;
+                    state.crumble_cursor = 0;
+                }
+            }
+        } else if state.inside {
+            state.inside = false;
+        }
+        if !state.started {
+            continue;
+        }
+        if state.wait_timer > 0.0 {
+            state.wait_timer -= dt;
+            continue;
+        }
+        match state.phase {
+            0 => {
+                state.phase = 1;
+                state.wait_timer = state.delay;
+            }
+            1 => {
+                if state.crumble_cursor < state.crumbles.len() {
+                    let wall_entity = state.crumbles[state.crumble_cursor];
+                    state.crumble_cursor += 1;
+                    if let Some(entity) = map.entities.get_mut(wall_entity) {
+                        if entity.kind == EntityKind::StaticSolid
+                            && entity.name == "crumbleWallOnRumble"
+                        {
+                            park_entity(entity);
+                        }
+                    }
+                    state.wait_timer = 0.05;
+                } else {
+                    state.started = false;
+                    state.phase = 2;
+                }
+            }
+            _ => {
+                state.started = false;
+            }
         }
     }
 }
@@ -15004,6 +15114,7 @@ fn step(
     update_camera_triggers(p, map);
     update_snowball_triggers(p, map);
     update_oshiro_triggers(p, map);
+    update_rumble_triggers(p, map);
     update_camera(p, map);
     advance_space_controller(p);
     // Bumper.Update advances its SineWave and anchor tween and then publishes
