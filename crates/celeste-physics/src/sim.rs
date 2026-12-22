@@ -8212,10 +8212,19 @@ fn seeker_on_attack_player(p: &mut PlayerSnapshot, seeker_index: usize) {
     }
     // Stunned: `player.PointBounce(base.Center); Speed = (base.Center -
     // player.Center).SafeNormalize(100f);`
-    point_bounce(p, position);
+    // `OnAttackPlayer` (`Seeker.cs:367-380`) installs `bounceHitbox` = Hitbox(16, 6,
+    // -8, -8) before reading `base.Center`; in stunned state 4 `Seeker.Update`'s
+    // bounce-hitbox resize (`Seeker.cs:485-502`) takes the `else` branch, leaving
+    // Hitbox(12, 6, -6, -8) whose centre is Position + (0, -5), not the raw entity
+    // Position.
+    let attack_center = Vec2::new(position.x, position.y - 5.0);
+    point_bounce(p, attack_center);
     let player_center = seeker_player_hurt_center(p);
     p.seekers[seeker_index].speed = seeker_safe_normalize_len(
-        Vec2::new(position.x - player_center.x, position.y - player_center.y),
+        Vec2::new(
+            attack_center.x - player_center.x,
+            attack_center.y - player_center.y,
+        ),
         100.0,
     );
 }
@@ -14105,7 +14114,6 @@ fn advance_post_player_entities(
     advance_lightning_boxes(p, map);
     advance_falling_blocks(p, map, attachments);
     advance_exit_blocks(p, map);
-    advance_theo_crystals(p, map);
     if !p.heart_gems_before_player {
         advance_heart_gems(p);
     }
@@ -14532,6 +14540,12 @@ fn step(
     // Killbox has no TransitionUpdate tag. On ordinary frames its room-entity
     // Update runs before Player.Update and applies the source 32 px hysteresis
     // thresholds before its PlayerCollider can fire later in the frame.
+    // `TheoCrystal` is an `Actor` with `Depth = 100` (`TheoCrystal.cs:55`), so
+    // `EntityList.CompareDepth` (descending `actualDepth`) runs its own `Update`
+    // before `Player.Update` (depth 0). On the frame `Player.Throw` releases it
+    // the crystal has already updated while still held, so its first
+    // `MoveH`/`MoveV` is the following frame.
+    advance_theo_crystals(p, map);
     advance_killboxes(p, map);
     advance_badeline_boost_relocation(p);
     // `WindController` is a depth-0 entity like the Player and the Bumpers.
@@ -32949,21 +32963,24 @@ mod tests {
         assert!(!p.dead);
         assert_eq!(p.dashes, 1);
         assert_eq!(p.stamina, 110.0);
-        // Vendored `Player.PointBounce` (`Player.cs:3063-3069`): normalise
-        // Center - from, clamp `vector.Y` into (-0.2, 0.4] to -0.2, multiply
-        // by 220, then apply the 1.5 horizontal multiplier (all before the
-        // 100-pixel horizontal minimum).
+        // `Seeker.OnAttackPlayer` (`Seeker.cs:374-378`) swaps in `bounceHitbox`
+        // before reading `base.Center`; in stunned state 4 `Seeker.Update`'s
+        // hitbox resize leaves `Hitbox(12, 6, -6, -8)` (`:491-500`), whose centre
+        // is Position + (0, -5) = (100, 95). Vendored `Player.PointBounce`
+        // (`Player.cs:3063-3069`): normalise Center - from; here that vector is
+        // (-8, 4)/sqrt(80), whose Y is above 0.4 so the -0.2 clamp does not fire.
+        // Multiply by 220, then apply the 1.5 horizontal multiplier.
         assert!(
-            (p.speed.x - (-(8.0_f32 / 65.0_f32.sqrt()) * 220.0 * 1.5)).abs() < 0.000_01,
+            (p.speed.x - (-(8.0_f32 / 80.0_f32.sqrt()) * 220.0 * 1.5)).abs() < 0.000_01,
             "unexpected point-bounce speed: {:?}",
             p.speed
         );
-        assert!((p.speed.y + 44.0).abs() < 0.000_01);
+        assert!((p.speed.y - (4.0_f32 / 80.0_f32.sqrt()) * 220.0).abs() < 0.000_01);
         // `Speed = (base.Center - player.Center).SafeNormalize(100f)`; the
         // collider pass has the hurtbox installed, whose centre is (92, 99).
         let recoil = Vec2::new(
-            (8.0_f32 / 65.0_f32.sqrt()) * 100.0,
-            (1.0_f32 / 65.0_f32.sqrt()) * 100.0,
+            (8.0_f32 / 80.0_f32.sqrt()) * 100.0,
+            (-4.0_f32 / 80.0_f32.sqrt()) * 100.0,
         );
         assert!((p.seekers[0].speed.x - recoil.x).abs() < 0.000_1, "{:?}", p.seekers[0].speed);
         assert!((p.seekers[0].speed.y - recoil.y).abs() < 0.000_1, "{:?}", p.seekers[0].speed);
