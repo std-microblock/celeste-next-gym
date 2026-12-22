@@ -247,6 +247,35 @@ pub struct RumbleTriggerSnapshot {
     pub crumbles: Vec<usize>,
 }
 
+/// Per-entity `HeartGemDoor` runtime (`HeartGemDoor.cs:126-157`, `:176-291`), in
+/// map order. The door's two runtime `Solid`s are `TopSolid` (from the level top to
+/// the door top) and `BotSolid` (from the door bottom to the level bottom); an
+/// opened door has them shifted apart by `open_distance`. `phase` follows
+/// `Routine`: 0 = the `Counter` fill loop, 1 = waiting 0.5 s, 2 = opened + waiting
+/// 0.6 s, 3 = the open-percent slide, 4 = finished (or opened at load).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HeartGemDoorSnapshot {
+    pub opened: bool,
+    pub counter: f32,
+    pub phase: u8,
+    pub wait_timer: f32,
+    pub p2: f32,
+    pub top_y: f32,
+    pub bot_y: f32,
+    pub top_from: f32,
+    pub top_to: f32,
+    pub bot_from: f32,
+    pub bot_to: f32,
+    pub open_distance: f32,
+    pub remainder_top: f32,
+    pub remainder_bot: f32,
+    pub requires: i32,
+    /// `SaveData.TotalHeartGems` as far as the door's fill loop is concerned
+    /// (`min(HeartGems, Requires)` is the Counter target).
+    pub gems: i32,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CoreMode {
@@ -1434,6 +1463,13 @@ pub struct PlayerSnapshot {
     /// remove it from the scene). Parked entities are no longer collidable.
     #[serde(default)]
     pub crumble_walls: Vec<bool>,
+    /// Per-`HeartGemDoor` runtime animation state in map order.
+    #[serde(default)]
+    pub heart_gem_doors: Vec<HeartGemDoorSnapshot>,
+    /// `requires` values of doors whose chapter has enough heart gems
+    /// (`SaveData.TotalHeartGems >= Requires`); set by the harness from the trace.
+    #[serde(default)]
+    pub heart_gem_door_targets: Vec<i32>,
     /// Bitset of ordinary strawberries already attached to the player's
     /// follower train. The bit index is the map entity index.
     pub strawberry_picked_mask: u64,
@@ -1772,6 +1808,8 @@ impl Default for PlayerSnapshot {
             heart_gems_before_player: false,
             rumble_triggers: vec![],
             crumble_walls: vec![],
+            heart_gem_doors: vec![],
+            heart_gem_door_targets: vec![],
             strawberry_picked_mask: 0,
             carried_strawberries: 0,
             strawberry_follow_delay_timer: 0.0,

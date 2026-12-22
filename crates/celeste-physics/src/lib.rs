@@ -47,7 +47,7 @@ pub use types::{
     BounceBlockSnapshot, BumperSnapshot, CassetteBlockSnapshot, CassetteManagerSnapshot,
     CloudSnapshot, CoreMode, CrushBlockSnapshot, CrushReturnPoint, DashBlockSnapshot,
     ExitBlockSnapshot,
-    FallingBlockSnapshot, GliderSnapshot, HeartGemSnapshot, InputState, InvisibleBarrierSnapshot,
+    FallingBlockSnapshot, GliderSnapshot, HeartGemDoorSnapshot, HeartGemSnapshot, InputState, InvisibleBarrierSnapshot,
     KillboxSnapshot, LightningBoxSnapshot, LookoutSnapshot, MoveBlockSnapshot, OshiroSnapshot,
     PlayerSnapshot, PlayerState,
     PlayerSeekerSnapshot, RefillSnapshot, RisingLavaSnapshot, SandwichLavaSnapshot, SeekerSnapshot, SpinnerSnapshot,

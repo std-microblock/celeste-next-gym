@@ -2298,6 +2298,25 @@ fn replay(
                 .collect()
         })
         .unwrap_or_default();
+    // `HeartGemDoor.Routine` fills `Counter` toward `min(SaveData.TotalHeartGems,
+    // Requires)`; the trace does not export SaveData, so a door counts as filled
+    // when the chapter reaches its `opened_heartgem_door_<requires>` flag during
+    // this segment (or already has it at the anchor).
+    let mut heart_gem_door_targets: Vec<i32> = opened_heart_gem_doors.clone();
+    for frame in &segment.frames {
+        if let Some(flags) = &frame.flags {
+            for flag in flags {
+                if let Some(value) = flag
+                    .strip_prefix("opened_heartgem_door_")
+                    .and_then(|value| value.parse::<i32>().ok())
+                    && !heart_gem_door_targets.contains(&value)
+                {
+                    heart_gem_door_targets.push(value);
+                }
+            }
+        }
+    }
+    simulator.set_heart_gem_door_targets(&heart_gem_door_targets);
     simulator.set_opened_heart_gem_doors(&opened_heart_gem_doors);
     simulator.set_player_before_bumpers(transition_entry);
     simulator.set_wind_after_player(wind_after_player);

@@ -3271,22 +3271,26 @@ impl Map {
                     let base_x = entity.bounds.x;
                     let base_y = entity.bounds.y;
                     let size = entity.bounds.width;
-                    let top_y = self.bounds.y - 32.0;
-                    let mut top = Rect::new(base_x, top_y, size, base_y - top_y);
-                    let mut bot = Rect::new(
-                        base_x,
-                        base_y,
-                        size,
-                        self.bounds.bottom() - base_y + 32.0,
-                    );
-                    if entity.shielded {
+                    let base_top = self.bounds.y - 32.0;
+                    let top_height = base_y - base_top;
+                    let bot_height = self.bounds.bottom() - base_y + 32.0;
+                    // `initialize_heart_gem_doors` stores the routine-driven
+                    // TopSolid.Y / BotSolid.Y in a second node (x / y) for the
+                    // ordinary doors; `The door's Added` shifts for an opened door at
+                    // load are folded into those values as well.
+                    let (top_y, bot_y) = if entity.direction.x == 0.0 && entity.nodes.len() >= 2 {
+                        (entity.nodes[1].x, entity.nodes[1].y)
+                    } else if entity.shielded {
                         let open_distance = entity
                             .nodes
                             .first()
                             .map_or(32.0, |node| (node.y - base_y).abs());
-                        top.y -= open_distance;
-                        bot.y += open_distance;
-                    }
+                        (base_top - open_distance, base_y + open_distance)
+                    } else {
+                        (base_top, base_y)
+                    };
+                    let top = Rect::new(base_x, top_y, size, top_height);
+                    let bot = Rect::new(base_x, bot_y, size, bot_height);
                     return top.intersects(rect) || bot.intersects(rect);
                 }
                 if entity.kind == EntityKind::FireBarrier {

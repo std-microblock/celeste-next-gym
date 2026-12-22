@@ -315,6 +315,7 @@ impl Simulator {
         initialize_move_blocks(&mut snapshot, &mut runtime_map);
         initialize_theo_crystals(&mut snapshot, &mut runtime_map);
         initialize_heart_gems(&mut snapshot, &mut runtime_map);
+        initialize_heart_gem_doors(&mut snapshot, &mut runtime_map);
         initialize_summit_gems(&mut snapshot, &runtime_map);
         initialize_cassettes(&mut snapshot, &runtime_map);
         initialize_rising_lavas(&mut snapshot, &mut runtime_map);
@@ -784,6 +785,17 @@ impl Simulator {
                 entity.shielded = requires.contains(&(entity.direction.y as i32));
             }
         }
+        initialize_heart_gem_doors(&mut self.snapshot, &mut self.runtime_map);
+    }
+
+    /// `SaveData.TotalHeartGems >= door.Requires` for a `HeartGemDoor`: the door's
+    /// fill loop (`HeartGemDoor.cs:244-269`) approaches `Counter` toward
+    /// `min(HeartGems, Requires)` while the player stands to its left within 80 px.
+    /// The replay harness derives the doors that actually fill from the trace's
+    /// `opened_heartgem_door_<requires>` session flag.
+    pub fn set_heart_gem_door_targets(&mut self, requires: &[i32]) {
+        self.snapshot.heart_gem_door_targets = requires.to_vec();
+        initialize_heart_gem_doors(&mut self.snapshot, &mut self.runtime_map);
     }
 
     pub fn set_cassette_taken(&mut self, taken: bool) {
@@ -9229,6 +9241,208 @@ fn initialize_heart_gems(p: &mut PlayerSnapshot, map: &mut Map) {
     }
 }
 
+fn heart_gem_door_entity_indices(map: &Map) -> Vec<usize> {
+    map.entities
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entity)| {
+            (entity.kind == EntityKind::Unknown && entity.name == "heartGemDoor").then_some(index)
+        })
+        .collect()
+}
+
+/// `HeartGemDoor.Added` (`HeartGemDoor.cs:126-157`) installs `TopSolid`/`BotSolid`
+/// spanning the level height around the door rect and shifts them apart when the
+/// `opened_heartgem_door_<requires>` flag is already set. Otherwise `Routine`
+/// (`:176-291`) fills `Counter` while the player stays within 80 px on its left,
+/// waits 0.5 s, marks the door opened, waits 0.6 s and then slides the two solids
+/// apart by `openDistance` with `openPercent = Ease.CubeIn(p2)` over one second.
+///
+/// The two runtime solid Y positions are kept in a second `nodes` entry
+/// (`x` = TopSolid.Y, `y` = BotSolid.Y) so `Map::entity_solid_at` can collide
+/// against their live positions without adding fields to every `Entity` literal.
+fn initialize_heart_gem_doors(p: &mut PlayerSnapshot, map: &mut Map) {
+    let indices = heart_gem_door_entity_indices(map);
+    p.heart_gem_doors.clear();
+    let bounds_top = map.bounds.y;
+    for entity_index in indices {
+        let entity = &mut map.entities[entity_index];
+        let base_y = entity.bounds.y;
+        let base_top = bounds_top - 32.0;
+        let open_distance = entity
+            .nodes
+            .first()
+            .map_or(32.0, |node| (node.y - base_y).abs());
+        let requires = entity.direction.y as i32;
+        let start_hidden = entity.direction.x != 0.0;
+        let opened = entity.shielded;
+        let gems = if p.heart_gem_door_targets.contains(&requires) {
+            requires
+        } else {
+            0
+        };
+        let mut state = crate::HeartGemDoorSnapshot {
+            opened,
+            requires,
+            gems,
+            open_distance,
+            ..crate::HeartGemDoorSnapshot::default()
+        };
+        if opened {
+            state.top_y = base_top - open_distance;
+            state.bot_y = base_y + open_distance;
+            state.phase = 4;
+        } else if start_hidden {
+            // Existing static treatment kept: a hidden closed door contributes no wall.
+            state.top_y = base_top;
+            state.bot_y = base_y;
+            state.phase = 4;
+        } else {
+            state.top_y = base_top;
+            state.bot_y = base_y;
+            state.phase = 0;
+        }
+        if entity.nodes.len() < 2 {
+            entity.nodes.push(Vec2::new(state.top_y, state.bot_y));
+        } else {
+            entity.nodes[1] = Vec2::new(state.top_y, state.bot_y);
+        }
+        p.heart_gem_doors.push(state);
+    }
+}
+
+/// `Platform.MoveToY` -> `MoveV(target - ExactPosition.Y)` with the platform's
+/// `movementCounter` rounding (`Monocle/Actor.cs:198-208`).
+fn move_heart_door_solid_y(pos_y: &mut f32, remainder: &mut f32, target_y: f32) {
+    let exact = *pos_y + *remainder;
+    *remainder += target_y - exact;
+    let step = remainder.round_ties_even();
+    if step != 0.0 {
+        *remainder -= step;
+        *pos_y += step;
+    }
+}
+
+/// Advance each `HeartGemDoor`'s `Routine` coroutine by one `Update` tick in its
+/// entity slot (after `Player.Update` in a transition-entered room, matching the
+/// persistent Player sitting ahead of the freshly loaded room entities).
+fn update_heart_gem_doors(p: &mut PlayerSnapshot, map: &mut Map) {
+    if p.heart_gem_doors.is_empty() {
+        return;
+    }
+    let indices = heart_gem_door_entity_indices(map);
+    if indices.len() != p.heart_gem_doors.len() {
+        return;
+    }
+    let dt = p.frame_delta_time;
+    let player_x = p.pos.x;
+    for (door_index, &entity_index) in indices.iter().enumerate() {
+        let base_x = map.entities[entity_index].bounds.x;
+        let state = &mut p.heart_gem_doors[door_index];
+        let old_bot_y = state.bot_y;
+        if state.phase == 4 {
+            continue;
+        }
+        if state.wait_timer > 0.0 {
+            state.wait_timer -= dt;
+        } else {
+            match state.phase {
+                // Top of the `while (!Opened && Counter < Requires)` loop.
+                0 => {
+                    let requires = state.requires.max(0) as f32;
+                    if state.opened || state.counter >= requires {
+                        state.phase = 1;
+                        state.wait_timer = 0.5;
+                    } else {
+                        // `HeartGemDoor` sets no Collider, so `Entity.CenterX == Position.X`.
+                        let near = (player_x - base_x).abs() < 80.0 && player_x < base_x;
+                        let rate = requires.max(1.0);
+                        if near {
+                            let target = state.gems.min(state.requires).max(0) as f32;
+                            let old = state.counter as i32;
+                            state.counter = approach(state.counter, target, dt * rate * 0.8);
+                            if old != state.counter as i32 {
+                                // `yield return 0.1f` inside the body.
+                                state.phase = 10;
+                                state.wait_timer = 0.1;
+                            }
+                        } else {
+                            state.counter = approach(state.counter, 0.0, dt * rate * 4.0);
+                        }
+                    }
+                }
+                // Resumed after the 0.1 s yield; the body ends at `yield return null`.
+                10 => {
+                    state.phase = 0;
+                }
+                // Resumed after `yield return 0.5f`: Opened = true, then `yield return 0.6f`.
+                1 => {
+                    state.opened = true;
+                    state.top_from = state.top_y;
+                    state.bot_from = state.bot_y;
+                    state.top_to = state.top_y - state.open_distance;
+                    state.bot_to = state.bot_y + state.open_distance;
+                    state.phase = 2;
+                    state.wait_timer = 0.6;
+                }
+                // Resumed after 0.6 s: run the for-loop body at p2 = 0.
+                2 => {
+                    state.p2 = 0.0;
+                    let percent = state.p2 * state.p2 * state.p2;
+                    let top_target = state.top_from + (state.top_to - state.top_from) * percent;
+                    let bot_target = state.bot_from + (state.bot_to - state.bot_from) * percent;
+                    move_heart_door_solid_y(&mut state.top_y, &mut state.remainder_top, top_target);
+                    move_heart_door_solid_y(&mut state.bot_y, &mut state.remainder_bot, bot_target);
+                    state.phase = 3;
+                }
+                // Each resume increments p2 by dt; p2 >= 1 finishes the loop and snaps.
+                3 => {
+                    state.p2 += dt;
+                    if state.p2 < 1.0 {
+                        let percent = state.p2 * state.p2 * state.p2;
+                        let top_target = state.top_from + (state.top_to - state.top_from) * percent;
+                        let bot_target = state.bot_from + (state.bot_to - state.bot_from) * percent;
+                        move_heart_door_solid_y(
+                            &mut state.top_y,
+                            &mut state.remainder_top,
+                            top_target,
+                        );
+                        move_heart_door_solid_y(
+                            &mut state.bot_y,
+                            &mut state.remainder_bot,
+                            bot_target,
+                        );
+                    } else {
+                        move_heart_door_solid_y(&mut state.top_y, &mut state.remainder_top, state.top_to);
+                        move_heart_door_solid_y(&mut state.bot_y, &mut state.remainder_bot, state.bot_to);
+                        state.phase = 4;
+                    }
+                }
+                _ => state.phase = 4,
+            }
+        }
+        let entity = &mut map.entities[entity_index];
+        if entity.nodes.len() >= 2 {
+            entity.nodes[1] = Vec2::new(state.top_y, state.bot_y);
+        }
+        // `Solid.MoveVExact` carries actors standing on the solid: the opening
+        // `BotSolid` moves down and takes a rider with it (`Platform.LiftSpeed`).
+        let delta = state.bot_y - old_bot_y;
+        if delta > 0.0 && !p.dead {
+            let width = map.entities[entity_index].bounds.width;
+            if p.pos.y == old_bot_y
+                && p.pos.x + 4.0 > base_x
+                && p.pos.x - 4.0 < base_x + width
+            {
+                p.pos.y += delta;
+                p.current_lift_speed = Vec2::new(0.0, delta / dt);
+                p.last_lift_speed = p.current_lift_speed;
+                p.lift_speed_timer = 0.16;
+            }
+        }
+    }
+}
+
 fn initialize_summit_gems(p: &mut PlayerSnapshot, map: &Map) {
     let count = map
         .entities
@@ -14941,6 +15155,7 @@ fn step(
     // callback. A neutral climb jump can therefore become a wallboost before
     // NormalUpdate accelerates it, and retained wall speed is restored before
     // the same callback applies air control.
+    update_heart_gem_doors(p, map);
     update_wall_speed_retention(p, map);
     update_climb_hop_wait(p, map);
     prepare_lookout_player(p);
