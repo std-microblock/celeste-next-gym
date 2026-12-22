@@ -11307,7 +11307,11 @@ fn update_carry_tween(p: &mut PlayerSnapshot) {
 }
 
 fn theo_collides(map: &Map, position: Vec2) -> bool {
-    map.solid_at(theo_body_rect(position))
+    // `TheoCrystal` is an `Actor`: `MoveH`/`MoveV` test its `Hitbox(8,10,-4,-10)`
+    // through `CollideCheck<Solid>`, whose tile query uses the collider's
+    // truncated integer `Bounds` (`Monocle/Collider.cs:253`, `Grid.cs:163-174`).
+    // A fractional y below a tile's top edge must therefore not clip the tile.
+    map.solid_at_hitbox(theo_body_rect(position))
 }
 
 fn move_theo_axis(
@@ -16254,6 +16258,11 @@ fn normal_update(
         }
     } else if p.on_ground && input.move_y == 1 && p.speed.y >= 0.0 {
         if !(holding_holdable(p) && p.hold_cannot_duck) {
+            // `Player.cs:3648-3657`: the `Holding != null` branch calls
+            // `Drop()` (release with zero force) before entering the duck.
+            if holding_holdable(p) {
+                drop_holdable(p, map);
+            }
             p.ducking = true;
             // `Player.cs:3643` / `:3656`: Sprite.Scale = (1.4, 0.6).
             p.sprite_scale_y = 0.6;
