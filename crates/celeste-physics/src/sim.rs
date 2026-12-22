@@ -10882,10 +10882,6 @@ fn release_theo(p: &mut PlayerSnapshot, input: InputState) {
     if theo.speed != Vec2::default() {
         theo.no_gravity_timer = 0.1;
     }
-    // The held crystal's `Update` already ran before `Player.Update` this
-    // frame (Depth `player.Depth - 1`); it does not get a second, free Update
-    // until the entity list re-sorts on the next `BeforeUpdate`.
-    theo.just_released = true;
 }
 
 fn glider_body_rect(position: Vec2) -> Rect {
@@ -12686,18 +12682,6 @@ fn advance_theo_crystals(
             map.entities[entity_index].bounds.y = -1_000_000.0;
             continue;
         }
-        // On the frame the Player throws/drops a held crystal the crystal's own
-        // Update already ran before `Player.Update`: while held its `Depth` is
-        // `player.Depth - 1` (`-1`), so this frame's entity order put it ahead
-        // of the Player. `Holdable.Release` restores `idleDepth` (100) but the
-        // entity list only re-sorts at the next `BeforeUpdate`, so the crystal
-        // gets no free Update on the release frame - neither its timers nor
-        // its `MoveH`/`MoveV` run. (Measured on `5-MirrorTemple|1|d-00`: the
-        // thrown Theo would otherwise cross `Bounds.Right` and `RemoveSelf()`
-        // one frame early, dropping the `Level.EnforceBounds` right-bound clamp.)
-        if theo.just_released {
-            theo.just_released = false;
-        } else {
         theo.cannot_hold_timer = (theo.cannot_hold_timer - p.frame_delta_time).max(0.0);
         theo.gravity_timer = (theo.gravity_timer - p.frame_delta_time).max(0.0);
         // `Actor.Update` (`Actor.cs:167-177`): clear the current lift, then age
@@ -12821,7 +12805,6 @@ fn advance_theo_crystals(
                 // default null `onCollide` only zeroes the movementCounter.
                 move_theo_amount(p, &mut theo, map, true, 32.0 * delta_time, false);
             }
-        }
         }
         let entity = &mut map.entities[entity_index];
         entity.bounds.x = theo.position.x - 4.0;
