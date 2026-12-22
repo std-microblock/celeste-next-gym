@@ -323,7 +323,7 @@ impl Simulator {
         initialize_clouds(&mut snapshot, &mut runtime_map);
         initialize_camera(&mut snapshot, &runtime_map);
         initialize_seekers(&mut snapshot, &mut runtime_map);
-        initialize_oshiros(&mut snapshot, &runtime_map);
+        initialize_oshiros(&mut snapshot, &mut runtime_map);
         initialize_boosters(&mut snapshot, &runtime_map);
         initialize_player_seeker(&mut snapshot, &runtime_map);
         initialize_puffers(&mut snapshot, &mut runtime_map);
@@ -883,6 +883,31 @@ impl Simulator {
             advance_oshiros(&mut self.snapshot, &self.runtime_map);
         }
         self.snapshot.frame_delta_time = saved_delta;
+    }
+
+    /// `AngryOshiro.Added` (`AngryOshiro.cs:163-184`) removes a map
+    /// `friendlyGhost` when `oshiroEnding` is set, or when `oshiro_resort_roof`
+    /// is not set and the room is `roof00` (the first-visit rooftop cutscene
+    /// creates the boss only when it ends). The map entity must therefore not
+    /// take part in priming or the replay while that condition holds.
+    pub fn prune_removed_oshiros(&mut self, flags: &[String]) {
+        let ending = flags.iter().any(|flag| flag == "oshiroEnding");
+        let roof_flag = flags.iter().any(|flag| flag == "oshiro_resort_roof");
+        if ending || (!roof_flag && self.runtime_map.room_name == "roof00") {
+            self.snapshot.oshiros.clear();
+        }
+    }
+
+    /// `AngryOshiro.Added` (`AngryOshiro.cs:175-179`) runs at `Level.LoadLevel`
+    /// and sets `base.Y = TargetY` from the player's `CenterY` at that moment
+    /// (clamped to the level bounds), not from the anchor row's player. The
+    /// trace row where the room appears carries that near-load `collider`
+    /// rectangle; the harness hands in its `CenterY` so the approach starts
+    /// from the same side of the target as the game's.
+    pub fn set_oshiro_added_y(&mut self, target_y: f32) {
+        for osh in &mut self.snapshot.oshiros {
+            osh.position.y = target_y;
+        }
     }
 
     /// Restore the one piece of `Player.Holding` a trace row does not carry.
@@ -11391,7 +11416,7 @@ fn oshiro_approach_center_y(osh: &mut crate::OshiroSnapshot, target: f32, max_mo
     osh.position.y = new_center - 4.0;
 }
 
-fn initialize_oshiros(p: &mut PlayerSnapshot, map: &Map) {
+fn initialize_oshiros(p: &mut PlayerSnapshot, map: &mut Map) {
     let indices: Vec<usize> = map
         .entities
         .iter()
@@ -11416,7 +11441,43 @@ fn initialize_oshiros(p: &mut PlayerSnapshot, map: &Map) {
         snap.coroutine_active = false;
         p.oshiros.push(snap);
     }
+    // `OshiroTrigger`s (`oshiroTrigger`, state=true) add their `AngryOshiro`
+    // only when the player first overlaps them. Reserve one dormant slot and
+    // one trailing `AngryOshiro` entity per trigger so the ordinal-based
+    // per-kind state lookup and entity order stay aligned.
+    let trigger_count = map.oshiro_triggers.len();
+    if trigger_count > 0 {
+        p.oshiro_triggers_fired.resize(trigger_count, false);
+        while p.oshiros.len() < indices.len() + trigger_count {
+            let trigger_index = p.oshiros.len() - indices.len();
+            let spawn = Vec2::new(
+                map.bounds.x - 32.0,
+                map.bounds.y + map.bounds.height * 0.5,
+            );
+            let mut snap = crate::OshiroSnapshot::default();
+            snap.state = OSHIRO_UNSPAWNED;
+            snap.position = spawn;
+            snap.collidable = false;
+            snap.visible = false;
+            snap.coroutine_active = false;
+            p.oshiros.push(snap);
+            map.entities.push(crate::Entity {
+                kind: EntityKind::AngryOshiro,
+                bounds: Rect::new(spawn.x - 14.0, spawn.y - 14.0, 28.0, 28.0),
+                direction: Vec2::default(),
+                shielded: false,
+                single_use: false,
+                nodes: Vec::new(),
+                name: format!("oshiroTrigger:{trigger_index}"),
+            });
+            map.entity_ids.push(-1);
+        }
+    }
 }
+
+/// State value for an `oshiroTrigger`-reserved `AngryOshiro` slot that has not
+/// been spawned yet (no `StateMachine` state; `AngryOshiro` state 3 is Dummy).
+const OSHIRO_UNSPAWNED: u8 = 6;
 
 /// `AngryOshiro.Update`: StateMachine.Update runs the state callback first,
 /// then resumes the current state's coroutine. A state change made *inside*
@@ -11440,6 +11501,9 @@ fn advance_oshiros(p: &mut PlayerSnapshot, map: &Map) {
             break;
         }
         let mut osh = p.oshiros[oshiro_index];
+        if osh.state == OSHIRO_UNSPAWNED {
+            continue;
+        }
         let mut transitioned_from_update = false;
         match osh.state {
             0 => {
@@ -14342,6 +14406,30 @@ fn step(
         p.freeze_timer = (p.freeze_timer - DT).max(0.0);
         return Ok(());
     }
+    // `Scene.BeforeUpdate` -> `EntityList.UpdateLists`: an `AngryOshiro` that
+    // an `oshiroTrigger` added through `Scene.Add` last frame runs its `Added`
+    // now (`AngryOshiro.cs:171-179`: state Waiting=4, `base.Y = TargetY`), and
+    // its first `Update` later this frame.
+    if !p.oshiro_spawn_queue.is_empty() {
+        let queue = std::mem::take(&mut p.oshiro_spawn_queue);
+        let target_y = oshiro_target_y(p, map);
+        for slot in queue {
+            if let Some(osh) = p.oshiros.get_mut(slot as usize) {
+                osh.state = 4;
+                osh.position.y = target_y;
+                osh.camera_x_offset = -48.0;
+                osh.y_approach_speed = 100.0;
+                osh.collider_x = 3.0;
+                osh.visible = false;
+                osh.collidable = true;
+                osh.wait_timer = 0.0;
+                osh.coroutine_phase = 0;
+                osh.coroutine_active = false;
+                osh.do_respawn_anim = false;
+                osh.attack_speed = 0.0;
+            }
+        }
+    }
     // `Scene.BeforeUpdate` -> `EntityList.UpdateLists` moves an entity queued by
     // `Scene.Add` during the previous frame into the live entity list. A `Snowball`
     // spawned by `WindAttackTrigger.OnEnter` inside `Player.Update`'s trigger pass is
@@ -14874,6 +14962,7 @@ fn step(
     // by that pass (not by `interact`'s room-entity loop).
     update_camera_triggers(p, map);
     update_snowball_triggers(p, map);
+    update_oshiro_triggers(p, map);
     update_camera(p, map);
     advance_space_controller(p);
     // Bumper.Update advances its SineWave and anchor tween and then publishes
@@ -20465,7 +20554,11 @@ fn interact(
                 else {
                     continue;
                 };
-                let osh = p.oshiros.get(index).copied().unwrap_or_default();
+                let Some(osh) = p.oshiros.get(index).copied() else {
+                    // The map `friendlyGhost` was removed by `Added` (or has not
+                    // been spawned yet): it has no colliders in the scene.
+                    continue;
+                };
                 if !osh.collidable {
                     continue;
                 }
@@ -20711,6 +20804,33 @@ fn update_snowball_triggers(p: &mut PlayerSnapshot, map: &Map) {
         reset_timer: 0.0,
         sine_counter: 0.0,
     });
+}
+
+/// `Player.Update`'s `Trigger` pass (`Player.cs:1863-1882`) for the room's
+/// `oshiroTrigger`s (`OshiroTrigger.cs:15-30`): on first overlap the trigger
+/// queues `new AngryOshiro(new Vector2(level.Bounds.Left - 32,
+/// level.Bounds.Top + level.Bounds.Height / 2), fromCutscene: false)` through
+/// `Scene.Add` and removes itself. The queued `AngryOshiro` becomes live (and
+/// runs `Added`) in the next frame's `EntityList.UpdateLists`.
+fn update_oshiro_triggers(p: &mut PlayerSnapshot, map: &Map) {
+    if map.oshiro_triggers.is_empty() {
+        return;
+    }
+    if p.oshiro_triggers_fired.len() != map.oshiro_triggers.len() {
+        p.oshiro_triggers_fired.resize(map.oshiro_triggers.len(), false);
+    }
+    let player = current_player_rect(p, p.pos.x, p.pos.y);
+    let base_slot = p.oshiros.len().saturating_sub(map.oshiro_triggers.len());
+    for (index, rect) in map.oshiro_triggers.iter().enumerate() {
+        if p.oshiro_triggers_fired[index] || !rect.intersects(player) {
+            continue;
+        }
+        p.oshiro_triggers_fired[index] = true;
+        let slot = base_slot + index;
+        if slot < 255 && !p.oshiro_spawn_queue.contains(&(slot as u8)) {
+            p.oshiro_spawn_queue.push(slot as u8);
+        }
+    }
 }
 
 /// `Snowball.Update` (`Snowball.cs:88-110`) plus its `SineWave(0.5f)` component update. The

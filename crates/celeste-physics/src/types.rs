@@ -1295,6 +1295,14 @@ pub struct PlayerSnapshot {
     /// Per-entity `AngryOshiro` (`friendlyGhost`) state, in map order.
     #[serde(default)]
     pub oshiros: Vec<OshiroSnapshot>,
+    /// `OshiroTrigger` entry flags, indexed like `Map::oshiro_triggers`.
+    #[serde(default)]
+    pub oshiro_triggers_fired: Vec<bool>,
+    /// `AngryOshiro` slots (index into `oshiros`) whose `oshiroTrigger`
+    /// `OnEnter` ran in `Player.Update` and whose `Scene.Add` therefore only
+    /// becomes live on the next frame's `EntityList.UpdateLists`.
+    #[serde(default)]
+    pub oshiro_spawn_queue: Vec<u8>,
     /// Map-order TheoCrystal index currently held by Player.
     pub holding_theo: Option<u16>,
     /// Map-order Glider index currently held by Player.
@@ -1689,6 +1697,8 @@ impl Default for PlayerSnapshot {
             dash_blocks: vec![],
             lightning_boxes: vec![],
             oshiros: vec![],
+            oshiro_triggers_fired: vec![],
+            oshiro_spawn_queue: vec![],
             holding_theo: None,
             holding_glider: None,
             min_hold_timer: 0.0,

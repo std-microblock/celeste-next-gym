@@ -2169,6 +2169,18 @@ fn replay(
     // v6 traces carry `Session.Flags`, which settles both of these directly; the per-chapter and
     // per-room carries above are only the fallback for v5 traces, which have no such key.
     let trace_flags = anchor.flags.as_deref();
+    if let Some(flags) = trace_flags {
+        simulator.prune_removed_oshiros(flags);
+    }
+    if let Some(q) = segment.frames[0].collider {
+        // `AngryOshiro.Added`: `base.Y = TargetY` evaluates the player's
+        // `CenterY` when the room is loaded; the first row of the room carries
+        // that near-load hitbox.
+        let center_y = (q[1] + q[3] * 0.5) as f32;
+        simulator.set_oshiro_added_y(
+            center_y.clamp(map.bounds.y + 8.0, map.bounds.y + map.bounds.height - 8.0),
+        );
+    }
     // `CS06_Campfire.OnEnd` adds the first Reflection FlyFeather once the campfire cutscene has
     // finished (`CS06_Campfire.cs:476-493`). The cutscene's opening is in the same segment (its
     // StDummy rows are skipped as stalled), and the feather sits far above the cutscene walk, so

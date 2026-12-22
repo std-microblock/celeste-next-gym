@@ -394,6 +394,12 @@ pub struct Map {
     /// spawns a `Snowball` (`WindAttackTrigger.OnEnter`); the trigger removes itself.
     #[serde(default)]
     pub wind_attack_triggers: Vec<Rect>,
+    /// Room-local rectangles of the `oshiroTrigger` triggers whose `state`
+    /// is true (`OshiroTrigger.cs:9-30`): on first overlap the trigger adds
+    /// `new AngryOshiro(new Vector2(level.Bounds.Left - 32,
+    /// level.Bounds.Top + level.Bounds.Height / 2), fromCutscene: false)`.
+    #[serde(default)]
+    pub oshiro_triggers: Vec<Rect>,
     /// `Level.CameraOffset` (`Level.cs:111`, set at load as
     /// `new Vector2(48f, 32f) * levelData.CameraOffset`, `:438`). `Player.CameraTarget`
     /// adds it to the player-centred target (`Player.cs:815`).
@@ -490,6 +496,7 @@ impl Default for Map {
             mode: 0,
             room_name: String::new(),
             wind_attack_triggers: vec![],
+            oshiro_triggers: vec![],
             camera_offset: Vec2::default(),
             camera_triggers: vec![],
             camera_offset_triggers: vec![],
@@ -2642,6 +2649,18 @@ fn map_from_binary_inner(
                     ..EntityVisual::default()
                 },
             };
+            // An inactive `Gondola` is still a `Solid` at its destination
+            // (`Gondola.cs:113-121`: `Position = Destination`), in addition to
+            // the `JumpThru` it adds 36 px above. Its 64x8 collider is shifted
+            // left by half its width (`:80`). The decoded entity above is that
+            // JumpThru; keep the Solid as a static tile-like rectangle.
+            if el.name == "gondola" && !attr_bool(el, "active", true) {
+                if let Some(node) = el.children.iter().find(|node| node.name == "node") {
+                    let dest_x = x + attr_f32(node, "x", 0.0);
+                    let dest_y = y + attr_f32(node, "y", 0.0);
+                    map.solids.push(Rect::new(dest_x - 32.0, dest_y, 64.0, 8.0));
+                }
+            }
             map.entity_ids.push(attr_f32(el, "id", -1.0) as i32);
                 map.entities.push(Entity {
                 kind,
@@ -2818,6 +2837,18 @@ fn map_from_binary_inner(
                 // (`WindAttackTrigger.cs:9-12`) with `Trigger`'s
                 // `Collider = new Hitbox(data.Width, data.Height)` (`Trigger.cs:24-28`).
                 map.wind_attack_triggers.push(Rect::new(
+                    x + attr_f32(trigger, "x", 0.0),
+                    y + attr_f32(trigger, "y", 0.0),
+                    attr_f32(trigger, "width", 8.0),
+                    attr_f32(trigger, "height", 8.0),
+                ));
+                continue;
+            }
+            if trigger.name == "oshiroTrigger" && attr_bool(trigger, "state", true) {
+                // `OshiroTrigger(EntityData data, Vector2 offset) : base(data, offset)`
+                // (`OshiroTrigger.cs:9-13`); `Trigger`'s collider is
+                // `new Hitbox(data.Width, data.Height)` at the trigger position.
+                map.oshiro_triggers.push(Rect::new(
                     x + attr_f32(trigger, "x", 0.0),
                     y + attr_f32(trigger, "y", 0.0),
                     attr_f32(trigger, "width", 8.0),
