@@ -3672,8 +3672,15 @@ fn advance_floaty_blocks(
     if let Some((hit, direction)) = p.pending_floaty_dash.take()
         && let Some(group) = groups
             .iter_mut()
-            .find(|group| group.members[0].entity_index == hit)
+            .find(|group| group.members.iter().any(|m| m.entity_index == hit))
     {
+        // `AddToGroupAndFindChildren`/`AddJumpThru` assign the *master's*
+        // `OnDash` delegate to every member (`FloatySpaceBlock.cs:166, 198`:
+        // `from.OnDashCollide = OnDash; jp.OnDashCollide = OnDash;`). The
+        // delegate target is therefore the master instance even when the
+        // player's dash collides with a non-master block or attached JumpThru,
+        // so the hit only selects the group; `MasterOfGroup` inside `OnDash`
+        // is the master's own field and is always set for it.
         if direction == Vec2::default() {
             // `FloatySpaceBlock.OnStaticMoverTrigger` floor-spring arm
             // (`FloatySpaceBlock.cs:112-114`): `sinkTimer = 0.5f`.
@@ -9623,6 +9630,7 @@ fn solid_collision_env(map: &Map, pusher_index: usize) -> SolidCollisionEnv {
                 | EntityKind::MovingSolid
                 | EntityKind::ZipMover
                 | EntityKind::SwapBlock
+                | EntityKind::FloatySpaceBlock
                 | EntityKind::TempleCrackedBlock
                 | EntityKind::ExitBlock
                 | EntityKind::InvisibleBarrier
