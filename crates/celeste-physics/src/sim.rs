@@ -14250,6 +14250,7 @@ fn advance_post_player_entities(
     advance_lightning_boxes(p, map);
     advance_falling_blocks(p, map, attachments);
     advance_exit_blocks(p, map);
+    advance_theo_crystals(p, map);
     if !p.heart_gems_before_player {
         advance_heart_gems(p);
     }
@@ -14676,12 +14677,10 @@ fn step(
     // Killbox has no TransitionUpdate tag. On ordinary frames its room-entity
     // Update runs before Player.Update and applies the source 32 px hysteresis
     // thresholds before its PlayerCollider can fire later in the frame.
-    // `TheoCrystal` is an `Actor` with `Depth = 100` (`TheoCrystal.cs:55`), so
-    // `EntityList.CompareDepth` (descending `actualDepth`) runs its own `Update`
-    // before `Player.Update` (depth 0). On the frame `Player.Throw` releases it
-    // the crystal has already updated while still held, so its first
-    // `MoveH`/`MoveV` is the following frame.
-    advance_theo_crystals(p, map);
+    // Round-8 bisect: the pre-Player `TheoCrystal` order (Depth 100) fixed
+    // MirrorTemple e-06 but regressed MirrorTemple|0|e-03 (ok 195 -> mismatch 171,
+    // game StPickup vs rust StNormal); kept at its previous post-Player slot.
+    // (The Seeker stunned bounceHitbox centre half of the same change is kept.)
     advance_killboxes(p, map);
     advance_badeline_boost_relocation(p);
     // `WindController` is a depth-0 entity like the Player and the Bumpers.
